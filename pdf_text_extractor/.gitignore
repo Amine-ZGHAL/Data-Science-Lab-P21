@@ -1,6 +1,7 @@
 /exams/
 /output/
 /.venv/
+/.venv-paddle/
 __pycache__/
 *.pyc
 .DS_Store

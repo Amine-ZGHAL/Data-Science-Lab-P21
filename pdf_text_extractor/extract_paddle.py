@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Extract one local exam PDF with PaddleOCR-VL 1.6, without hosted inference."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import sys
+import time
+
+from extract_exam import (
+    Extraction, ExtractionError, FIGURE_PLACEHOLDER, validate_paths, write_output,
+)
+
+
+MODEL_NAME = "PaddleOCR-VL-1.6-0.9B"
+PIPELINE_VERSION = "v1.6"
+
+
+def make_pipeline(device: str):
+    try:
+        from paddleocr import PaddleOCRVL
+    except ImportError as exc:
+        raise ExtractionError(
+            "Install the separate Paddle environment described in README.md "
+            "(requirements-paddle.txt)."
+        ) from exc
+    return PaddleOCRVL(
+        pipeline_version=PIPELINE_VERSION,
+        vl_rec_model_name=MODEL_NAME,
+        vl_rec_backend="native",
+        device=device,
+        use_doc_orientation_classify=False,
+        use_doc_unwarping=False,
+        use_layout_detection=True,
+        use_chart_recognition=False,
+        use_seal_recognition=False,
+        use_ocr_for_image_block=False,
+        # Keep numbering and footnotes: these can be part of a question.
+        markdown_ignore_labels=[],
+        use_queues=False,
+    )
+
+
+def omit_images(markdown: str) -> tuple[str, int]:
+    """Replace Paddle's generated image references without reading image files."""
+    markdown, html_count = re.subn(r"<img\b[^>]*>", FIGURE_PLACEHOLDER, markdown, flags=re.I)
+    markdown, md_count = re.subn(r"!\[[^\]]*\]\((?:\\.|[^)])*\)", FIGURE_PLACEHOLDER, markdown)
+    return markdown, html_count + md_count
+
+
+def collect_pages(results, expected_pages: int) -> Extraction:
+    pages = {}
+    empty_pages = []
+    figures = 0
+    any_text = False
+    for result in results:
+        if result.get("error"):
+            raise ExtractionError("Paddle reported a page error. No output was written.")
+        index = result.get("page_index")
+        if type(index) is not int or not 0 <= index < expected_pages or index in pages:
+            raise ExtractionError("Missing, duplicate, or invalid PDF page index. No output was written.")
+        exported = result.markdown
+        markdown = exported.get("markdown_texts")
+        if not isinstance(markdown, str):
+            raise ExtractionError("Paddle returned no valid Markdown for a page.")
+        markdown, count = omit_images(markdown)
+        figures += count
+        # HTML wrappers around pictures are not recognized problem text.
+        visible = re.sub(r"<[^>]*>", "", markdown.replace(FIGURE_PLACEHOLDER, "")).strip()
+        if visible:
+            any_text = True
+        else:
+            empty_pages.append(index + 1)
+            markdown += "\n\n[NO TEXT EXTRACTED ON THIS PAGE: check the original PDF.]"
+        pages[index] = f"<!-- PDF page {index + 1} -->\n\n{markdown.strip()}"
+        print(f"Recognized page {index + 1}/{expected_pages}.", file=sys.stderr, flush=True)
+    if len(pages) != expected_pages:
+        raise ExtractionError(f"Expected {expected_pages} pages, received {len(pages)}. No output was written.")
+    if not any_text:
+        raise ExtractionError("No readable text was extracted. No output was written.")
+    header = (
+        "<!-- PaddleOCR-VL 1.6 transcription, not solutions. "
+        "Figures are omitted. Check equations and reading order against the PDF. -->"
+    )
+    return Extraction(
+        header + "\n\n" + "\n\n".join(pages[i] for i in sorted(pages)) + "\n",
+        expected_pages, figures, tuple(sorted(empty_pages)),
+    )
+
+
+def convert_pdf(source: Path, device: str) -> Extraction:
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise ExtractionError("Install requirements-paddle.txt in the Paddle environment.") from exc
+    with source.open("rb") as stream:
+        reader = PdfReader(stream)
+        if reader.is_encrypted:
+            raise ExtractionError("Encrypted PDFs are not supported.")
+        expected_pages = len(reader.pages)
+    if not expected_pages:
+        raise ExtractionError("The PDF contains no pages.")
+    pipeline = make_pipeline(device)
+    return collect_pages(pipeline.predict_iter(input=str(source)), expected_pages)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pdf", type=Path, help="One local PDF; no directory discovery")
+    parser.add_argument("-o", "--output", type=Path, help="New .md file (default: output/<exam>.paddle.md)")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "gpu:0"], help="cpu for Apple Silicon; gpu:0 needs a separate CUDA installation")
+    args = parser.parse_args(argv)
+    output = args.output or Path(__file__).resolve().parent / "output" / (args.pdf.stem + ".paddle.md")
+    started = time.monotonic()
+    try:
+        source, output = validate_paths(args.pdf, output)
+        print(f"Loading {MODEL_NAME} locally on {args.device}. First run downloads model weights.", file=sys.stderr, flush=True)
+        extraction = convert_pdf(source, args.device)
+        write_output(output, extraction.markdown)
+    except (ExtractionError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Paddle extraction failed ({type(exc).__name__}). Check the preceding backend log and README setup instructions.", file=sys.stderr)
+        return 1
+    elapsed = time.monotonic() - started
+    print(f"Wrote {output} ({extraction.page_count} pages; {extraction.figure_count} omitted figures; {elapsed:.1f}s).")
+    if extraction.empty_pages:
+        print("Review required: no text on PDF page(s) " + ", ".join(map(str, extraction.empty_pages)), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

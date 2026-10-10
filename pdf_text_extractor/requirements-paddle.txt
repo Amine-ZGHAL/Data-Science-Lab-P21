@@ -1,0 +1,6 @@
+# Separate environment: native CPU inference, including Apple Silicon.
+# PaddleOCR package 3.6.0 supports pipeline/model version 1.6.
+paddleocr[doc-parser]==3.6.0
+paddlex==3.6.1
+paddlepaddle==3.2.1
+pypdf==6.20.0

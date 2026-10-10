@@ -38,6 +38,71 @@ specialized LaTeX recognition step; use it only when mathematical notation is
 not needed. Processing is local, but requires enough memory for the models;
 CPU processing may be slow. No API key is needed.
 
+## Alternative: PaddleOCR-VL 1.6
+
+`extract_paddle.py` runs PaddleOCR-VL 1.6 locally and produces the same kind of
+LLM-readable transcription. It uses a separate environment so its dependencies
+do not conflict with Docling. From this folder:
+
+```bash
+uv venv --python 3.13 .venv-paddle
+uv pip install --python .venv-paddle/bin/python -r requirements-paddle.txt
+uv run --python .venv-paddle/bin/python extract_paddle.py exams/Analysis3_25.pdf
+```
+
+Output: `output/Analysis3_25.paddle.md`. Use `--output output/another.paddle.md`
+for a different destination; existing files are never overwritten. Both virtual
+environments, input exams, and output files are ignored by Git.
+
+### How the Paddle alternative works
+
+1. Validate the explicitly selected PDF and destination, then count source pages
+   with `pypdf`. Encrypted PDFs are rejected.
+2. Initialize `PaddleOCRVL` with `pipeline_version="v1.6"`, the
+   `PaddleOCR-VL-1.6-0.9B` recognition model, and the local `native` backend.
+3. Paddle renders PDF pages into images, detects regions with `PP-DocLayoutV3`,
+   and recognizes their text, formulas, and tables using the vision-language
+   model. Unlike simply reading embedded PDF text, this recognizes page pixels.
+4. Export each page to Markdown, retaining recognized LaTeX and tables (which
+   may use HTML). Keep numbering and footnotes by setting
+   `markdown_ignore_labels=[]`. Chart interpretation, seal recognition, image
+   block OCR, orientation correction, and document unwarping are disabled.
+5. Replace exported picture references with figure placeholders. Require one
+   result per source page, sort by page index, mark empty pages, and reject a
+   missing/duplicate page or an entirely empty transcription before writing.
+
+The default `--device cpu` works with the native Apple Silicon installation.
+It does **not** use the Mac GPU. `--device gpu:0` requires a separately configured
+CUDA/Paddle GPU environment; the supplied requirements install the CPU runtime.
+The pinned setup uses PaddleOCR 3.6.0, PaddleX 3.6.1, PaddlePaddle 3.2.1, and
+pypdf 6.20.0. Package version 3.6.0 and model version 1.6 are different things.
+
+The first run downloads weights; subsequent runs reuse them. PaddleX normally
+caches models under `~/.paddlex`; `PADDLE_PDX_CACHE_HOME` changes this location.
+The script sets no hosted inference endpoint and needs no API key. Model
+downloads and registry checks still require network access. Model revisions
+and all transitive dependencies are not frozen by these four package pins.
+
+This transcribes content; it does not solve, grade, or separate questions from
+printed answers. Equations and reading order still need review. A successful
+run verifies page coverage, not recognition accuracy. There is no measured
+accuracy comparison with Docling yet.
+
+Tested locally on an Apple M5 Mac with 24 GB RAM using Python 3.13: a one-page
+synthetic demo completed in 231 seconds, including the initial model downloads.
+The questions, numerical values, and simple math were retained. This is a smoke
+test, not a formula-accuracy benchmark or a steady-state time-per-page estimate.
+No private exam was used for this test. Seven synthetic wrapper tests also pass.
+
+Paddle documentation: [Apple Silicon setup](https://www.paddleocr.ai/v3.6.0/en/version3.x/pipeline_usage/PaddleOCR-VL-Apple-Silicon.html)
+and [pipeline reference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_usage/PaddleOCR-VL.html).
+
+Run the Paddle wrapper tests without downloading weights or reading exams:
+
+```bash
+uv run --python .venv-paddle/bin/python -m unittest discover -s tests -p test_extract_paddle.py -v
+```
+
 ## How extraction works
 
 This describes [extract_exam.py](extract_exam.py) with the pinned
