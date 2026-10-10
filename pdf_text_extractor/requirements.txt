@@ -1,0 +1,2 @@
+# Python 3.10+. Includes local layout, OCR, table and formula recognition.
+docling==2.137.0
