@@ -7,25 +7,25 @@ questions. Figures are replaced with placeholders.
 
 ## Install and run
 
-From this folder, using uv:
+From the repository root, using the shared uv environment:
 
 ```bash
-uv venv --python 3.13 .venv-paddle
-uv pip install --python .venv-paddle/bin/python -r requirements-paddle.txt
-uv run --python .venv-paddle/bin/python extract_paddle.py exams/Analysis3_25.pdf
+uv sync --locked
+uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_text_extractor/exams/your-exam.pdf
 ```
 
-If the Paddle environment is already installed, use only the last command.
-No activation is needed. Install dependencies once; `uv run` does not install
-`requirements-paddle.txt` automatically. Initial model downloads can take
-several minutes. No API key is needed.
+Replace `your-exam.pdf` with the PDF you choose. No activation is needed. The
+extractor and baseline app use the same repository `.venv`, Python version,
+and locked dependencies. Existing extractor environments are preserved but
+are not used by these commands. Initial model downloads can take several
+minutes. No API key is needed.
 
-The result is `output/Analysis3_25.paddle.md`. Input exams, outputs, and virtual
+The result is `pdf_text_extractor/output/your-exam.paddle.md`. Input exams, outputs, and virtual
 environments are ignored by Git. The program only opens the PDF explicitly
 passed to it; it never scans `exams/`. Existing outputs are never overwritten.
 
 ```bash
-uv run --python .venv-paddle/bin/python extract_paddle.py exams/Analysis3_25.pdf --output output/revised.paddle.md
+uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_text_extractor/exams/your-exam.pdf --output pdf_text_extractor/output/revised.paddle.md
 ```
 
 ## How extraction works
@@ -54,8 +54,8 @@ pypdf 6.20.0. Package version 3.6.0 and model version 1.6 are different things.
 The first run downloads weights; subsequent runs reuse them. PaddleX normally
 caches models under `~/.paddlex`; `PADDLE_PDX_CACHE_HOME` changes this location.
 The script sets no hosted inference endpoint and needs no API key. Model
-downloads and registry checks still require network access. Model revisions
-and all transitive dependencies are not frozen by these four package pins.
+downloads and registry checks still require network access. The repository's
+`uv.lock` freezes package dependencies; it does not freeze model revisions.
 
 This transcribes content; it does not solve, grade, or separate questions from
 printed answers. Equations and reading order still need review. A successful
@@ -106,8 +106,10 @@ individual questions into JSON records. No images or grades are exported.
 ## Tests
 
 ```bash
-uv run --python .venv-paddle/bin/python -m unittest discover -s tests -v
+uv run --locked --no-env-file --directory pdf_text_extractor python -m unittest discover -s tests -v
 ```
+
+Run this command from the repository root.
 
 Tests use synthetic page results and temporary dummy files. They never read
 `exams/`, download weights, or measure model recognition accuracy. The tests

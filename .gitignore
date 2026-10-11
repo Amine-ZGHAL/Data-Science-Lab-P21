@@ -1,0 +1,18 @@
+# Local configuration and the shared uv environment.
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+
+# Private baseline inputs and results must never enter Git.
+/eth_agent_harness/private/
+/eth_agent_harness/results/
+
+# Keep extractor data local; do not inspect these paths in agent workflows.
+/pdf_text_extractor/exams/
+/pdf_text_extractor/output/
+/pdf_text_extractor/outputs/

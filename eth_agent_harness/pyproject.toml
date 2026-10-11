@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eth-agent-harness"
+version = "0.1.0"
+description = "Private ETH exam baseline evaluation; agent harness placeholder"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+eth-harness = "eth_harness.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["eth_harness*"]
+
+[tool.setuptools.package-data]
+eth_harness = ["web/index.html", "web/app.js", "web/style.css"]

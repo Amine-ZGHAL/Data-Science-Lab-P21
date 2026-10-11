@@ -1,0 +1,172 @@
+"""Run with python3 -m eth_harness. No third-party packages required."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+from .client import BASE_URL, ClientError, Completion, SwissClient
+from .experiment import evaluate_run, run_experiment
+from .solver import HARNESS_PLACEHOLDER_MESSAGE
+from .storage import HarnessError, confined, load_answers, load_env, load_questions, local_area, valid_id
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def make_client(root: Path, role: str, model: str | None = None, temperature=0.0):
+    env = load_env(root)
+    key = env.get("SWISSAI_API_KEY", "")
+    chosen = model or env.get("SWISSAI_" + role.upper() + "_MODEL", "")
+    if not key or "REPLACE" in key or not chosen or "REPLACE" in chosen:
+        raise HarnessError("Set the API key and the selected model locally in .env; never paste keys into chat.")
+    return SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen, temperature=temperature)
+
+
+def initialize(root: Path):
+    for name in ("private", "results"):
+        local_area(root, name).mkdir(exist_ok=True, mode=0o700)
+    env = root / ".env"
+    if not env.exists() and not env.is_symlink():
+        fd = os.open(env, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write((root / ".env.example").read_text())
+    print("Private directories and local credential template are ready. Existing files were preserved.")
+
+
+class DemoClient:
+    """Scripted transport fixture, deliberately not a simulated model benchmark."""
+    model = "SCRIPTED-OFFLINE-FIXTURE"
+    temperature = 0.0
+
+    def complete(self, messages, max_tokens):
+        # PLACEHOLDER compatibility for offline tests of the preserved prototype.
+        if len(messages) == 2 and "restricted numerical calculator" in messages[0]["content"]:
+            value = {"plan": "Use F=m*a.", "calculations": [{"name": "force", "expression": "12*3"}]}
+        else:
+            value = {"answer": "Synthetic worked answer: F = 12 * 3 = 36 N.", "value": 36.0, "unit": "N"}
+        return Completion(json.dumps(value), 0, 0, "stop")
+
+
+def parser():
+    p = argparse.ArgumentParser(description="Private ETH baseline evaluation. Harness: placeholder. No training.")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="Create ignored private directories and a placeholder .env")
+    sub.add_parser("models", help="List model IDs from Swiss AI (authenticated network request)")
+    ui = sub.add_parser("ui", help="Start the private browser interface on 127.0.0.1")
+    ui.add_argument("--port", type=int, default=8765, help="Local port, 1024..65535 (default: 8765)")
+    ui.add_argument("--demo-only", action="store_true", help="Allow only the offline synthetic demo; no live API calls")
+    demo = sub.add_parser("demo", help="Offline synthetic fixture; no key, network or real model")
+    demo.add_argument("--name", default="offline-demo")
+    check = sub.add_parser("validate", help="Validate private inputs locally without showing content")
+    check.add_argument("--questions", type=Path, required=True)
+    check.add_argument("--answers", type=Path)
+    run = sub.add_parser("run", help="LIVE Swiss AI inference; writes private results")
+    run.add_argument("--questions", type=Path, required=True)
+    run.add_argument("--name", required=True)
+    run.add_argument("--mode", choices=("baseline", "harness", "both"), default="baseline",
+                     help="baseline (default); harness and both are disabled placeholders")
+    run.add_argument("--model")
+    run.add_argument("--budget", type=int, default=4096)
+    run.add_argument("--temperature", type=float, default=0.0)
+    run.add_argument("--split", choices=("dev", "test", "all"), default="dev")
+    run.add_argument("--limit", type=int)
+    run.add_argument("--vision", action="store_true", help="Confirm selected model supports image inputs")
+    grade = sub.add_parser("evaluate", help="Local numeric grading or LIVE Swiss AI rubric grading")
+    grade.add_argument("--run", type=Path, required=True)
+    grade.add_argument("--answers", type=Path, required=True)
+    grade.add_argument("--method", choices=("numeric", "rubric"), default="numeric")
+    grade.add_argument("--questions", type=Path)
+    grade.add_argument("--grader-model")
+    grade.add_argument("--grader-budget", type=int, default=4096)
+    grade.add_argument("--name", default="evaluation")
+    grade.add_argument("--vision", action="store_true", help="Confirm selected grader supports image inputs")
+    return p
+
+
+def dispatch(args, root=ROOT):
+    private, results = local_area(root, "private"), local_area(root, "results")
+    if args.command == "init":
+        initialize(root)
+    elif args.command == "ui":
+        if not 1024 <= args.port <= 65535:
+            raise HarnessError("The local UI port must be 1024..65535.")
+        from .ui_server import serve
+        serve(root, port=args.port, demo_only=args.demo_only)
+    elif args.command == "models":
+        client = make_client(root, "solver", model="model-list-only")
+        for name in client.list_models():
+            print(name)
+    elif args.command == "demo":
+        if not valid_id(args.name):
+            raise HarnessError("Use a short alphanumeric run name.")
+        output = confined(results / args.name, results)
+        examples = root / "examples"
+        questions = load_questions(examples / "questions.jsonl", examples)
+        answers = load_answers(examples / "answers.jsonl", examples)
+        run_experiment(DemoClient(), questions, output, ["baseline"], 4096, "synthetic_offline")
+        evaluate_run(output, answers, "numeric")
+        print("Offline fixture passed. Scripted results are in results/" + args.name + "/evaluation/; not measured model performance.")
+    elif args.command == "validate":
+        questions = load_questions(args.questions, private)
+        if args.answers:
+            answers = load_answers(args.answers, private)
+            if not {q["id"] for q in questions} <= set(answers):
+                raise HarnessError("Some question IDs are missing reference answers.")
+        print("Input validation passed locally. No data was sent and no keys were read.")
+    elif args.command == "run":
+        # Reject placeholder modes before reading inputs or credentials.
+        if args.mode != "baseline":
+            raise HarnessError(HARNESS_PLACEHOLDER_MESSAGE)
+        if not valid_id(args.name):
+            raise HarnessError("Use a short alphanumeric run name.")
+        if args.limit is not None and args.limit < 1:
+            raise HarnessError("Question limit must be positive.")
+        questions = load_questions(args.questions, private)
+        questions = [q for q in questions if args.split == "all" or q.get("split", "dev") == args.split]
+        if args.limit:
+            questions = questions[:args.limit]
+        if not questions:
+            raise HarnessError("No questions match the selected split.")
+        if any(q.get("images") for q in questions) and not args.vision:
+            raise HarnessError("Image questions require a vision model; pass --vision after selecting one.")
+        output = confined(results / args.name, results)
+        client = make_client(root, "solver", args.model, args.temperature)
+        run_experiment(client, questions, output, ["baseline"], args.budget)
+        print("Run saved locally in results/" + args.name + ". Inspect statuses there before grading.")
+    elif args.command == "evaluate":
+        output = confined(args.run, results)
+        answers = load_answers(args.answers, private)
+        client, questions = None, None
+        if not 512 <= args.grader_budget <= 32768:
+            raise HarnessError("Grader output-token budget must be 512..32768.")
+        if args.method == "rubric":
+            if not args.questions:
+                raise HarnessError("Rubric grading requires the original --questions file.")
+            questions = load_questions(args.questions, private)
+            if any(q.get("images") for q in questions) and not args.vision:
+                raise HarnessError("Image questions require a vision grader; select one and pass --vision.")
+            client = make_client(root, "grader", args.grader_model)
+        evaluate_run(output, answers, args.method, questions=questions, client=client,
+                     grader_budget=args.grader_budget, evaluation_name=args.name)
+        print("Evaluation saved inside the run directory. Keep all results private.")
+
+
+def main():
+    os.umask(0o077)
+    args = parser().parse_args()
+    try:
+        dispatch(args)
+    except (HarnessError, ClientError) as exc:
+        print("Error: " + str(exc), file=sys.stderr)
+        return 2
+    except (OSError, UnicodeError, KeyError, TypeError, ValueError):
+        # Never dump provider responses, credentials or exam data via tracebacks.
+        print("Error: local file or format problem. Check paths and schemas; use a fresh run/evaluation name.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

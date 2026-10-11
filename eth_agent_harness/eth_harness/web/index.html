@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="ui-token" content="__UI_TOKEN__">
+  <meta name="color-scheme" content="light">
+  <title>ETH Agent Lab</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <button id="sidebar-scrim" class="scrim" aria-label="Close navigation" hidden></button>
+  <aside class="sidebar" id="sidebar" aria-label="Experiments">
+    <a class="brand" href="/" aria-label="ETH Agent Lab home"><span class="brand-mark" aria-hidden="true">a<span>↗</span></span><span>Agent Lab<span class="brand-subtitle">ETH · D-MAVT</span></span></a>
+    <button id="new-question" class="new-question"><span aria-hidden="true">＋</span> New question <kbd>⌘ K</kbd></button>
+    <div class="sidebar-label">YOUR EXPERIMENTS <span id="history-count">0</span></div>
+    <nav id="history" class="history" aria-label="Recent experiments"><p class="history-empty">Your experiments will appear here.</p></nav>
+    <div class="sidebar-bottom">
+      <button id="settings-button" class="sidebar-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg> Run settings <span>↗</span></button>
+      <div class="local-status"><span class="status-dot"></span><div>Local workspace<small>Private by design</small></div></div>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <header class="topbar">
+      <div class="topbar-left"><button id="menu-button" class="icon-button mobile-only" aria-label="Open navigation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><span class="workspace-title">Playground</span><span class="topbar-divider">/</span><span id="topbar-label">New experiment</span></div>
+      <span class="connection-badge"><span class="status-dot"></span><span id="connection-label">Local · Swiss AI</span></span>
+    </header>
+
+    <div id="main-scroll" class="main-scroll">
+      <div id="setup-notice" class="setup-notice" hidden><span class="notice-symbol" aria-hidden="true">i</span><div><strong>Explore with the demo</strong><span>Live runs are disabled. Configure the local server and your .env to connect Swiss AI.</span></div><button id="setup-details" class="text-button">Setup details ↗</button></div>
+      <div id="page-error" class="inline-error page-error" role="alert" hidden></div>
+      <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+        <div class="eyebrow"><span class="mini-spark" aria-hidden="true">✳</span> THE ENGINEERING PLAYGROUND</div>
+        <h1 id="welcome-title">Exam questions.<br><span>Baseline accuracy.</span></h1>
+        <p class="welcome-copy">Test how well a model solves exam questions.<br class="desktop-break"> Review its answers and evaluate them separately.</p>
+        <div class="capability-row"><span><span class="mini-dot neutral"></span> Baseline · direct answer</span><span class="placeholder-label"><span class="mini-dot neutral"></span> Harness & comparisons · placeholder</span></div>
+        <div class="starter-grid">
+          <button class="starter-card" data-sample="A 4 kg block is pulled horizontally by a constant net force of 18 N on a frictionless surface. Find its acceleration in m/s^2."><span class="starter-icon" aria-hidden="true">↗</span><strong>Start with mechanics</strong><span>Force, mass, and acceleration</span><span class="starter-arrow" aria-hidden="true">↗</span></button>
+          <button class="starter-card" data-sample="A 2 kg mass of water has a specific heat capacity of 4180 J/(kg K). How much heat in J is needed to raise its temperature by 15 K? Ignore losses."><span class="starter-icon" aria-hidden="true">≈</span><strong>Try a thermal problem</strong><span>Energy, units, and assumptions</span><span class="starter-arrow" aria-hidden="true">↗</span></button>
+          <button id="demo-button" class="starter-card demo-card"><span class="starter-icon" aria-hidden="true">▸</span><strong>Explore a baseline demo</strong><span>Synthetic results · no API needed</span><span class="starter-arrow" aria-hidden="true">↗</span></button>
+        </div>
+      </section>
+
+      <section id="experiment" class="experiment" hidden aria-label="Experiment results">
+        <div class="experiment-heading"><div><div class="eyebrow" id="experiment-eyebrow">EXPERIMENT</div><h1 id="experiment-title">Your baseline experiment</h1></div><span id="experiment-kind" class="tag" hidden>Demo</span></div>
+        <div id="question-card" class="question-card"><div class="question-label">QUESTION</div><p id="question-text"></p><div id="question-images" class="question-images"></div></div>
+        <div id="job-status" class="job-status" role="status" aria-live="polite" hidden><span class="spinner" aria-hidden="true"></span><span id="job-stage">Starting experiment…</span></div>
+        <div id="results" class="results-grid"></div>
+        <section id="evaluation-results" class="evaluation-results" aria-label="Evaluation results" hidden></section>
+        <details id="grading-panel" class="grading-panel" hidden>
+          <summary><span><span class="grading-icon" aria-hidden="true">✓</span><strong>Evaluate this experiment</strong><span class="summary-subtitle">Add a reference to measure accuracy</span></span><span class="chevron" aria-hidden="true">⌄</span></summary>
+          <form id="grade-form" class="grade-form">
+            <div class="grade-intro">References are used only by the separate grader. They are never sent to the solver.</div>
+            <div class="segmented grade-method" role="group" aria-label="Grading method"><button type="button" class="selected" data-method="numeric" aria-pressed="true">Numeric check</button><button type="button" data-method="rubric" aria-pressed="false">Rubric grading</button></div>
+            <div id="numeric-fields" class="numeric-fields">
+              <label>Expected value<input id="expected-value" type="number" step="any" placeholder="e.g. 4.5" required></label>
+              <label>Unit<input id="expected-unit" type="text" placeholder="e.g. m/s^2" maxlength="200"></label>
+              <label>Absolute tolerance<input id="absolute-tolerance" type="number" step="any" min="0" value="0.01" required></label>
+              <label>Relative tolerance<input id="relative-tolerance" type="number" step="any" min="0" value="0" required></label>
+              <p class="field-hint full-width">Numeric grading checks the final value within your tolerance and requires matching unit spelling.</p>
+            </div>
+            <div id="rubric-fields" class="rubric-fields" hidden>
+              <label>Reference answer<textarea id="reference-answer" rows="3" placeholder="Enter the official worked solution for the grader only."></textarea></label>
+              <div class="criteria-heading"><span>Grading criteria</span><button id="add-criterion" type="button" class="text-button">＋ Add criterion</button></div>
+              <div id="criteria"></div>
+              <label>Grading model<input id="grader-model" type="text" list="model-options" placeholder="Use the configured model"></label>
+              <label class="check-label"><input id="grader-vision" type="checkbox">This grading model supports images</label>
+              <p class="field-hint">Rubric grading uses Swiss AI and is provisional. Calibrate grades against a human assessment.</p>
+            </div>
+            <div id="grade-error" class="inline-error" role="alert" hidden></div>
+            <div class="grade-actions"><span id="grade-method-note">Runs locally · no API call</span><button id="grade-button" type="submit" class="primary-button">Evaluate answers <span aria-hidden="true">↗</span></button></div>
+          </form>
+        </details>
+      </section>
+    </div>
+
+    <div class="composer-area">
+      <form id="question-form" class="composer">
+        <div id="attachments" class="attachments" hidden></div>
+        <label class="sr-only" for="question-input">Engineering question</label>
+        <textarea id="question-input" rows="2" placeholder="Ask an engineering question…" maxlength="50000"></textarea>
+        <div class="composer-controls">
+          <div class="composer-tools"><button id="attach-button" type="button" class="icon-button" aria-label="Attach question figures" title="Attach question figures"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12.5l6.9-6.9a3.2 3.2 0 014.5 4.5l-9.1 9.1a5 5 0 01-7.1-7.1l9.2-9.2M6 14.5l8.9-8.9"/></svg></button><input id="image-input" type="file" accept="image/png,image/jpeg" multiple hidden><div class="segmented run-mode" role="group" aria-label="Run mode"><button type="button" data-mode="baseline" class="selected" aria-pressed="true">Baseline</button><button type="button" data-mode="both" data-placeholder="true" aria-pressed="false" disabled title="Comparison is a placeholder while we focus on baseline evaluation">Compare <small>Placeholder</small></button><button type="button" data-mode="harness" data-placeholder="true" aria-pressed="false" disabled title="Harness is a placeholder while we focus on baseline evaluation">Harness <small>Placeholder</small></button></div></div>
+          <div class="send-group"><span id="send-hint">⌘ ↵</span><button id="send-button" type="submit" class="send-button" aria-label="Run baseline" title="Run baseline"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div>
+        </div>
+        <div id="composer-error" class="inline-error" role="alert" hidden></div>
+      </form>
+      <div class="composer-footer"><span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 018 0v2M3 7h10v7H3z"/></svg> Data stays in your local workspace. Live requests go to Swiss AI.</span><span>Each question is a fresh experiment.</span></div>
+    </div>
+  </main>
+
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+    <div class="dialog-heading"><div><div class="eyebrow">CONFIGURATION</div><h2 id="settings-title">Run settings</h2></div><button id="close-settings" class="icon-button" aria-label="Close settings">×</button></div>
+    <div class="settings-body">
+      <label>Solver model<div class="input-action"><input id="solver-model" type="text" list="model-options" placeholder="Use the model from .env"><button id="load-models" class="secondary-button" type="button">Load models</button></div></label>
+      <datalist id="model-options"></datalist>
+      <p id="models-note" class="field-hint">Enter a Swiss AI model ID, or leave blank to use your local configuration.</p>
+      <label>Total output-token budget<input id="token-budget" type="number" min="512" max="32768" step="1" value="4096"></label>
+      <p class="field-hint">Maximum output tokens for the baseline answer. Harness and comparison runs are placeholders and are disabled.</p>
+      <label class="check-label"><input id="solver-vision" type="checkbox">This solver model supports images</label>
+      <div class="settings-note"><strong>Connect your local workspace</strong><p>Set your Swiss AI key and model in the git-ignored <code>.env</code> file, following the README. Restart without demo-only mode to enable live requests. Keys are never entered in this interface.</p></div>
+      <div id="settings-error" class="inline-error" role="alert" hidden></div>
+    </div>
+    <div class="dialog-actions"><span>Settings apply to your next run.</span><button id="save-settings" class="primary-button">Done</button></div>
+  </dialog>
+</body>
+</html>

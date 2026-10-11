@@ -1,0 +1,1 @@
+{"id":"synthetic-force","numeric":{"value":36.0,"unit":"N","atol":0.01,"rtol":0.0},"reference_answer":"Newton's second law gives F = m*a = 12*3 = 36 N.","rubric":[{"id":"law","description":"Correctly identifies the net force as mass times acceleration.","max_points":1},{"id":"result","description":"Computes the net force as 36 N with the correct unit.","max_points":1}]}

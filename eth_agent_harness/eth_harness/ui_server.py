@@ -1,0 +1,446 @@
+"""Loopback-only UI. No external assets, telemetry, or credential-bearing responses."""
+from __future__ import annotations
+
+import base64
+import binascii
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import threading
+from urllib.parse import urlsplit
+
+from .client import ClientError
+from .experiment import evaluate_run, load_run, run_experiment
+from .solver import HARNESS_PLACEHOLDER_MESSAGE
+from .storage import (HarnessError, confined, load_answers, load_questions, local_area,
+                      read_jsonl, read_record, strict_json, valid_id, write_new)
+
+MAX_BODY = 24 * 1024 * 1024
+WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
+             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+             "/style.css": ("style.css", "text/css; charset=utf-8")}
+
+
+def write_bytes_new(path: Path, data: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def write_row(path: Path, row: dict):
+    write_bytes_new(path, (json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n").encode())
+
+
+def new_name(prefix: str) -> str:
+    return prefix + "-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+
+
+class UIApp:
+    def __init__(self, root: Path, demo_only: bool = False):
+        self.root = root.resolve()
+        self.private = local_area(root, "private")
+        self.results = local_area(root, "results")
+        self.demo_only = demo_only
+        self.token = secrets.token_urlsafe(32)
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict] = {}
+        self._active: str | None = None
+
+    def _stage(self, job_id, stage):
+        with self._lock:
+            self._jobs[job_id]["stage"] = stage
+
+    def _start(self, worker):
+        with self._lock:
+            if self._active is not None:
+                raise HarnessError("An experiment is already running. Wait for it to finish.")
+            # Keep only a bounded amount of job metadata; saved runs live on disk.
+            if len(self._jobs) >= 50:
+                self._jobs.pop(next(iter(self._jobs)))
+            job_id = secrets.token_hex(16)
+            self._jobs[job_id] = {"status": "running", "stage": "Preparing experiment", "run_id": None}
+            self._active = job_id
+
+        def perform():
+            try:
+                run_id = worker(job_id)
+                final = {"status": "done", "stage": "Complete", "run_id": run_id}
+            except (HarnessError, ClientError) as exc:
+                final = {"status": "failed", "stage": "Stopped", "run_id": None, "error": str(exc)}
+            except Exception:
+                final = {"status": "failed", "stage": "Stopped", "run_id": None,
+                         "error": "The local operation could not finish. Check input formats and local configuration."}
+            with self._lock:
+                self._jobs[job_id] = final
+                self._active = None
+
+        threading.Thread(target=perform, name="local-harness-job", daemon=True).start()
+        return {"job_id": job_id}
+
+    def job(self, identifier):
+        with self._lock:
+            if identifier not in self._jobs:
+                raise HarnessError("Job not found. Reload saved experiments if the server restarted.")
+            return dict(self._jobs[identifier])
+
+    def _run_path(self, identifier):
+        if not valid_id(identifier):
+            raise HarnessError("Invalid experiment identifier.")
+        return confined(self.results / identifier, self.results)
+
+    def _input_path(self, run: Path):
+        metadata_path = run / "ui.json"
+        if not metadata_path.exists():
+            return None
+        metadata = read_record(confined(metadata_path, run))
+        value = metadata.get("question_file")
+        if not isinstance(value, str) or Path(value).is_absolute() or ".." in Path(value).parts:
+            raise HarnessError("Invalid local question snapshot.")
+        return confined(self.private / value, self.private)
+
+    def state(self):
+        runs = []
+        if self.results.exists():
+            candidates = [p for p in self.results.iterdir() if not p.is_symlink() and p.is_dir() and valid_id(p.name)]
+            for path in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[:100]:
+                try:
+                    manifest, _ = load_run(path)
+                    if self.demo_only and manifest["kind"] != "synthetic_offline":
+                        continue
+                    title = "Saved experiment"
+                    question_path = self._input_path(path)
+                    if question_path:
+                        title = str(read_jsonl(question_path)[0]["question"])[:100]
+                    elif manifest["kind"] == "synthetic_offline":
+                        title = "Synthetic grading example"
+                    else:
+                        title = str(manifest["questions"][0]["id"])
+                    runs.append({"id": path.name, "title": title, "created_at": manifest["created_at"],
+                                 "model": manifest["solver_model"], "kind": manifest["kind"],
+                                 "modes": manifest["modes"], "question_count": len(manifest["questions"])})
+                except (OSError, ValueError, TypeError, KeyError):
+                    # A partial or invalid run is never presented as a complete result.
+                    continue
+        with self._lock:
+            return {"demo_only": self.demo_only, "busy": self._active is not None,
+                    "active_job": self._active, "runs": runs}
+
+    def detail(self, identifier):
+        path = self._run_path(identifier)
+        manifest, records = load_run(path)
+        if self.demo_only and manifest["kind"] != "synthetic_offline":
+            raise HarnessError("Demo mode only opens synthetic experiments.")
+        question_path = self._input_path(path)
+        question, images = None, []
+        if question_path:
+            questions = load_questions(question_path, self.private)
+            if len(questions) == 1:
+                question = questions[0]["question"]
+                images = [p["image_url"]["url"] for p in questions[0]["_content"] if p["type"] == "image_url"]
+        evaluations = []
+        for folder in sorted(path.iterdir()):
+            if folder.is_symlink() or not folder.is_dir() or not valid_id(folder.name):
+                continue
+            report_path = folder / "report.json"
+            if not report_path.exists():
+                continue
+            report = read_record(confined(report_path, path))
+            grades = []
+            for record in records:
+                grade_path = folder / f"{record['mode']}--{record['id']}.json"
+                if grade_path.exists():
+                    grades.append(read_record(confined(grade_path, path)))
+            evaluations.append({"name": folder.name, "report": report, "grades": grades})
+        evaluations.sort(key=lambda item: item["report"].get("created_at", ""))
+        public_manifest = {key: manifest[key] for key in ("created_at", "solver_model", "kind", "total_output_token_budget", "modes")}
+        return {"id": identifier, "question": question, "images": images, "manifest": public_manifest,
+                "records": records, "evaluations": evaluations, "can_grade": question_path is not None and len(manifest["questions"]) == 1}
+
+    def models(self):
+        if self.demo_only:
+            raise HarnessError("Model discovery is disabled in offline demo mode.")
+        from .__main__ import make_client
+        return {"models": make_client(self.root, "solver", model="model-list-only").list_models()}
+
+    def _prepare_input(self, identifier, question, images):
+        directory = confined(self.private / "ui" / identifier, self.private)
+        directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+        filenames = []
+        for index, (extension, data) in enumerate(images):
+            filename = f"figure-{index + 1}.{extension}"
+            write_bytes_new(directory / filename, data)
+            filenames.append(filename)
+        question_path = directory / "questions.jsonl"
+        write_row(question_path, {"id": "chat-question", "question": question, "images": filenames, "split": "dev"})
+        return question_path, load_questions(question_path, self.private)
+
+    @staticmethod
+    def _images(items):
+        if not isinstance(items, list) or len(items) > 8:
+            raise HarnessError("Attach up to eight PNG or JPEG question figures.")
+        images = []
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"data"} or not isinstance(item["data"], str):
+                raise HarnessError("Invalid image attachment.")
+            match = re.fullmatch(r"data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)", item["data"])
+            if not match:
+                raise HarnessError("Only inline PNG and JPEG images are accepted.")
+            try:
+                data = base64.b64decode(match.group(2), validate=True)
+            except (ValueError, binascii.Error):
+                raise HarnessError("Invalid image encoding.") from None
+            if len(data) > 8_000_000 or not data:
+                raise HarnessError("Each image must be smaller than 8 MB.")
+            extension = "png" if match.group(1) == "png" else "jpg"
+            prefix = b"\x89PNG\r\n\x1a\n" if extension == "png" else b"\xff\xd8\xff"
+            if not data.startswith(prefix):
+                raise HarnessError("The image format does not match its content.")
+            images.append((extension, data))
+        return images
+
+    def start_run(self, payload):
+        if self.demo_only:
+            raise HarnessError("Live inference is disabled in offline demo mode. Use the synthetic demo.")
+        allowed = {"question", "mode", "model", "budget", "vision", "images"}
+        if not isinstance(payload, dict) or set(payload) != allowed:
+            raise HarnessError("Run requests may contain questions and settings only, never reference answers or rubrics.")
+        question, mode, model, budget = (payload[k] for k in ("question", "mode", "model", "budget"))
+        if not isinstance(question, str) or not 1 <= len(question.strip()) <= 100000:
+            raise HarnessError("Enter a question of up to 100,000 characters.")
+        if mode != "baseline":
+            raise HarnessError(HARNESS_PLACEHOLDER_MESSAGE)
+        if not isinstance(model, str) or len(model) > 512:
+            raise HarnessError("Select a valid model ID.")
+        if type(budget) is not int or not 512 <= budget <= 32768:
+            raise HarnessError("Output-token budget must be between 512 and 32768.")
+        if type(payload["vision"]) is not bool:
+            raise HarnessError("Invalid vision setting.")
+        images = self._images(payload["images"])
+        if images and not payload["vision"]:
+            raise HarnessError("Select a vision-capable model and enable vision to use figures.")
+
+        def worker(job_id):
+            from .__main__ import make_client
+            client = make_client(self.root, "solver", model=model.strip() or None)
+            identifier = new_name("chat")
+            question_path, questions = self._prepare_input(identifier, question, images)
+            traced = self._progress_client(client, job_id)
+            run_experiment(traced, questions, self._run_path(identifier), ["baseline"], budget)
+            write_new(self._run_path(identifier) / "ui.json", {"question_file": question_path.relative_to(self.private).as_posix()})
+            return identifier
+
+        return self._start(worker)
+
+    def _progress_client(self, client, job_id):
+        app = self
+
+        class ProgressClient:
+            model = client.model
+            temperature = client.temperature
+
+            def complete(self, messages, max_tokens):
+                system = messages[0]["content"]
+                if "provisional engineering answer grader" in system:
+                    stage = "Grading answers against the rubric"
+                elif "restricted numerical calculator" in system:
+                    stage = "Harness placeholder · planning equations"
+                elif "local calculator results" in system:
+                    stage = "Harness placeholder · checking the final answer"
+                else:
+                    stage = "Baseline · solving the question"
+                app._stage(job_id, stage)
+                return client.complete(messages, max_tokens=max_tokens)
+
+        return ProgressClient()
+
+    def start_demo(self):
+        def worker(job_id):
+            from .__main__ import DemoClient
+            identifier = new_name("demo")
+            question = "An ideal cart of mass 12 kg accelerates at 3 m/s^2. What is the net force? Give the result in N and explain the governing equation."
+            question_path, questions = self._prepare_input(identifier, question, [])
+            run_experiment(self._progress_client(DemoClient(), job_id), questions, self._run_path(identifier),
+                           ["baseline"], 4096, "synthetic_offline")
+            write_new(self._run_path(identifier) / "ui.json", {"question_file": question_path.relative_to(self.private).as_posix()})
+            reference = {"chat-question": {"id": "chat-question", "numeric": {"value": 36, "unit": "N", "atol": 0.01, "rtol": 0}}}
+            evaluate_run(self._run_path(identifier), reference, "numeric")
+            return identifier
+
+        return self._start(worker)
+
+    def start_grade(self, payload):
+        allowed = {"run_id", "method", "numeric", "reference_answer", "rubric", "grader_model", "vision"}
+        if not isinstance(payload, dict) or set(payload) - allowed or not {"run_id", "method"} <= set(payload):
+            raise HarnessError("Invalid grading request.")
+        identifier, method = payload["run_id"], payload["method"]
+        run = self._run_path(identifier)
+        manifest, _ = load_run(run)
+        if self.demo_only and (method == "rubric" or manifest["kind"] != "synthetic_offline"):
+            raise HarnessError("Only local synthetic numeric grading is available in demo mode.")
+        if method not in {"numeric", "rubric"}:
+            raise HarnessError("Select numeric or rubric grading.")
+        if len(manifest["questions"]) != 1 or self._input_path(run) is None:
+            raise HarnessError("Use the command-line evaluator for saved batch experiments.")
+        if type(payload.get("vision", False)) is not bool:
+            raise HarnessError("Invalid grader vision setting.")
+        grader_model = payload.get("grader_model", "")
+        if not isinstance(grader_model, str) or len(grader_model) > 512:
+            raise HarnessError("Select a valid grader model ID.")
+        row = {"id": manifest["questions"][0]["id"]}
+        if method == "numeric":
+            row["numeric"] = payload.get("numeric")
+        else:
+            row["rubric"] = payload.get("rubric")
+            row["reference_answer"] = payload.get("reference_answer", "")
+
+        def worker(job_id):
+            from .__main__ import make_client
+            self._stage(job_id, "Preparing separate grading")
+            question_path = self._input_path(run)
+            reference_path = confined(question_path.parent / (new_name("references") + ".jsonl"), self.private)
+            write_row(reference_path, row)
+            references = load_answers(reference_path, self.private)
+            client, questions = None, None
+            if method == "rubric":
+                questions = load_questions(question_path, self.private)
+                if any(q.get("images") for q in questions) and not payload.get("vision", False):
+                    raise HarnessError("Enable vision and select a vision-capable grader for this question.")
+                client = self._progress_client(make_client(self.root, "grader", model=grader_model.strip() or None), job_id)
+            evaluate_run(run, references, method, questions=questions, client=client, evaluation_name=new_name("grade"))
+            return identifier
+
+        return self._start(worker)
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # Suppress tracebacks, request bodies and client identifiers.
+        pass
+
+
+def make_server(root: Path, port=8765, demo_only=False) -> LocalServer:
+    app = UIApp(root, demo_only)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "LocalHarness"
+        sys_version = ""
+
+        def log_message(self, *args):
+            pass
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(20)
+
+        def _send(self, status, data, mime="application/json; charset=utf-8"):
+            if not isinstance(data, bytes):
+                data = json.dumps(data, ensure_ascii=True, allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorize(self, api):
+            expected = f"127.0.0.1:{self.server.server_port}"
+            if self.headers.get("Host") != expected:
+                raise HarnessError("Open this app using its 127.0.0.1 address.")
+            origin = self.headers.get("Origin")
+            if origin is not None and origin != "http://" + expected:
+                raise HarnessError("Cross-origin requests are not allowed.")
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                raise HarnessError("Cross-site requests are not allowed.")
+            if api and not secrets.compare_digest(self.headers.get("X-UI-Token", ""), app.token):
+                raise HarnessError("Refresh this local app to restore its session.")
+
+        def do_GET(self):
+            try:
+                parsed = urlsplit(self.path)
+                if parsed.query or parsed.netloc or parsed.fragment:
+                    raise HarnessError("Use a local route without query parameters.")
+                path = parsed.path
+                self._authorize(path.startswith("/api/"))
+                if path in WEB_FILES:
+                    filename, mime = WEB_FILES[path]
+                    data = (Path(__file__).parent / "web" / filename).read_bytes()
+                    if filename == "index.html":
+                        data = data.replace(b"__UI_TOKEN__", app.token.encode("ascii"))
+                    self._send(200, data, mime)
+                elif path == "/api/state":
+                    self._send(200, app.state())
+                elif re.fullmatch(r"/api/jobs/[a-f0-9]{32}", path):
+                    self._send(200, app.job(path.rsplit("/", 1)[1]))
+                elif path.startswith("/api/runs/"):
+                    self._send(200, app.detail(path.removeprefix("/api/runs/")))
+                elif path == "/favicon.ico":
+                    self._send(204, b"", "image/x-icon")
+                else:
+                    self._send(404, {"error": "Page not found."})
+            except (HarnessError, ClientError) as exc:
+                self._send(400, {"error": str(exc)})
+            except Exception:
+                self._send(400, {"error": "This local result could not be opened. Check its files locally."})
+
+        def do_POST(self):
+            try:
+                self._authorize(True)
+                if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+                    raise HarnessError("Send a JSON request.")
+                if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Encoding", "identity") != "identity":
+                    raise HarnessError("Encoded request bodies are not accepted.")
+                try:
+                    length = int(self.headers.get("Content-Length", ""))
+                except ValueError:
+                    raise HarnessError("Invalid request length.") from None
+                if not 0 < length <= MAX_BODY:
+                    raise HarnessError("Request exceeds 24 MB. Use fewer or smaller figures.")
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    raise HarnessError("Incomplete request.")
+                payload = strict_json(data.decode("utf-8"))
+                if self.path == "/api/run":
+                    result = app.start_run(payload)
+                elif self.path == "/api/grade":
+                    result = app.start_grade(payload)
+                elif self.path == "/api/demo" and payload == {}:
+                    result = app.start_demo()
+                elif self.path == "/api/models" and payload == {}:
+                    result = app.models()
+                else:
+                    raise HarnessError("Unknown action or invalid request.")
+                self._send(200, result)
+            except (HarnessError, ClientError) as exc:
+                self._send(400, {"error": str(exc)})
+            except Exception:
+                self._send(400, {"error": "The request could not be processed. No provider details are exposed."})
+
+    server = LocalServer(("127.0.0.1", port), Handler)
+    server.app = app
+    return server
+
+
+def serve(root: Path, port=8765, demo_only=False):
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise HarnessError("Choose a local port from 1024 to 65535.")
+    server = make_server(root, port, demo_only)
+    print(f"Local harness UI: http://127.0.0.1:{server.server_port}", flush=True)
+    print("Offline demo mode." if demo_only else "No API requests occur until you choose a live action in the UI.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

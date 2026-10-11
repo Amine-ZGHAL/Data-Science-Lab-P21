@@ -1,0 +1,11 @@
+#!/bin/sh
+project_root=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd) || exit 1
+workspace_root=$project_root
+if [ ! -f "$workspace_root/uv.lock" ]; then
+    workspace_root=$(dirname "$project_root")
+fi
+if [ -f "$workspace_root/uv.lock" ]; then
+    exec uv run --locked --no-env-file --no-sync --project "$workspace_root" python "$project_root/scripts/check_staged.py" --project-root "$project_root"
+fi
+# Standalone fixture repositories have no shared uv workspace.
+exec python3 "$project_root/scripts/check_staged.py" --project-root "$project_root"
