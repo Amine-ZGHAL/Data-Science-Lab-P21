@@ -3,18 +3,58 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import sys
 import time
 
-from extract_exam import (
-    Extraction, ExtractionError, FIGURE_PLACEHOLDER, validate_paths, write_output,
-)
+FIGURE_PLACEHOLDER = "[FIGURE OMITTED: consult the original PDF if this question depends on it.]"
+
+
+class ExtractionError(ValueError):
+    """A conversion could not produce a complete, usable text export."""
+
+
+@dataclass(frozen=True)
+class Extraction:
+    markdown: str
+    page_count: int
+    figure_count: int
+    empty_pages: tuple[int, ...]
 
 
 MODEL_NAME = "PaddleOCR-VL-1.6-0.9B"
 PIPELINE_VERSION = "v1.6"
+
+
+def validate_paths(source: Path, output: Path) -> tuple[Path, Path]:
+    source = source.expanduser().resolve()
+    # Do not resolve the final output component: a dangling symlink also counts
+    # as an existing destination and must not redirect this write.
+    output = output.expanduser().absolute()
+    if source.suffix.lower() != ".pdf" or not source.is_file():
+        raise ExtractionError("Input must be one existing local .pdf file, not a directory or URL.")
+    if output.suffix.lower() != ".md":
+        raise ExtractionError("Output must have a .md extension.")
+    if source == output.resolve():
+        raise ExtractionError("Input and output must be different files.")
+    if output.exists() or output.is_symlink():
+        raise ExtractionError("Output already exists. Choose a different --output path.")
+    return source, output
+
+
+def write_output(output: Path, markdown: str) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation also protects against an output appearing during a
+    # long model run. Only remove a file that this invocation created.
+    with output.open("x", encoding="utf-8") as stream:
+        try:
+            stream.write(markdown)
+            stream.flush()
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
 
 
 def make_pipeline(device: str):
@@ -22,7 +62,7 @@ def make_pipeline(device: str):
         from paddleocr import PaddleOCRVL
     except ImportError as exc:
         raise ExtractionError(
-            "Install the separate Paddle environment described in README.md "
+            "Install the Paddle environment described in README.md "
             "(requirements-paddle.txt)."
         ) from exc
     return PaddleOCRVL(

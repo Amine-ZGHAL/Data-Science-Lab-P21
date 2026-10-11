@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import extract_paddle as extractor
-from extract_exam import Extraction, ExtractionError, FIGURE_PLACEHOLDER
+from extract_paddle import Extraction, ExtractionError, FIGURE_PLACEHOLDER
 
 
 class Page(dict):
@@ -77,6 +77,55 @@ class PaddleTests(unittest.TestCase):
         self.assertEqual(settings["vl_rec_backend"], "native")
         self.assertFalse(settings["use_chart_recognition"])
         self.assertEqual(settings["markdown_ignore_labels"], [])
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "synthetic.pdf"
+        # A path-validation fixture, never passed to a real PDF parser.
+        self.source.write_bytes(b"synthetic test input")
+        self.output = self.root / "result.md"
+
+    def run_cli(self, *extra):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return extractor.main([str(self.source), "--output", str(self.output), *extra])
+
+    def test_success_writes_markdown_and_preserves_input(self):
+        result = extractor.Extraction("Problem 1: $x^2$\n", 1, 0, ())
+        with patch.object(extractor, "convert_pdf", return_value=result) as convert:
+            self.assertEqual(self.run_cli(), 0)
+        self.assertEqual(self.output.read_text(), result.markdown)
+        self.assertEqual(self.source.read_bytes(), b"synthetic test input")
+        convert.assert_called_once_with(self.source.resolve(), "cpu")
+
+    def test_existing_output_fails_before_conversion(self):
+        self.output.write_text("Keep me")
+        with patch.object(extractor, "convert_pdf") as convert:
+            self.assertEqual(self.run_cli(), 1)
+        convert.assert_not_called()
+        self.assertEqual(self.output.read_text(), "Keep me")
+
+    def test_failed_conversion_leaves_no_output(self):
+        with patch.object(extractor, "convert_pdf", side_effect=extractor.ExtractionError("partial")):
+            self.assertEqual(self.run_cli(), 1)
+        self.assertFalse(self.output.exists())
+
+    def test_write_race_does_not_overwrite_new_file(self):
+        extractor.validate_paths(self.source, self.output)
+        self.output.write_text("Created by another process")
+        with self.assertRaises(FileExistsError):
+            extractor.write_output(self.output, "Replacement")
+        self.assertEqual(self.output.read_text(), "Created by another process")
+
+    def test_directory_and_dangling_symlink_rejected(self):
+        with self.assertRaises(extractor.ExtractionError):
+            extractor.validate_paths(self.root, self.output)
+        self.output.symlink_to(self.root / "missing.md")
+        with self.assertRaises(extractor.ExtractionError):
+            extractor.validate_paths(self.source, self.output)
 
 
 if __name__ == "__main__":
