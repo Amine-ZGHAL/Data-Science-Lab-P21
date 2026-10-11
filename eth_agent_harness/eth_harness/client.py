@@ -25,10 +25,41 @@ API_HOST = "api.swissai.svc.cscs.ch"
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MACOS_CA_FILE = "/etc/ssl/cert.pem"
+DEFAULT_CONNECT_TIMEOUT = 30
+DEFAULT_RESPONSE_TIMEOUT = 600
 
 
 class ClientError(ValueError):
     """A safe-to-display error that never includes request or response bodies."""
+
+
+class EmptyAnswerError(ClientError):
+    """An empty final answer with safe completion metadata, never reasoning text."""
+
+    def __init__(
+        self,
+        *,
+        finish_reason: str,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        reasoning_present: bool,
+        reasoning_tokens: int | None = None,
+    ) -> None:
+        self.finish_reason = finish_reason
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.reasoning_present = reasoning_present
+        self.reasoning_tokens = reasoning_tokens
+        if finish_reason == "length":
+            message = ("The model exhausted its output budget before returning a final answer. "
+                       "Try a higher output budget. No retry was attempted.")
+        elif reasoning_present:
+            message = ("The model returned reasoning without a final answer. "
+                       "No retry was attempted.")
+        else:
+            message = ("The model completed the request with an empty final answer. "
+                       "No retry was attempted.")
+        super().__init__(message)
 
 
 def verified_ssl_context() -> ssl.SSLContext:
@@ -81,7 +112,7 @@ def _reject_constant(_: str) -> None:
 class SwissClient:
     """Authenticated inference client; credentials are intentionally absent from repr."""
 
-    __slots__ = ("_api_key", "base_url", "model", "temperature", "timeout")
+    __slots__ = ("_api_key", "base_url", "model", "temperature", "timeout", "connect_timeout", "reasoning_effort")
 
     def __init__(
         self,
@@ -89,7 +120,10 @@ class SwissClient:
         api_key: str,
         model: str,
         temperature: float = 0.0,
-        timeout: float = 120,
+        timeout: float = DEFAULT_RESPONSE_TIMEOUT,
+        *,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        reasoning_effort: str | None = None,
     ) -> None:
         if (
             not isinstance(base_url, str)
@@ -131,12 +165,20 @@ class SwissClient:
         if not _finite_number(temperature) or not 0 <= temperature <= 2:
             raise ClientError("Temperature must be a finite number from 0 to 2.")
         if not _finite_number(timeout) or not 0 < timeout <= 3600:
-            raise ClientError("Timeout must be a finite number from 0 to 3600 seconds.")
+            raise ClientError("Response timeout must be a finite number greater than 0 and at most 3600 seconds.")
+        if not _finite_number(connect_timeout) or not 0 < connect_timeout <= 120:
+            raise ClientError("Connection timeout must be a finite number greater than 0 and at most 120 seconds.")
+        if reasoning_effort not in (None, "low", "high", "max"):
+            raise ClientError("Reasoning effort must be low, high, max, or unspecified.")
+        if reasoning_effort is not None and model.rsplit("/", 1)[-1].casefold() != "glm-5.3":
+            raise ClientError("Explicit reasoning effort is supported only for GLM-5.3.")
         self.base_url = BASE_URL
         self._api_key = api_key
         self.model = model
         self.temperature = float(temperature)
         self.timeout = float(timeout)
+        self.connect_timeout = float(connect_timeout)
+        self.reasoning_effort = reasoning_effort
 
     def __repr__(self) -> str:
         return "<SwissClient: direct Swiss AI connection; credentials hidden>"
@@ -152,10 +194,19 @@ class SwissClient:
                 raise ClientError("Request is too large; reduce question or image size.")
         connection = None
         response = None
+        response_timeout = min(self.timeout, DEFAULT_CONNECT_TIMEOUT) if method == "GET" and path == "models" else self.timeout
+        timeout_limit = self.connect_timeout
+        timeout_phase = "establishing HTTPS"
         try:
             connection = http.client.HTTPSConnection(
-                API_HOST, port=443, timeout=self.timeout, context=verified_ssl_context()
+                API_HOST, port=443, timeout=self.connect_timeout, context=verified_ssl_context()
             )
+            # Complete DNS/TCP/TLS setup before sending credentials. The longer
+            # inference limit applies only to the connected socket's I/O waits.
+            connection.connect()
+            connection.sock.settimeout(response_timeout)
+            timeout_limit = response_timeout
+            timeout_phase = "sending the request"
             connection.request(
                 method,
                 "/v1/" + path,
@@ -167,6 +218,7 @@ class SwissClient:
                     "Accept-Encoding": "identity",
                 },
             )
+            timeout_phase = "waiting for the response"
             response = connection.getresponse()
             # http.client does not follow redirects, and error bodies are not read.
             if not 200 <= response.status < 300:
@@ -195,7 +247,8 @@ class SwissClient:
             raise ClientError("Cannot resolve the Swiss AI API hostname. Check internet access and DNS. "
                               "No retry was attempted.") from None
         except TimeoutError:
-            raise ClientError("The Swiss AI connection timed out. Try again later. No retry was attempted.") from None
+            raise ClientError(f"The Swiss AI request timed out while {timeout_phase} "
+                              f"({timeout_limit:g}-second socket limit). No retry was attempted.") from None
         except (OSError, http.client.HTTPException, ValueError, UnicodeError):
             raise ClientError("API connection failed; no retry was attempted.") from None
         finally:
@@ -236,8 +289,8 @@ class SwissClient:
 
     def complete(self, messages: list[dict], max_tokens: int) -> Completion:
         """Make exactly one non-streamed request; report truncation to the caller."""
-        if type(max_tokens) is not int or not 1 <= max_tokens <= 1_000_000:
-            raise ClientError("max_tokens must be an integer from 1 to 1000000.")
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise ClientError("max_tokens must be a positive integer.")
         if not isinstance(messages, list) or not messages:
             raise ClientError("Provide a nonempty list of messages.")
         for message in messages:
@@ -266,14 +319,19 @@ class SwissClient:
                         ))
                     ):
                         raise ClientError("Only text and inline PNG, JPEG, or WebP images are accepted.")
-        data = self._request("POST", "chat/completions", {
+        payload = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": max_tokens,
             "stream": False,
             "n": 1,
-        })
+        }
+        # GLM-5.3's documented serving option is opt-in. Other models retain
+        # their existing request shape and the provider controls any default.
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
+        data = self._request("POST", "chat/completions", payload)
         choices = data.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise ClientError("API returned an invalid completion structure.")
@@ -287,17 +345,37 @@ class SwissClient:
         if finish_reason not in ("stop", "length"):
             raise ClientError("API returned an unsupported completion finish reason.")
         content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise ClientError("Model returned an empty answer.")
+        if content is not None and not isinstance(content, str):
+            raise ClientError("API returned an invalid completion content type.")
         usage = data.get("usage")
         if usage is None:
             usage = {}
         if not isinstance(usage, dict):
             raise ClientError("API returned invalid token usage.")
         _count(usage.get("total_tokens"))
+        input_tokens = _count(usage.get("prompt_tokens"))
+        output_tokens = _count(usage.get("completion_tokens"))
+        if content is None or not content.strip():
+            details = usage.get("completion_tokens_details")
+            if details is None:
+                details = {}
+            if not isinstance(details, dict):
+                raise ClientError("API returned invalid token usage details.")
+            reasoning_tokens = _count(details.get("reasoning_tokens"))
+            reasoning_present = any(
+                isinstance(message.get(field), str) and bool(message[field].strip())
+                for field in ("reasoning_content", "reasoning")
+            ) or (reasoning_tokens is not None and reasoning_tokens > 0)
+            raise EmptyAnswerError(
+                finish_reason=finish_reason,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                reasoning_present=reasoning_present,
+                reasoning_tokens=reasoning_tokens,
+            )
         return Completion(
             content=content,
-            input_tokens=_count(usage.get("prompt_tokens")),
-            output_tokens=_count(usage.get("completion_tokens")),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             finish_reason=finish_reason,
         )

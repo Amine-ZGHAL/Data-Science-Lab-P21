@@ -1,8 +1,15 @@
 # ETH exam baseline evaluation
 
-Current scope: measure a model's accuracy on D-MAVT exam problems using a direct
-baseline. No model training is needed. Each problem is one model request, with no
-tools and a default 4,096 output-token ceiling.
+Current scope: measure a model's accuracy on D-MAVT exams using a direct baseline.
+No model training is needed. In the browser, the complete extracted exam is sent
+in one model request, with no tools and a default 16,384 output-token ceiling.
+Answers are displayed by problem/subpart and graded manually.
+
+The baseline has no app-imposed maximum output-token budget. Enter the desired
+whole-number budget (at least 512) in Run settings; the default remains 16,384.
+The selected model's service still determines whether that request fits its
+output and context limits. Removing the app cap does not establish a Swiss AI
+maximum or change the response timeout.
 
 **Harness: placeholder. Comparison: placeholder.** The earlier harness prototype
 is retained for later work and reading historical results, but new harness and
@@ -22,29 +29,80 @@ From this folder, start the local UI and open <http://127.0.0.1:8765> in your br
 uv run --locked --no-env-file python -m eth_harness ui
 ```
 
-Try the **offline demo** to inspect a baseline answer, runtime, token usage and
-grading. It uses a fixed invented question and scripted responses, with no
-model, key or network access; its scores do not measure model quality.
-For development or a demo session with live actions disabled, start with
-`uv run --locked --no-env-file python -m eth_harness ui --demo-only` instead.
+The sidebar lists Markdown exams already produced in
+`../pdf_text_extractor/output/`. The extractor remains a separate program: the
+UI does not start extraction or read source PDFs. Both programs use the shared
+repository uv environment. To use a different extraction folder, start the UI
+with `--extractor-output /absolute/path/to/extracted-markdown`.
 
-For real questions, configure `.env` as described below. Compose a new question,
-attach local PNG/JPEG question figures, and run **Baseline**. Harness and comparison
-controls are marked as placeholders. Select a vision-capable model for figures.
-Each question is independent: earlier questions and answers are not dialogue context.
-The local history also shows existing CLI runs, with saved answers and evaluations.
+For a session containing only invented examples and no live actions, use:
 
-Grading is a separate action after solving. Numeric grading stays local; rubric
-grading uses the explicitly selected Swiss AI grader. Reference solutions and
-rubrics belong only in the grading fields and never go to the solver. Scores appear
-after grading; ungraded answers have no accuracy score. Historical comparison runs
-remain readable and retain their earlier baseline/harness results.
+```sh
+uv run --locked --no-env-file python -m eth_harness ui --demo-only
+```
+
+Demo-only mode uses a synthetic exam catalog and does not discover real extractor
+outputs. Its scripted answers require no model, key or network access and do not
+measure model quality.
+
+For a real exam:
+
+1. Select an extracted exam and review its source text locally. The extractor
+   preserves text and equations but replaces figures with placeholders. Check
+   equations, reading order, empty-page warnings and any diagram-dependent
+   questions against your PDF. It does not remove printed solutions: ensure the
+   selected Markdown contains only material the solver is allowed to receive.
+2. Select a model, set the output budget, and start the baseline. The **whole
+   exam is sent once**, with instructions to label each problem and subpart.
+   Previous answers, manual grades and notes are never added to the solver
+   request. Each new run starts independently and preserves earlier runs.
+3. Open a saved run to see its model, settings, answer parts, status, runtime and
+   token usage. Previous outcomes and grades are grouped under their exam.
+4. Grade each part manually as correct, incorrect or partial, with earned and
+   maximum points and optional notes. For an MCQ, use its official point scheme;
+   a simple one-point question can receive one or zero. There is no numerical
+   checker or model grader in this UI.
+5. Check coverage against the exam. The model may omit or merge subparts. Add
+   missing parts and assign their grades before finalizing. Save draft grades
+   while working; an exam score is final only after every listed part has been
+   graded and you have confirmed coverage. The score is total earned points
+   divided by total available points, not an average of part percentages.
+
+Manual grades and notes stay local and are versioned; saving a revision preserves
+earlier grading versions. Ungraded work is not a completed accuracy result.
+Numerical and rubric evaluation remain available only in the legacy CLI workflow
+described below. Harness development and comparisons remain placeholders.
 
 Starting or browsing the UI makes no Swiss AI request and does not read credentials.
-Live requests happen only when you click **Run**, **Load models**, or request
-**rubric grading**. Enter API keys only in your local `.env`, never in the browser
-interface. Questions, uploads and results stay in ignored local folders except
-for the inputs explicitly sent to Swiss AI by those actions.
+Live requests happen only when you start a baseline run or load the model list.
+Enter API keys only in your local `.env`, never in the browser interface. Extracted
+exam text is sent to Swiss AI only when you explicitly start its run. Answers,
+manual grades and notes are stored in ignored local results.
+
+Whole-exam requests wait up to 600 seconds of socket inactivity for a response
+by default. Connection establishment and model listing have separate 30-second
+limits. To override the response wait, set `SWISSAI_TIMEOUT_SECONDS` locally
+(greater than 0, at most 3600); existing configurations use 600 when omitted.
+Timeouts distinguish a connection failure from waiting for an answer. Requests
+are never automatically retried; a timeout does not prove the provider stopped
+processing the exam.
+
+For GLM-5.3, Run settings also offers explicit `low`, `high` or `max` reasoning
+effort. Provider default omits that parameter and preserves the existing
+baseline. The [official model card](https://huggingface.co/zai-org/GLM-5.3#note)
+says GLM-5.3 defaults to `max`; it has no non-thinking mode. Reasoning can use
+the output-token budget before a final answer is produced. To investigate an
+empty answer, try `low` effort or a larger output budget, and record the change
+when comparing accuracy. Each run saves the selected effort in its history.
+Other models must keep provider default for this control.
+
+The client uses the documented top-level `reasoning_effort` request field.
+Swiss AI gateway support has not been verified with a live request; unsupported
+settings fail explicitly without an automatic fallback or retry. Empty-answer
+runs now retain finish reason and token counts, distinguish token exhaustion
+from a completed empty response, and keep reasoning separate from final answers.
+Earlier failed runs keep their original records and cannot recover metadata
+that the old client discarded. Development checks use invented responses only.
 
 The server binds only to `127.0.0.1`; keep it local, without external web hosting,
 public tunnels or cloud previews. Use `--port 8766` if needed. Stop it with Ctrl+C.
@@ -72,7 +130,12 @@ Open `results/offline-demo/evaluation/report.md` locally. The demo uses **script
 invented responses**, not model inference. It proves the pipeline works; its scores
 say nothing about model quality. Use `--name offline-demo-2` to repeat it.
 
-## Run the first baseline evaluation
+## Legacy CLI: individual-problem baseline evaluation
+
+The existing CLI still accepts structured JSONL problems and supports its
+numerical/rubric grading commands. It is separate from the browser's extracted
+exam catalog and manual grading workflow. CLI problem runs retain their default
+4,096 output-token ceiling.
 
 1. Edit `.env` locally with your Swiss AI key. Never paste it into a chat.
 2. Run `uv run --locked --no-env-file python -m eth_harness models` to list exact model IDs, then set
@@ -98,7 +161,7 @@ Solver failures earn zero and stay in the denominator. If an API outage affected
 the run, fix the cause and rerun the batch under a fresh name; don't cherry-pick
 retries. Incomplete grading produces no report.
 
-## Input schemas
+## Legacy CLI input schemas
 
 Copy the invented fixtures in `examples/` as a format guide, but put real material
 only in `private/`. One JSON object per line. IDs must be unique and alphanumeric
@@ -115,12 +178,11 @@ Question fields:
 Unknown question fields, including `solution`, `reference_answer` and `rubric`,
 are rejected. The solver command has no answer-file argument. This checks structure;
 you must still ensure the question text and images themselves do not contain answers.
-Use your existing PDF extraction to prepare individual question text and figures
-locally, retaining enough diagram detail and checking the extraction. Keep dependent
+For this legacy CLI, prepare individual question text and figures locally,
+retaining enough diagram detail and checking the extraction. Keep dependent
 subparts together and include shared exam instructions in each relevant problem.
-This project does not include a PDF parser, an adapter for your extraction format,
-or exam-level aggregation. The batch runner accepts the JSONL schema above; an
-`exam_id` field is not currently supported.
+This JSONL schema does not support `exam_id`; the browser uses a separate adapter
+for complete extracted Markdown exams and their per-exam history.
 
 Answer fields:
 
@@ -136,7 +198,7 @@ Use numeric grading for one unambiguous numerical target. For multi-part solutio
 proofs, explanations or partial credit, use rubric grading. Fix unit conventions,
 rubrics and tolerances before evaluating held-out data.
 
-## Rubric grading
+## Legacy CLI rubric grading
 
 Choose the grader with your supervisor; this project does not invent an official
 grading model. Set `SWISSAI_GRADER_MODEL` explicitly. Only the fixed Swiss AI API is
@@ -162,7 +224,15 @@ here in a separate, smaller JSON interface.
 
 ## Results and reproducibility
 
-Each run uses a new directory and records question/image fingerprints, source-code
+Browser exam runs preserve the selected Markdown snapshot and its fingerprint,
+the selected model and request settings, the model response and parsed answer
+parts, and versioned manual grading. An exam's history can therefore contain
+multiple models and repeated runs. A Markdown extraction is not an authoritative
+list of expected answer parts; manually confirm that all parts are represented
+before finalizing the score. Extraction defects and missing figures can affect
+the result even when the model request succeeds.
+
+Legacy CLI runs each use a new directory and record question/image fingerprints, source-code
 fingerprint, model, temperature, token ceilings, response status, actual reported
 tokens, runtime and final answers. Historical harness records also include calculator
 operations. No keys are saved.
@@ -193,7 +263,7 @@ current baseline work:
   shell or network access. The baseline does not use it.
 - Paired experiment/reporting code and historical harness traces: retained so saved
   results remain readable. New harness and comparison runs are blocked.
-- Harness/comparison UI controls and result labels: explicitly marked as placeholders.
+- Harness/comparison features: retained as placeholders and unavailable for new runs.
 
 The historical prototype split a 4,096 output-token ceiling into 1,536 planning
 and 2,560 final tokens, using at most two model requests without automatic retries.

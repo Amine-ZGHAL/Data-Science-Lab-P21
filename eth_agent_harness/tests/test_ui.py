@@ -85,7 +85,7 @@ class UIWorkflowTests(UITestCase):
     def test_startup_state_and_demo_never_read_credentials_or_connect(self):
         (self.root / ".env").write_text("invalid synthetic credentials: never read this file")
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Demo is offline")):
-            self.assertEqual(self.app.state()["runs"], [])
+            self.assertEqual(self.app.legacy_state()["runs"], [])
             identifier = self.demo()
             detail = self.app.detail(identifier)
             self.assertEqual(detail["manifest"]["kind"], "synthetic_offline")
@@ -93,7 +93,7 @@ class UIWorkflowTests(UITestCase):
             self.assertEqual(detail["manifest"]["modes"], ["baseline"])
             paired = detail["evaluations"][0]["report"]["summary"]["paired"]
             self.assertIsNone(paired)
-            self.assertEqual(self.app.state()["runs"][0]["id"], identifier)
+            self.assertEqual(self.app.legacy_state()["runs"][0]["id"], identifier)
             self.assertNotIn("invalid synthetic credentials", json.dumps(detail))
 
     def test_reference_bearing_solver_payload_is_rejected_before_any_work(self):
@@ -163,7 +163,7 @@ class UIWorkflowTests(UITestCase):
             app.start_grade({"run_id": identifier, "method": "rubric"})
         with patch("eth_harness.__main__.make_client", return_value=RecordingClient()):
             live = self.finish(self.app, self.app.start_run(self.payload()))["run_id"]
-        self.assertNotIn(live, [r["id"] for r in app.state()["runs"]])
+        self.assertNotIn(live, [r["id"] for r in app.legacy_state()["runs"]])
         with self.assertRaises(HarnessError):
             app.detail(live)
 
@@ -226,7 +226,7 @@ class UIWorkflowTests(UITestCase):
         detail = self.app.detail("cli-run")
         self.assertEqual(len(detail["records"]), 2)
         self.assertFalse(detail["can_grade"])
-        self.assertEqual(self.app.state()["runs"][0]["id"], "cli-run")
+        self.assertEqual(self.app.legacy_state()["runs"][0]["id"], "cli-run")
         with self.assertRaisesRegex(HarnessError, "command-line"):
             self.app.start_grade({"run_id": "cli-run", "method": "numeric"})
 
@@ -264,7 +264,7 @@ class UIWorkflowTests(UITestCase):
     def test_ui_cli_startup_is_lazy_and_validates_port(self):
         with patch("eth_harness.ui_server.serve") as server:
             dispatch(parser().parse_args(["ui", "--demo-only", "--port", "8766"]), self.root)
-            server.assert_called_once_with(self.root, port=8766, demo_only=True)
+            server.assert_called_once_with(self.root, port=8766, demo_only=True, exam_output=None)
         for port in (0, 1023, 65536):
             with self.subTest(port=port), self.assertRaises(HarnessError):
                 dispatch(parser().parse_args(["ui", "--port", str(port)]), self.root)

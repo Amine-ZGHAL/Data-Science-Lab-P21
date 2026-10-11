@@ -6,10 +6,12 @@ import os
 import socket
 import ssl
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from eth_harness.client import (
-    API_HOST, BASE_URL, MACOS_CA_FILE, MAX_RESPONSE_BYTES, ClientError, SwissClient, verified_ssl_context,
+    API_HOST, BASE_URL, DEFAULT_CONNECT_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT,
+    MACOS_CA_FILE, MAX_RESPONSE_BYTES, ClientError, EmptyAnswerError,
+    SwissClient, verified_ssl_context,
 )
 
 
@@ -92,9 +94,117 @@ class SwissClientTests(unittest.TestCase):
         self.assertEqual(payload["model"], "synthetic-model")
         self.assertEqual(payload["max_tokens"], 100)
         self.assertFalse(payload["stream"])
+        self.assertNotIn("reasoning_effort", payload)
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer synthetic-test-key")
         self.response.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
         self.connection.close.assert_called_once()
+
+    def test_default_inference_wait_is_longer_than_connection_setup(self):
+        self.complete()
+        self.assertEqual(DEFAULT_CONNECT_TIMEOUT, 30)
+        self.assertEqual(DEFAULT_RESPONSE_TIMEOUT, 600)
+        self.assertEqual(self.factory.call_args.kwargs["timeout"], 30)
+        self.connection.connect.assert_called_once_with()
+        self.connection.sock.settimeout.assert_called_once_with(600)
+        events = self.connection.mock_calls
+        self.assertLess(events.index(call.connect()), events.index(call.sock.settimeout(600)))
+        self.assertLess(events.index(call.sock.settimeout(600)),
+                        next(i for i, event in enumerate(events) if event[0] == "request"))
+
+    def test_output_budget_has_no_app_ceiling_and_is_sent_unchanged_once(self):
+        for budget in (65536, 1_000_001):
+            with self.subTest(budget=budget):
+                self.factory.reset_mock()
+                self.client.complete([{"role": "user", "content": "Synthetic: 2 + 2?"}], budget)
+                payload = json.loads(self.connection.request.call_args.kwargs["body"])
+                self.assertEqual(payload["max_tokens"], budget)
+                self.factory.assert_called_once()
+                self.connection.request.assert_called_once()
+
+    def test_output_budget_requires_positive_integer_before_network(self):
+        for budget in (True, False, 0, -1, 512.5, "65536", None):
+            with self.subTest(budget=budget), self.assertRaisesRegex(ClientError, "positive integer"):
+                self.client.complete([{"role": "user", "content": "Synthetic: 2 + 2?"}], budget)
+        self.factory.assert_not_called()
+
+    def test_explicit_glm_reasoning_effort_is_sent_once(self):
+        for effort in ("low", "high", "max"):
+            with self.subTest(effort=effort):
+                self.factory.reset_mock()
+                self.client = SwissClient(BASE_URL, "synthetic-test-key",
+                                          "CSCS-Inference/zai-org/GLM-5.3",
+                                          reasoning_effort=effort)
+                self.complete()
+                payload = json.loads(self.connection.request.call_args.kwargs["body"])
+                self.assertEqual(payload["reasoning_effort"], effort)
+                self.assertEqual(payload["model"], "CSCS-Inference/zai-org/GLM-5.3")
+                self.assertEqual(self.client.reasoning_effort, effort)
+                self.factory.assert_called_once()
+                self.connection.request.assert_called_once()
+
+    def test_glm_reasoning_default_is_omitted_and_model_match_is_case_insensitive(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "CSCS-Inference/zai-org/GLM-5.3")
+        self.complete()
+        payload = json.loads(self.connection.request.call_args.kwargs["body"])
+        self.assertNotIn("reasoning_effort", payload)
+        self.assertIsNone(self.client.reasoning_effort)
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "glm-5.3", reasoning_effort="low")
+        self.complete()
+        payload = json.loads(self.connection.request.call_args.kwargs["body"])
+        self.assertEqual(payload["reasoning_effort"], "low")
+
+    def test_invalid_reasoning_effort_or_unsupported_model_fail_before_network(self):
+        for effort in ("", "medium", "LOW", "none", True, 1, [], {}):
+            with self.subTest(effort_type=type(effort).__name__), self.assertRaisesRegex(ClientError, "Reasoning effort"):
+                SwissClient(BASE_URL, "synthetic-test-key", "glm-5.3", reasoning_effort=effort)
+        for model in ("synthetic-model", "CSCS-Inference/zai-org/GLM-5", "GLM-5.3-other", "GLM-5.3/suffix"):
+            with self.subTest(model=model), self.assertRaisesRegex(ClientError, "only for GLM-5.3"):
+                SwissClient(BASE_URL, "synthetic-test-key", model, reasoning_effort="low")
+        self.factory.assert_not_called()
+
+    def test_configured_response_timeout_preserves_positional_compatibility(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", 0, 900,
+                                  connect_timeout=12)
+        self.complete()
+        self.assertEqual(self.client.timeout, 900)
+        self.assertEqual(self.client.connect_timeout, 12)
+        self.assertEqual(self.factory.call_args.kwargs["timeout"], 12)
+        self.connection.sock.settimeout.assert_called_once_with(900)
+
+    def test_connect_timeout_stops_before_credentials_and_never_retries(self):
+        self.connection.connect.side_effect = TimeoutError("synthetic-test-key private prompt")
+        with self.assertRaisesRegex(ClientError, "establishing HTTPS.*30-second socket limit") as caught:
+            self.complete()
+        self.assertNotIn("synthetic-test-key", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+        self.assertIn("No retry was attempted", str(caught.exception))
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.factory.assert_called_once()
+        self.connection.connect.assert_called_once()
+        self.connection.request.assert_not_called()
+        self.connection.getresponse.assert_not_called()
+        self.connection.sock.settimeout.assert_not_called()
+        self.connection.close.assert_called_once()
+
+    def test_send_and_response_timeouts_identify_phase_without_retry_or_private_details(self):
+        for method, phase in ((self.connection.request, "sending the request"),
+                              (self.connection.getresponse, "waiting for the response"),
+                              (self.response.read, "waiting for the response")):
+            with self.subTest(phase=phase, method=method._mock_name):
+                self.factory.reset_mock()
+                method.side_effect = TimeoutError("synthetic-test-key private prompt")
+                try:
+                    with self.assertRaisesRegex(ClientError, phase + ".*600-second socket limit") as caught:
+                        self.complete()
+                    self.assertNotIn("synthetic-test-key", str(caught.exception))
+                    self.assertNotIn("private", str(caught.exception))
+                    self.assertIn("No retry was attempted", str(caught.exception))
+                    self.factory.assert_called_once()
+                    self.connection.connect.assert_called_once()
+                    self.connection.request.assert_called_once()
+                    self.connection.close.assert_called_once()
+                finally:
+                    method.side_effect = None
 
     def test_credentials_and_answer_are_not_in_repr(self):
         self.assertNotIn("synthetic-test-key", repr(self.client))
@@ -231,6 +341,125 @@ class SwissClientTests(unittest.TestCase):
                 with self.assertRaisesRegex(ClientError, "token counts"):
                     self.complete()
 
+    def test_empty_length_preserves_metadata_without_reasoning_or_retry(self):
+        value = completion_response()
+        value["choices"][0] = {
+            "message": {"content": None, "reasoning_content": "private synthetic reasoning"},
+            "finish_reason": "length",
+        }
+        value["usage"] = {
+            "prompt_tokens": 12, "completion_tokens": 100, "total_tokens": 112,
+            "completion_tokens_details": {"reasoning_tokens": 100},
+        }
+        self.set_response(value)
+        with self.assertRaisesRegex(EmptyAnswerError, "exhausted its output budget") as caught:
+            self.complete()
+        error = caught.exception
+        self.assertEqual(error.finish_reason, "length")
+        self.assertEqual((error.input_tokens, error.output_tokens, error.reasoning_tokens), (12, 100, 100))
+        self.assertTrue(error.reasoning_present)
+        self.assertIn("higher output budget", str(error))
+        self.assertIn("No retry was attempted", str(error))
+        self.assertEqual(set(vars(error)), {
+            "finish_reason", "input_tokens", "output_tokens", "reasoning_present", "reasoning_tokens",
+        })
+        for representation in (str(error), repr(error), repr(vars(error)), repr(error.args)):
+            self.assertNotIn("private synthetic reasoning", representation)
+            self.assertNotIn("synthetic-test-key", representation)
+            self.assertNotIn("Synthetic: 2 + 2?", representation)
+        self.factory.assert_called_once()
+        self.connection.request.assert_called_once()
+
+    def test_empty_stop_recognizes_both_reasoning_fields(self):
+        for field in ("reasoning_content", "reasoning"):
+            with self.subTest(field=field):
+                self.factory.reset_mock()
+                value = completion_response()
+                value["choices"][0]["message"] = {
+                    "content": " ", field: "private synthetic reasoning",
+                }
+                self.set_response(value)
+                with self.assertRaisesRegex(EmptyAnswerError, "reasoning without a final answer") as caught:
+                    self.complete()
+                error = caught.exception
+                self.assertEqual(error.finish_reason, "stop")
+                self.assertEqual((error.input_tokens, error.output_tokens), (12, 6))
+                self.assertIsNone(error.reasoning_tokens)
+                self.assertTrue(error.reasoning_present)
+                self.assertNotIn("private synthetic reasoning", repr(error))
+                self.assertIn("No retry was attempted", str(error))
+                self.factory.assert_called_once()
+                self.connection.request.assert_called_once()
+
+    def test_empty_stop_recognizes_reported_reasoning_without_text(self):
+        value = completion_response()
+        value["choices"][0]["message"] = {"content": None}
+        value["usage"]["completion_tokens_details"] = {"reasoning_tokens": 6}
+        self.set_response(value)
+        with self.assertRaisesRegex(EmptyAnswerError, "reasoning without a final answer") as caught:
+            self.complete()
+        self.assertEqual(caught.exception.reasoning_tokens, 6)
+        self.assertTrue(caught.exception.reasoning_present)
+        self.connection.request.assert_called_once()
+
+    def test_empty_stop_without_reasoning_is_distinct_and_unknown_usage_stays_unknown(self):
+        value = completion_response(usage=None)
+        value["choices"][0]["message"] = {
+            "content": None, "reasoning_content": " \n", "reasoning": "",
+        }
+        self.set_response(value)
+        with self.assertRaisesRegex(EmptyAnswerError, "completed the request with an empty final answer") as caught:
+            self.complete()
+        error = caught.exception
+        self.assertEqual(error.finish_reason, "stop")
+        self.assertFalse(error.reasoning_present)
+        self.assertIsNone(error.input_tokens)
+        self.assertIsNone(error.output_tokens)
+        self.assertIsNone(error.reasoning_tokens)
+        self.assertIn("No retry was attempted", str(error))
+        self.connection.request.assert_called_once()
+
+    def test_empty_answer_rejects_invalid_usage_before_diagnosing(self):
+        invalid_usage = [[], "private usage", {"prompt_tokens": True},
+                         {"completion_tokens": -1}, {"total_tokens": "private count"},
+                         {"completion_tokens_details": []},
+                         {"completion_tokens_details": {"reasoning_tokens": True}},
+                         {"completion_tokens_details": {"reasoning_tokens": -1}},
+                         {"completion_tokens_details": {"reasoning_tokens": "private count"}}]
+        for usage in invalid_usage:
+            with self.subTest(usage_shape=type(usage).__name__):
+                self.connection.request.reset_mock()
+                value = completion_response(usage=usage)
+                value["choices"][0]["message"]["content"] = ""
+                self.set_response(value)
+                with self.assertRaisesRegex(ClientError, "invalid token") as caught:
+                    self.complete()
+                self.assertNotIsInstance(caught.exception, EmptyAnswerError)
+                self.assertNotIn("private", str(caught.exception))
+                self.connection.request.assert_called_once()
+
+    def test_nontext_completion_content_is_malformed_not_empty(self):
+        for content in ({"text": "private answer"}, [], [{"text": "private answer"}], False, 0):
+            with self.subTest(content_type=type(content).__name__):
+                value = completion_response()
+                value["choices"][0]["message"]["content"] = content
+                self.set_response(value)
+                with self.assertRaisesRegex(ClientError, "invalid completion content type") as caught:
+                    self.complete()
+                self.assertNotIsInstance(caught.exception, EmptyAnswerError)
+                self.assertNotIn("private", str(caught.exception))
+
+    def test_reasoning_never_replaces_valid_final_answer(self):
+        value = completion_response()
+        value["choices"][0]["message"]["reasoning_content"] = "private synthetic reasoning"
+        value["choices"][0]["message"]["reasoning"] = "other private synthetic reasoning"
+        self.set_response(value)
+        result = self.complete()
+        self.assertEqual(result.content, "Synthetic answer: 4.")
+        self.assertEqual((result.input_tokens, result.output_tokens, result.finish_reason), (12, 6, "stop"))
+        self.assertNotIn("private", repr(result))
+        self.connection.request.assert_called_once()
+
     def test_empty_refused_or_invalid_completions_fail(self):
         cases = [
             {"choices": []}, {"choices": [None]},
@@ -256,6 +485,17 @@ class SwissClientTests(unittest.TestCase):
         self.assertEqual(args, ("GET", "/v1/models"))
         self.assertIsNone(kwargs["body"])
         self.assertIn("Authorization", kwargs["headers"])
+        self.connection.sock.settimeout.assert_called_once_with(30)
+
+    def test_model_listing_preserves_shorter_configured_waits_and_reports_its_limit(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", timeout=2.5)
+        self.connection.getresponse.side_effect = TimeoutError("private model response")
+        with self.assertRaisesRegex(ClientError, "waiting for the response.*2.5-second socket limit") as caught:
+            self.client.list_models()
+        self.assertNotIn("private", str(caught.exception))
+        self.connection.sock.settimeout.assert_called_once_with(2.5)
+        self.connection.request.assert_called_once()
+        self.factory.assert_called_once()
 
     def test_invalid_model_listing_fails(self):
         for value in ({}, {"data": "private"}, {"data": [None]}, {"data": [{"id": "model\nsecret"}]}):
@@ -280,10 +520,13 @@ class SwissClientTests(unittest.TestCase):
         for temperature in (True, float("nan"), float("inf"), -1, 3, 10**1000):
             with self.subTest(temperature_type=type(temperature).__name__), self.assertRaises(ClientError):
                 SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", temperature=temperature)
-        for timeout in (0, -1, True, float("inf")):
+        for timeout in (0, -1, True, float("inf"), float("nan"), 3601, "600", 10**1000):
             with self.subTest(timeout=timeout), self.assertRaises(ClientError):
                 SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", timeout=timeout)
-        for count in (True, 0, -1, 2.5, 1000001):
+        for connect_timeout in (0, -1, True, float("inf"), float("nan"), 121, "30", 10**1000):
+            with self.subTest(connect_timeout=connect_timeout), self.assertRaises(ClientError):
+                SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", connect_timeout=connect_timeout)
+        for count in (True, 0, -1, 2.5):
             with self.subTest(count=count), self.assertRaises(ClientError):
                 self.client.complete([{"role": "user", "content": "Synthetic"}], count)
         self.factory.assert_not_called()

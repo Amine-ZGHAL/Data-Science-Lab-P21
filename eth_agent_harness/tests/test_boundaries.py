@@ -155,6 +155,35 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn("reference_answer", record)
         self.assertFalse((output / "evaluation").exists())
 
+    def test_baseline_experiment_accepts_large_budget_without_changing_placeholder(self):
+        for budget in (65536, 1_000_001):
+            with self.subTest(budget=budget):
+                client = RecordingClient()
+                output = self.results / f"baseline-{budget}"
+                run_experiment(client, self.questions(), output, ["baseline"], budget, "synthetic_offline")
+                manifest, records = load_run(output)
+                self.assertEqual(manifest["total_output_token_budget"], budget)
+                self.assertEqual(records[0]["status"], "ok")
+                self.assertEqual(len(client.calls), 1)
+                self.assertEqual(client.calls[0]["max_tokens"], budget)
+                for modes in (["harness"], ["baseline", "harness"]):
+                    with self.assertRaisesRegex(HarnessError, "placeholder harness"):
+                        run_experiment(client, self.questions(), self.results / "unused", modes, budget)
+                with self.assertRaisesRegex(HarnessError, "placeholder harness"):
+                    solve(client, self.questions()[0], "harness", budget)
+                self.assertEqual(len(client.calls), 1)
+
+    def test_baseline_experiment_rejects_invalid_budgets_without_calling_or_writing(self):
+        client = RecordingClient()
+        for budget in (True, False, 0, -1, 511, 512.5, "65536", None):
+            with self.subTest(budget=budget):
+                with self.assertRaises(HarnessError):
+                    run_experiment(client, self.questions(), self.results / "unused", ["baseline"], budget)
+                with self.assertRaises(HarnessError):
+                    solve(client, self.questions()[0], "baseline", budget)
+        self.assertFalse(client.calls)
+        self.assertFalse((self.results / "unused").exists())
+
     def test_harness_final_system_requests_final_answer_not_another_plan(self):
         client = RecordingClient()
         record = solve(client, self.questions()[0], "harness", 1024)

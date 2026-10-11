@@ -7,21 +7,28 @@ import os
 from pathlib import Path
 import sys
 
-from .client import BASE_URL, ClientError, Completion, SwissClient
+from .client import BASE_URL, DEFAULT_RESPONSE_TIMEOUT, ClientError, Completion, SwissClient
 from .experiment import evaluate_run, run_experiment
 from .solver import HARNESS_PLACEHOLDER_MESSAGE
-from .storage import HarnessError, confined, load_answers, load_env, load_questions, local_area, valid_id
+from .storage import HarnessError, confined, finite_number, load_answers, load_env, load_questions, local_area, valid_id
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def make_client(root: Path, role: str, model: str | None = None, temperature=0.0):
+def make_client(root: Path, role: str, model: str | None = None, temperature=0.0, *, reasoning_effort=None):
     env = load_env(root)
     key = env.get("SWISSAI_API_KEY", "")
     chosen = model or env.get("SWISSAI_" + role.upper() + "_MODEL", "")
     if not key or "REPLACE" in key or not chosen or "REPLACE" in chosen:
         raise HarnessError("Set the API key and the selected model locally in .env; never paste keys into chat.")
-    return SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen, temperature=temperature)
+    try:
+        timeout = float(env.get("SWISSAI_TIMEOUT_SECONDS", DEFAULT_RESPONSE_TIMEOUT))
+    except (TypeError, ValueError, OverflowError):
+        raise HarnessError("SWISSAI_TIMEOUT_SECONDS must be a number greater than 0 and at most 3600.") from None
+    if not finite_number(timeout) or not 0 < timeout <= 3600:
+        raise HarnessError("SWISSAI_TIMEOUT_SECONDS must be a number greater than 0 and at most 3600.")
+    return SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen,
+                       temperature=temperature, timeout=timeout, reasoning_effort=reasoning_effort)
 
 
 def initialize(root: Path):
@@ -57,6 +64,8 @@ def parser():
     ui = sub.add_parser("ui", help="Start the private browser interface on 127.0.0.1")
     ui.add_argument("--port", type=int, default=8765, help="Local port, 1024..65535 (default: 8765)")
     ui.add_argument("--demo-only", action="store_true", help="Allow only the offline synthetic demo; no live API calls")
+    ui.add_argument("--extractor-output", type=Path,
+                    help="Local Markdown output directory (default: sibling pdf_text_extractor/output)")
     demo = sub.add_parser("demo", help="Offline synthetic fixture; no key, network or real model")
     demo.add_argument("--name", default="offline-demo")
     check = sub.add_parser("validate", help="Validate private inputs locally without showing content")
@@ -93,7 +102,7 @@ def dispatch(args, root=ROOT):
         if not 1024 <= args.port <= 65535:
             raise HarnessError("The local UI port must be 1024..65535.")
         from .ui_server import serve
-        serve(root, port=args.port, demo_only=args.demo_only)
+        serve(root, port=args.port, demo_only=args.demo_only, exam_output=args.extractor_output)
     elif args.command == "models":
         client = make_client(root, "solver", model="model-list-only")
         for name in client.list_models():

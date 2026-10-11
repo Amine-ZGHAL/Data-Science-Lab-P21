@@ -1,0 +1,187 @@
+"""Exam browser integration with invented local fixtures and no network."""
+from copy import deepcopy
+import json
+from unittest.mock import patch
+
+from eth_harness.__main__ import dispatch, parser
+from eth_harness.storage import HarnessError
+from eth_harness.ui_server import DEMO_EXAM, ExamDemoClient, UIApp, make_server
+import test_ui as fixtures
+
+
+class RecordingExamClient(ExamDemoClient):
+    model = "invented-exam-model"
+
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, messages, max_tokens):
+        self.calls.append((deepcopy(messages), max_tokens))
+        return super().complete(messages, max_tokens)
+
+
+class ExamUIWorkflowTests(fixtures.UITestCase):
+    def setUp(self):
+        super().setUp()
+        self.output = self.root / "invented-extractor-output"
+        self.output.mkdir()
+        (self.output / "invented.paddle.md").write_text(DEMO_EXAM)
+        self.app = UIApp(self.root, exam_output=self.output)
+        self.exam_id = self.app.state()["exams"][0]["id"]
+
+    def exam_payload(self, **changes):
+        payload = {"exam_id": self.exam_id, "model": "invented-exam-model", "budget": 16384}
+        payload.update(changes)
+        return payload
+
+    def run_exam(self, client=None):
+        with patch("eth_harness.__main__.make_client", return_value=client or RecordingExamClient()):
+            return self.finish(self.app, self.app.start_exam_run(self.exam_payload()))["run_id"]
+
+    def test_catalog_is_exam_based_and_status_does_not_read_content(self):
+        self.assertNotIn("runs", self.app.state())
+        self.assertEqual(self.app.state()["exams"][0]["run_count"], 0)
+        with patch.object(self.app.exam_store, "catalog", side_effect=AssertionError("No catalog access")):
+            self.assertEqual(self.app.status(), {"demo_only": False, "busy": False, "active_job": None})
+
+    def test_whole_exam_one_call_and_saved_manual_marks_never_enter_rerun(self):
+        client = RecordingExamClient()
+        identifier = self.run_exam(client)
+        record = self.app.exam_run_detail(identifier)
+        items = deepcopy(record["grading"]["items"])
+        for item in items:
+            item.update(points=1, notes="SYNTHETIC-PRIVATE-MANUAL-FEEDBACK")
+        with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Manual grading is offline")):
+            saved = self.app.manual_grade({"run_id": identifier, "revision": 0, "finalized": True, "items": items})
+        self.assertEqual(saved["grading"]["summary"]["percent"], 100)
+        self.run_exam(client)
+        self.assertEqual(len(client.calls), 2)
+        for messages, budget in client.calls:
+            self.assertEqual([m["role"] for m in messages], ["system", "user"])
+            self.assertIn(DEMO_EXAM, messages[1]["content"])
+            self.assertNotIn("SYNTHETIC-PRIVATE-MANUAL-FEEDBACK", json.dumps(messages))
+            self.assertEqual(budget, 16384)
+        self.assertEqual(len(self.app.exam_detail(self.exam_id)["runs"]), 2)
+
+    def test_grade_draft_final_revision_and_reload(self):
+        identifier = self.run_exam()
+        record = self.app.exam_run_detail(identifier)
+        items = deepcopy(record["grading"]["items"])
+        items[0]["points"] = 1
+        saved = self.app.manual_grade({"run_id": identifier, "revision": 0, "finalized": False, "items": items})
+        self.assertIsNone(saved["grading"]["summary"]["percent"])
+        self.assertEqual(saved["grading"]["summary"]["graded_count"], 1)
+        with self.assertRaisesRegex(HarnessError, "changed|reload|Reload"):
+            self.app.manual_grade({"run_id": identifier, "revision": 0, "finalized": False, "items": items})
+        for item in items:
+            item["points"] = 1
+        final = self.app.manual_grade({"run_id": identifier, "revision": 1, "finalized": True, "items": items})
+        reopened = UIApp(self.root, exam_output=self.output).exam_run_detail(identifier)
+        self.assertEqual(reopened, final)
+        self.assertEqual(len(reopened["grade_history"]), 2)
+
+    def test_new_run_payload_rejects_references_and_invalid_values(self):
+        for changes in ({"rubric": "invented"}, {"solution": "invented"}, {"model": 3},
+                        {"budget": True}, {"budget": 0}, {"budget": -1},
+                        {"budget": 511}, {"budget": 512.5}, {"budget": "65536"},
+                        {"exam_id": "../.env"}, {"reasoning_effort": "none"},
+                        {"reasoning_effort": {}}, {"reasoning_effort": True}):
+            with self.subTest(changes=changes), self.assertRaises(HarnessError):
+                self.app.start_exam_run(self.exam_payload(**changes))
+        self.assertFalse(self.app.status()["busy"])
+
+    def test_large_output_budgets_reach_single_exam_request_and_reopened_ui(self):
+        for budget in (65536, 1_000_001):
+            with self.subTest(budget=budget):
+                client = RecordingExamClient()
+                with patch("eth_harness.__main__.make_client", return_value=client):
+                    job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(budget=budget)))
+                self.assertEqual(len(client.calls), 1)
+                self.assertEqual(client.calls[0][1], budget)
+                reopened = UIApp(self.root, exam_output=self.output)
+                self.assertEqual(reopened.exam_run_detail(job["run_id"])["budget"], budget)
+                self.assertEqual(reopened.exam_run_detail(job["run_id"])["status"], "ok")
+
+    def test_explicit_reasoning_effort_reaches_client_and_history(self):
+        client = RecordingExamClient()
+        client.model = "CSCS-Inference/zai-org/GLM-5.3"
+        client.reasoning_effort = "low"
+        with patch("eth_harness.__main__.make_client", return_value=client) as make:
+            job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(
+                model=client.model, reasoning_effort="low")))
+        make.assert_called_once_with(self.root, "solver", model=client.model, reasoning_effort="low")
+        self.assertEqual(self.app.exam_run_detail(job["run_id"])["reasoning_effort"], "low")
+        self.assertEqual(len(client.calls), 1)
+
+    def test_missing_source_keeps_history_but_cannot_start_new_run(self):
+        identifier = self.run_exam()
+        (self.output / "invented.paddle.md").unlink()
+        detail = self.app.exam_detail(self.exam_id)
+        self.assertFalse(detail["available"])
+        self.assertEqual(detail["runs"][0]["id"], identifier)
+        with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Do not load credentials")), \
+                self.assertRaisesRegex(HarnessError, "no longer available"):
+            self.app.start_exam_run(self.exam_payload())
+
+    def test_demo_catalog_is_isolated_from_supplied_sources_and_live_results(self):
+        self.run_exam()
+        app = UIApp(self.root, demo_only=True, exam_output=self.output)
+        self.assertNotEqual(app.exam_store.output_dir, self.output)
+        state = app.state()
+        self.assertEqual(len(state["exams"]), 1)
+        self.assertEqual(state["exams"][0]["run_count"], 0)
+        with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Demo is offline")):
+            job = self.finish(app, app.start_exam_demo())
+        self.assertEqual(len(app.exam_run_detail(job["run_id"])["answers"]), 3)
+        with self.assertRaises(HarnessError):
+            app.start_exam_run(self.exam_payload())
+
+    def test_extractor_output_flag_is_forwarded_without_reading_it(self):
+        with patch("eth_harness.ui_server.serve") as server:
+            dispatch(parser().parse_args(["ui", "--extractor-output", str(self.output)]), self.root)
+        server.assert_called_once_with(self.root, port=8765, demo_only=False, exam_output=self.output)
+
+
+class ExamHTTPTests(fixtures.UITestCase):
+    request = fixtures.UIHTTPTests.request
+
+    def setUp(self):
+        super().setUp()
+        with patch("eth_harness.ui_server.LocalServer", fixtures.MemoryServer):
+            self.server = make_server(self.root, port=0, demo_only=True)
+        self.app = self.server.app
+
+    def test_exam_routes_demo_answers_and_manual_grading(self):
+        status, _, body = self.request("/api/state")
+        self.assertEqual(status, 200)
+        exam_id = json.loads(body)["exams"][0]["id"]
+        self.assertEqual(self.request("/api/exams/" + exam_id)[0], 200)
+        status, _, body = self.request("/api/exam-demo", "POST")
+        self.assertEqual(status, 200)
+        identifier = self.finish(self.app, json.loads(body))["run_id"]
+        status, _, body = self.request("/api/exam-runs/" + identifier)
+        self.assertEqual(status, 200)
+        record = json.loads(body)
+        self.assertEqual(record["answers"][-1]["selected_option"], "B")
+        items = record["grading"]["items"]
+        items[0].update(points=1, notes="<script>inventedAttack()</script>")
+        status, headers, body = self.request("/api/manual-grade", "POST", {
+            "run_id": identifier, "revision": 0, "finalized": False, "items": items})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(json.loads(body)["grading"]["items"][0]["notes"], items[0]["notes"])
+
+    def test_new_routes_require_token_and_reject_cross_origin(self):
+        for method, path in (("GET", "/api/status"), ("GET", "/api/exams/exam_" + "0" * 32),
+                             ("GET", "/api/exam-runs/run_" + "0" * 32),
+                             ("POST", "/api/exam-demo"), ("POST", "/api/exam-run"),
+                             ("POST", "/api/manual-grade")):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, method, authenticated=False)[0], 400)
+                self.assertEqual(self.request(path, method, headers={"Origin": "https://invalid.example"})[0], 400)
+
+    def test_operational_status_never_scans_exam_catalog(self):
+        with patch.object(self.app.exam_store, "catalog", side_effect=AssertionError("No catalog access")):
+            status, _, body = self.request("/api/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job"})

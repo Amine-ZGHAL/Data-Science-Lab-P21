@@ -4,24 +4,17 @@
   const $ = (id) => document.getElementById(id);
   const token = document.querySelector('meta[name="ui-token"]').content;
   const state = {
-    mode: "baseline", method: "numeric", images: [], runs: [], selected: null,
-    run: null, busy: false, demoOnly: true, loading: true, job: null, timer: null,
-    viewVersion: 0, attachmentVersion: 0, criterionSequence: 0,
+    exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
+    busy: false, demoOnly: true, loading: true, viewVersion: 0,
+    job: null, timer: null, partSequence: 0, loadingModels: false, leaveResolve: null,
   };
-  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || "");
-  $("send-hint").textContent = isMac ? "⌘ ↵" : "Ctrl ↵";
-  document.querySelector(".new-question kbd").textContent = isMac ? "⌘ K" : "Ctrl K";
-
   function element(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
   }
-  function errorAt(id, message = "") {
-    $(id).textContent = message;
-    $(id).hidden = !message;
-  }
+  function errorAt(id, message = "") { $(id).textContent = message; $(id).hidden = !message; }
   async function api(path, body) {
     const options = {headers: {"X-UI-Token": token}, cache: "no-store", credentials: "same-origin"};
     if (body !== undefined) {
@@ -31,7 +24,7 @@
     }
     let response;
     try { response = await fetch(path, options); }
-    catch (_) { throw new Error("Cannot reach the local server. Check that it is running, then try again."); }
+    catch (_) { throw new Error("Cannot reach the local server. Check that it is running, then refresh."); }
     let result;
     try { result = await response.json(); }
     catch (_) { throw new Error("The local server returned an unreadable response. Refresh and try again."); }
@@ -39,566 +32,379 @@
     return result;
   }
   function quantity(value, digits = 1) {
-    if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-    return value.toLocaleString(undefined, {maximumFractionDigits: digits});
+    return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString(undefined, {maximumFractionDigits: digits}) : "—";
   }
-  function datetime(value, precise = false) {
+  function datetime(value) {
     const date = new Date(value);
-    return Number.isNaN(date.valueOf()) ? "Saved locally" : date.toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", ...(precise ? {second: "2-digit"} : {})});
+    return Number.isNaN(date.valueOf()) ? "Saved locally" : date.toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit"});
   }
-  function safeImage(value) {
-    return typeof value === "string" && /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=\s]+$/.test(value);
+  function markLabel(summary, finalized = false) {
+    if (finalized && typeof summary?.percent === "number") return `${quantity(summary.percent)}% · ${quantity(summary.points)} / ${quantity(summary.max_points)}`;
+    return `${summary?.graded_count || 0} / ${summary?.item_count || 0} graded`;
   }
-  function isDemo(run) {
-    return String(run?.manifest?.kind || "").toLowerCase().includes("demo") || String(run?.manifest?.kind || "").toLowerCase().includes("synthetic");
+  function summaryOf(run) { return run?.grading?.summary || run?.summary || run?.latest_score || {}; }
+  function isFinal(run) { return run?.grading?.finalized === true || run?.finalized === true; }
+  function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
+  function runStatus(run) {
+    return {ok: "Baseline", failed: "Failed", truncated: "Truncated", invalid_output: "Review response", running: "Running"}[run?.status] || "Baseline";
   }
-  function syncControls() {
-    // Harness and comparison are placeholders; never re-enable them after a job.
-    document.querySelectorAll("[data-mode]").forEach((button) => {
-      button.disabled = button.dataset.mode !== "baseline" || state.loading || state.busy;
-    });
-    $("send-button").disabled = state.loading || state.busy || state.demoOnly || !$("question-input").value.trim();
-    $("send-button").title = state.demoOnly ? "Enable live requests in your local server to run your own questions" : state.busy ? "An experiment is running" : "Run baseline";
-    $("demo-button").disabled = state.busy || state.loading;
-    $("grade-button").disabled = state.busy || (state.demoOnly && state.method === "rubric");
-    $("load-models").disabled = state.busy || state.demoOnly;
-    $("connection-label").textContent = state.loading ? "Connecting locally…" : state.demoOnly ? "Local · Demo mode" : "Local · Swiss AI";
-    document.body.classList.toggle("demo-mode", state.demoOnly && !state.loading);
-    $("setup-notice").hidden = !state.demoOnly || state.loading;
-    $("grade-button").textContent = state.busy && state.job?.kind === "grade" ? "Evaluating…" : "Evaluate answers ↗";
+  async function canLeave() {
+    if (state.saving) return false;
+    if (!state.dirty) return true;
+    if (state.leaveResolve) return false;
+    $("unsaved-dialog").showModal();
+    return new Promise((resolve) => { state.leaveResolve = resolve; });
   }
-  function setMode(mode) {
-    // Retain mode controls as placeholders, with baseline as the only active path.
-    if (mode !== "baseline") mode = "baseline";
-    state.mode = mode;
-    document.querySelectorAll("[data-mode]").forEach((button) => {
-      const selected = button.dataset.mode === mode;
-      button.classList.toggle("selected", selected);
-      button.setAttribute("aria-pressed", String(selected));
-    });
-    $("send-button").setAttribute("aria-label", "Run baseline");
-    syncControls();
-  }
-  function setMethod(method) {
-    state.method = method;
-    document.querySelectorAll("[data-method]").forEach((button) => {
-      const selected = button.dataset.method === method;
-      button.classList.toggle("selected", selected);
-      button.setAttribute("aria-pressed", String(selected));
-    });
-    $("numeric-fields").hidden = method !== "numeric";
-    $("rubric-fields").hidden = method !== "rubric";
-    $("numeric-fields").querySelectorAll("input").forEach((input) => { input.disabled = method !== "numeric"; });
-    $("rubric-fields").querySelectorAll("input, textarea, button").forEach((input) => { input.disabled = method !== "rubric"; });
-    $("grade-method-note").textContent = method === "numeric" ? "Runs locally · no API call" : state.demoOnly ? "Live grading is disabled in demo mode" : "Separate grader · Swiss AI";
-    errorAt("grade-error");
-    syncControls();
+  function resolveLeave(discard) {
+    $("unsaved-dialog").close();
+    const resolve = state.leaveResolve; state.leaveResolve = null;
+    if (resolve) resolve(discard);
   }
   function closeSidebar() {
-    $("sidebar").classList.remove("open");
-    $("sidebar-scrim").hidden = true;
+    $("sidebar").classList.remove("open"); $("sidebar-scrim").hidden = true;
     $("menu-button").setAttribute("aria-expanded", "false");
   }
-  function showSettings() { $("settings-dialog").showModal(); }
-  function settingsValid() {
-    const budget = Number($("token-budget").value);
-    if (!Number.isInteger(budget) || budget < 512 || budget > 32768) {
-      errorAt("settings-error", "Choose a whole-number token budget between 512 and 32,768.");
-      return false;
-    }
-    errorAt("settings-error");
-    return true;
+  function syncControls() {
+    $("run-button").disabled = state.loading || state.busy || state.saving || state.demoOnly || !state.exam || state.exam.available === false;
+    $("run-button").textContent = state.busy ? "Baseline running…" : "Run baseline ↗";
+    $("load-models").disabled = state.demoOnly || state.busy || state.loadingModels;
+    $("demo-button").disabled = state.busy || state.loading || state.saving;
+    $("refresh-exams").disabled = state.loading;
+    $("save-grades").disabled = !state.run || state.saving || !state.dirty;
+    $("add-part").disabled = !state.run || state.saving;
+    $("finalize-grading").disabled = !state.run || state.saving || !state.draft.length;
+    $("connection-label").textContent = state.loading ? "Connecting locally…" : state.demoOnly ? "Local · Demo mode" : "Local · Swiss AI";
+    $("demo-notice").hidden = !state.demoOnly || state.loading;
+    $("budget-button").textContent = `${Number($("token-budget").value).toLocaleString()} output tokens`;
+  }
+  function renderExams() {
+    const list = $("exam-list"); list.replaceChildren();
+    $("exam-count").textContent = String(state.exams.length);
+    if (!state.exams.length) { list.append(element("p", "empty-small", "No extracted exams yet. Run the PDF extractor separately, then refresh this list.")); return; }
+    state.exams.forEach((exam) => {
+      const button = element("button", `exam-item${state.exam?.id === exam.id ? " active" : ""}`);
+      button.type = "button"; button.setAttribute("aria-current", state.exam?.id === exam.id ? "page" : "false");
+      button.append(element("span", "exam-icon", "▤"));
+      const text = element("span", "exam-item-text");
+      text.append(element("strong", "exam-item-title", exam.title || exam.filename));
+      const count = exam.run_count || 0;
+      text.append(element("span", "exam-item-meta", `${count} ${count === 1 ? "run" : "runs"}${exam.available === false ? " · saved results only" : " · Markdown"}`));
+      button.append(text); button.addEventListener("click", () => selectExam(exam.id)); list.append(button);
+    });
+  }
+  function renderExam() {
+    const exam = state.exam;
+    $("welcome").hidden = !!exam; $("exam-workspace").hidden = !exam;
+    if (!exam) return;
+    $("topbar-label").textContent = exam.title || exam.filename;
+    $("exam-title").textContent = exam.title || exam.filename;
+    const metadata = [exam.filename];
+    if (exam.page_count) metadata.push(`${exam.page_count} ${exam.page_count === 1 ? "page" : "pages"}`);
+    metadata.push("Manual evaluation");
+    $("exam-meta").textContent = metadata.filter(Boolean).join(" · ");
+    $("exam-markdown").textContent = exam.markdown || "The current extraction is unavailable. Previous runs retain their original exam text.";
+    const warnings = Array.isArray(exam.warnings) ? exam.warnings.slice() : [];
+    if (exam.available === false) warnings.push("This extraction is no longer available. You can still review saved runs.");
+    if (exam.figures_omitted) warnings.push("This extraction contains figures. Image content is not included in this text-only baseline.");
+    $("exam-warnings").textContent = warnings.join(" "); $("exam-warnings").hidden = !warnings.length;
+    renderHistory(); renderExams(); syncControls();
   }
   function renderHistory() {
-    const history = $("history");
-    history.replaceChildren();
-    $("history-count").textContent = String(state.runs.length);
-    if (!state.runs.length) {
-      history.append(element("p", "history-empty", "Your experiments will appear here."));
-      return;
-    }
-    state.runs.forEach((run) => {
-      const button = element("button", "history-item");
-      button.type = "button";
-      button.classList.toggle("active", run.id === state.selected);
-      if (run.id === state.selected) button.setAttribute("aria-current", "true");
-      button.append(element("span", "history-icon", "◷"));
-      const text = element("span", "history-text");
-      const title = run.title || "Engineering experiment";
-      text.append(element("span", "history-title", title));
-      const demo = String(run.kind || "").toLowerCase().includes("demo") || String(run.kind || "").toLowerCase().includes("synthetic");
-      const prototype = run.modes?.includes("harness") ? "Placeholder prototype · " : "";
-      text.append(element("span", "history-meta", `${demo ? "Demo · " : ""}${prototype}${datetime(run.created_at)}`));
-      button.title = title;
-      button.append(text);
-      button.addEventListener("click", () => { closeSidebar(); selectRun(run.id); });
-      history.append(button);
+    const history = $("run-history"); history.replaceChildren();
+    const runs = state.exam?.runs || [];
+    $("run-count").textContent = String(runs.length);
+    if (!runs.length) { history.append(element("div", "empty-history", "No runs yet. Choose a model above to create this exam’s first baseline.")); return; }
+    runs.forEach((run) => {
+      const row = element("button", `run-history-item${state.run?.id === run.id ? " active" : ""}`);
+      row.type = "button"; row.setAttribute("aria-pressed", String(state.run?.id === run.id));
+      const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", `${datetime(run.created_at)} · ${reasoningLabel(run)}`));
+      const score = element("span", "history-grade");
+      const summary = summaryOf(run); const finalized = isFinal(run);
+      score.append(element("strong", finalized ? "final-mark" : "", markLabel(summary, finalized)), element("small", "", run.status !== "ok" ? `${runStatus(run)} · review output` : finalized ? "Finalized" : "Manual grading"));
+      row.append(model, score, element("span", "history-arrow", "↗"));
+      row.addEventListener("click", () => selectRun(run.id)); history.append(row);
     });
+  }
+  function renderSummary() {
+    const container = $("score-summary"); container.replaceChildren();
+    if (!state.run) return;
+    const graded = state.draft.filter((item) => item.points !== null && item.points !== "" && Number.isFinite(Number(item.points))).length;
+    const saved = state.run.grading || {};
+    const finalized = saved.finalized && !state.dirty;
+    const score = element("div", "score-primary");
+    score.append(element("span", "eyebrow", finalized ? "FINAL EXAM SCORE" : "GRADING PROGRESS"));
+    score.append(element("strong", "", finalized && typeof saved.summary?.percent === "number" ? `${quantity(saved.summary.percent)}%` : `${graded} / ${state.draft.length}`));
+    score.append(element("small", "", finalized ? `${quantity(saved.summary?.points)} of ${quantity(saved.summary?.max_points)} points` : "parts graded · score not finalized"));
+    const explanation = element("div", "score-explanation");
+    explanation.append(element("strong", "", state.dirty ? "Unsaved changes" : finalized ? "Manually reviewed" : "Your review completes the evaluation"));
+    explanation.append(element("p", "", finalized ? "This score reflects the parts and maximum marks you confirmed for this exam." : "Review the answers, include any omitted subparts, then finalize to calculate the exam percentage."));
+    container.append(score, explanation);
+  }
+  function dirty() {
+    if (!state.dirty) errorAt("grade-error");
+    state.dirty = true; $("finalize-grading").checked = false;
+    $("save-status").textContent = "Unsaved changes · manual grading stays local";
+    renderSummary(); syncControls();
+  }
+  function inputField(labelText, value, type, onChange) {
+    const label = element("label", "", labelText);
+    const input = element("input"); input.type = type || "text"; input.value = value ?? "";
+    input.addEventListener("input", () => onChange(input.value)); label.append(input);
+    return {label, input};
+  }
+  function partLabel(item) {
+    const problem = item.problem ? `Problem ${item.problem}` : "Unlabelled problem";
+    return item.subproblem ? `${problem} · ${item.subproblem}` : problem;
+  }
+  function renderAnswers() {
+    const list = $("answer-list"); list.replaceChildren();
+    const answers = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
+    if (!state.draft.length) list.append(element("div", "empty-history", "No structured answers were returned. Review the full response and add every problem or subpart for manual grading."));
+    state.draft.forEach((item) => {
+      const answer = answers.get(item.id);
+      const card = element("article", "answer-card");
+      const heading = element("div", "answer-heading");
+      const title = element("h3", "", partLabel(item)); heading.append(title);
+      if (answer?.selected_option) heading.append(element("span", "option-badge", `Selected: ${answer.selected_option}`));
+      else if (!answer) {
+        const actions = element("span", "missing-part-actions");
+        const remove = element("button", "text-button", "Remove part"); remove.type = "button";
+        remove.addEventListener("click", () => { state.draft = state.draft.filter((entry) => entry.id !== item.id); dirty(); renderAnswers(); });
+        actions.append(element("span", "missing-badge", "Missing answer"), remove); heading.append(actions);
+      }
+      card.append(heading);
+      const body = element("p", `answer-text${answer ? "" : " missing-answer"}`, answer?.answer || "No answer returned. Award zero if this part was required but unanswered."); card.append(body);
+      const grade = element("div", "part-grading");
+      if (!answer) {
+        const labels = element("div", "part-label-fields");
+        const problem = inputField("Problem", item.problem, "text", (value) => { item.problem = value; title.textContent = partLabel(item); dirty(); });
+        const subproblem = inputField("Subpart (optional)", item.subproblem, "text", (value) => { item.subproblem = value; title.textContent = partLabel(item); dirty(); });
+        problem.input.maxLength = 80; subproblem.input.maxLength = 80;
+        labels.append(problem.label, subproblem.label); grade.append(labels);
+      }
+      const row = element("div", "points-row");
+      const points = inputField("Points earned", item.points, "number", (value) => { item.points = value === "" ? null : Number(value); dirty(); syncQuickMarks(); });
+      points.input.min = "0"; points.input.step = "any";
+      const maximum = inputField("Maximum points", item.max_points, "number", (value) => { item.max_points = value === "" ? null : Number(value); dirty(); syncQuickMarks(); });
+      maximum.input.min = "0.000001"; maximum.input.max = "10000"; maximum.input.step = "any";
+      const quick = element("div", "quick-marks"); quick.setAttribute("role", "group"); quick.setAttribute("aria-label", `Quick grading for ${partLabel(item)}`);
+      const correct = element("button", "quick-correct", "✓ Correct"); correct.type = "button";
+      const incorrect = element("button", "quick-incorrect", "× Incorrect"); incorrect.type = "button";
+      function syncQuickMarks() {
+        const valid = typeof item.max_points === "number" && item.max_points > 0;
+        const full = valid && item.points === item.max_points;
+        const zero = item.points === 0;
+        correct.disabled = !valid; correct.classList.toggle("selected", full); correct.setAttribute("aria-pressed", String(full));
+        incorrect.classList.toggle("selected", zero); incorrect.setAttribute("aria-pressed", String(zero));
+      }
+      correct.addEventListener("click", () => { item.points = item.max_points; points.input.value = item.points; dirty(); syncQuickMarks(); });
+      incorrect.addEventListener("click", () => { item.points = 0; points.input.value = "0"; dirty(); syncQuickMarks(); });
+      syncQuickMarks(); quick.append(correct, incorrect); row.append(points.label, maximum.label, quick); grade.append(row);
+      const notes = element("label", "notes-label", "Notes (optional)"); const textarea = element("textarea"); textarea.rows = 2; textarea.maxLength = 4000; textarea.value = item.notes || ""; textarea.placeholder = "Why these marks?";
+      textarea.addEventListener("input", () => { item.notes = textarea.value; dirty(); }); notes.append(textarea); grade.append(notes);
+      card.append(grade); list.append(card);
+    });
+  }
+  function renderRun(run) {
+    state.run = run; state.dirty = false;
+    state.draft = (run.grading?.items || []).map((item) => ({id: item.id, problem: item.problem || "", subproblem: item.subproblem || "", points: item.points ?? null, max_points: item.max_points, notes: item.notes || ""}));
+    $("run-detail").hidden = false;
+    $("run-title").textContent = run.model || "Baseline model";
+    const usage = run.usage || {};
+    const tokens = usage.output_tokens ?? usage.completion_tokens;
+    const diagnostics = run.response_diagnostics || {};
+    $("run-meta").textContent = [
+      datetime(run.created_at), `${quantity(run.latency_seconds)} s`,
+      tokens !== undefined ? `${quantity(tokens, 0)} output tokens` : null,
+      reasoningLabel(run), run.finish_reason ? `Finish: ${run.finish_reason}` : null,
+      typeof diagnostics.reasoning_tokens === "number" ? `${quantity(diagnostics.reasoning_tokens, 0)} reasoning tokens` : diagnostics.reasoning_present ? "Reasoning reported" : null,
+      diagnostics.final_answer_present === false ? "No final answer returned" : null,
+    ].filter(Boolean).join(" · ");
+    $("run-status").textContent = runStatus(run);
+    $("run-status").classList.toggle("failed", run.status !== "ok");
+    errorAt("run-failure", run.status !== "ok" ? (run.error || "The baseline did not complete. Review any saved output before manually grading this run.") : "");
+    const snapshotChanged = !!run.exam_sha256 && !!state.exam?.sha256 && run.exam_sha256 !== state.exam.sha256;
+    $("snapshot-notice").hidden = !snapshotChanged;
+    $("snapshot-panel").hidden = !snapshotChanged;
+    $("snapshot-markdown").textContent = run.exam_markdown || "";
+    $("raw-response").textContent = run.raw_response || "No model response was saved.";
+    $("finalize-grading").checked = !!run.grading?.finalized;
+    $("save-status").textContent = run.grading?.revision ? `Saved grading · revision ${run.grading.revision}` : "Manual grades stay local. No model request.";
+    $("reload-run").hidden = true; errorAt("grade-error");
+    const history = run.grade_history || []; $("grade-history-panel").hidden = !history.length;
+    $("grade-history").replaceChildren();
+    history.slice().reverse().forEach((entry) => {
+      const grading = entry.grading || entry;
+      const row = element("div", "grade-history-row");
+      row.append(element("strong", "", `Revision ${grading.revision ?? "—"}${grading.finalized ? " · finalized" : " · draft"}`), element("span", "", datetime(grading.updated_at || entry.saved_at || entry.created_at || entry.timestamp)));
+      if (grading.summary) row.append(element("small", "", markLabel(grading.summary, grading.finalized)));
+      $("grade-history").append(row);
+    });
+    renderAnswers(); renderSummary(); renderHistory(); syncControls();
   }
   async function refreshState() {
-    const result = await api("/api/state");
-    state.runs = Array.isArray(result.runs) ? result.runs : [];
-    state.demoOnly = result.demo_only !== false;
-    state.loading = false;
-    state.busy = Boolean(result.busy) || Boolean(state.job);
-    renderHistory();
-    syncControls();
-    return result;
-  }
-  function clearReferences() {
-    $("expected-value").value = "";
-    $("expected-unit").value = "";
-    $("absolute-tolerance").value = "0.01";
-    $("relative-tolerance").value = "0";
-    $("reference-answer").value = "";
-    $("criteria").replaceChildren();
-    addCriterion();
-    setMethod("numeric");
-    $("grading-panel").open = false;
-  }
-  function newQuestion() {
-    state.viewVersion += 1;
-    state.selected = null;
-    state.run = null;
-    $("welcome").hidden = false;
-    $("experiment").hidden = true;
-    $("topbar-label").textContent = "New experiment";
-    errorAt("page-error");
-    errorAt("composer-error");
-    clearReferences();
-    closeSidebar();
-    renderHistory();
-    $("main-scroll").scrollTop = 0;
-    $("question-input").focus();
-  }
-  function showQuestion(question, images = []) {
-    $("question-text").textContent = question || "This saved experiment contains multiple questions. Each response is labeled below.";
-    $("question-images").replaceChildren();
-    images.forEach((value, index) => {
-      const data = typeof value === "string" ? value : value?.data;
-      if (!safeImage(data)) return;
-      const image = element("img");
-      image.src = data;
-      image.alt = `Question figure ${index + 1}`;
-      $("question-images").append(image);
-    });
-  }
-  function metric(label, value) {
-    const span = element("span");
-    span.append(element("strong", "", value), document.createTextNode(` ${label}`));
-    return span;
-  }
-  // Preserve historical harness outputs, explicitly labeled as placeholder prototypes.
-  function responseCard(record, multiQuestion = false) {
-    const mode = record.mode === "harness" ? "harness" : "baseline";
-    const card = element("article", `response-card ${mode}`);
-    const header = element("div", "response-header");
-    header.append(element("span", "method-symbol", mode === "harness" ? "✳" : "○"));
-    const heading = element("div", "response-heading");
-    heading.append(element("h2", "", mode === "harness" ? "Harness · placeholder" : "Baseline"));
-    heading.append(element("p", "", mode === "harness" ? `${multiQuestion ? `${record.id} · ` : ""}Previous prototype · retained for reference` : multiQuestion ? record.id : "Direct answer · no tools"));
-    header.append(heading);
-    const pending = record.status === "pending";
-    const ok = record.status === "ok";
-    const badge = element("span", `response-badge${!pending && !ok ? " failed" : ""}`);
-    if (pending) badge.append(element("span", "spinner"));
-    else if (ok) badge.append(element("span", "mini-dot"));
-    badge.append(document.createTextNode(pending ? "Waiting" : ok ? "Complete" : "Failed"));
-    header.append(badge);
-    card.append(header);
-    const body = element("div", "response-body");
-    const prediction = record.prediction;
-    body.append(element("p", `answer${pending ? " empty" : ""}`, pending ? (mode === "harness" ? "Harness is a placeholder. New harness runs are disabled." : "The model will solve this question directly.") : prediction?.answer || record.error || "No answer was returned."));
-    if (prediction && typeof prediction.value === "number") {
-      const value = element("div", "answer-value");
-      value.append(element("span", "", String(prediction.value)), element("span", "unit", prediction.unit), element("span", "value-label", "Final value"));
-      body.append(value);
+    const data = await api("/api/state");
+    state.exams = data.exams || []; state.busy = !!data.busy; state.demoOnly = !!data.demo_only;
+    const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+    $("catalog-warning").textContent = warnings.join(" "); $("catalog-warning").hidden = !warnings.length;
+    state.loading = false; renderExams(); syncControls();
+    if (data.active_job && !state.job) {
+      const job = typeof data.active_job === "string" ? {id: data.active_job} : data.active_job;
+      state.job = {...job, id: job.id || job.job_id};
+      if (state.job.id) pollJob();
     }
-    card.append(body);
-    if (!pending) {
-      const metrics = element("div", "response-metrics");
-      metrics.append(metric("seconds", quantity(record.latency_seconds)), metric("input tokens", quantity(record.usage?.input_tokens, 0)), metric("output tokens", quantity(record.usage?.output_tokens, 0)), metric(isDemo(state.run) ? "scripted calls" : "API calls", quantity(record.api_calls, 0)));
-      card.append(metrics);
-    }
-    if (record.calculations?.length || record.trace?.length) {
-      const details = element("details", "trace-details");
-      details.append(element("summary", "", mode === "harness" ? "Placeholder prototype trace" : "Execution trace"));
-      const content = element("div", "trace-content");
-      if (record.calculations?.length) {
-        content.append(element("h3", "", "PROTOTYPE CALCULATOR · PLACEHOLDER"));
-        record.calculations.forEach((calculation) => {
-          const row = element("div", "calculator-row");
-          row.append(element("code", "", `${calculation.name || "Calculation"} = ${calculation.expression || "—"}`));
-          row.append(element("span", "", calculation.error || `Result: ${calculation.value}`));
-          content.append(row);
-        });
-      }
-      (record.trace || []).forEach((entry, index) => {
-        content.append(element("h3", "", `MODEL CALL ${index + 1} · ${entry.max_tokens || "—"} TOKEN CEILING`));
-        let text = entry.response;
-        try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (_) { /* Keep the exact model text. */ }
-        content.append(element("pre", "", text || "No response recorded."));
-      });
-      details.append(content);
-      card.append(details);
-    }
-    return card;
+    return data;
   }
-  function renderRecords(records) {
-    const modes = new Set(records.map((record) => record.mode));
-    $("results").classList.toggle("single", modes.size === 1);
-    $("results").replaceChildren();
-    const multiQuestion = new Set(records.map((record) => record.id)).size > 1;
-    const sorted = [...records].sort((a, b) => String(a.id).localeCompare(String(b.id)) || (a.mode === "baseline" ? -1 : 1));
-    sorted.forEach((record) => $("results").append(responseCard(record, multiQuestion)));
-  }
-  function renderEvaluations(evaluations) {
-    const container = $("evaluation-results");
-    container.replaceChildren();
-    container.hidden = !evaluations.length;
-    [...evaluations].reverse().forEach((evaluation) => {
-      const report = evaluation.report?.summary || evaluation.report || {};
-      const methods = report.modes || {};
-      const grades = evaluation.grades || [];
-      const numeric = grades.length && grades.every((grade) => grade.method === "numeric");
-      const block = element("div", "evaluation-block");
-      const heading = element("div", "evaluation-topline");
-      heading.append(element("h2", "", numeric ? "Numeric evaluation" : "Evaluation results"), element("span", "", `${numeric ? "Checked locally" : "Provisional grades"} · ${datetime(evaluation.report?.created_at, true)}`));
-      block.append(heading);
-      const grid = element("div", "score-grid");
-      ["baseline", "harness"].forEach((mode) => {
-        if (!methods[mode]) return;
-        const values = methods[mode];
-        const item = element("div", "score-item");
-        item.append(element("span", "", mode === "baseline" ? "Baseline score" : "Harness score · placeholder"), element("strong", "", `${quantity(values.mean_question_percent)}%`), element("small", "", `${quantity(values.points)} / ${quantity(values.max_points)} points`));
-        grid.append(item);
-      });
-      if (report.paired) {
-        const lift = report.paired.mean_percentage_point_lift;
-        const item = element("div", "score-item");
-        item.append(element("span", "", "Prototype comparison · placeholder"), element("strong", "", `${lift > 0 ? "+" : ""}${quantity(lift)} pp`), element("small", "", `${report.paired.wins} win · ${report.paired.ties} tie · ${report.paired.losses} loss`));
-        grid.append(item);
-      }
-      block.append(grid);
-      const count = report.paired?.count || Object.values(methods)[0]?.count || 0;
-      const note = isDemo(state.run) ? "Synthetic demonstration. These scores illustrate the workflow and do not measure real model performance." : `${count} question${count === 1 ? "" : "s"} evaluated. ${count < 10 ? "Use more held-out questions to assess accuracy reliably." : "Scores give every question equal weight."}`;
-      block.append(element("p", "score-footnote", note));
-      if (grades.some((grade) => grade.scores?.length || grade.review_required)) {
-        const details = element("details", "grade-details");
-        details.append(element("summary", "", "Grading details"));
-        grades.forEach((grade) => {
-          const row = element("div", "grade-detail-row");
-          row.append(element("strong", "", `${grade.mode === "harness" ? "Harness · placeholder" : "Baseline"} · ${grade.id} · ${quantity(grade.points)} / ${quantity(grade.max_points)}`));
-          (grade.scores || []).forEach((score) => row.append(element("p", "", `${score.criterion_id}: ${quantity(score.points)} points — ${score.reason}`)));
-          if (grade.review_required) row.append(element("p", "review-note", `Human review needed: ${grade.review_reason || "Check this assessment."}`));
-          details.append(row);
-        });
-        block.append(details);
-      }
-      container.append(block);
-    });
-  }
-  function renderRun(run, resetReference = true) {
-    state.run = run;
-    state.selected = run.id;
-    $("welcome").hidden = true;
-    $("experiment").hidden = false;
-    $("job-status").hidden = true;
-    const hasPrototype = (run.records || []).some((record) => record.mode === "harness");
-    $("experiment-title").textContent = hasPrototype ? "Saved experiment · harness placeholder" : isDemo(run) ? "A small baseline test." : "Your baseline experiment";
-    $("experiment-eyebrow").textContent = `${datetime(run.manifest?.created_at)} · ${run.manifest?.solver_model || "Local experiment"}`;
-    $("experiment-kind").hidden = !isDemo(run);
-    $("topbar-label").textContent = isDemo(run) ? "Synthetic demo" : "Saved experiment";
-    showQuestion(run.question, run.images || []);
-    renderRecords(run.records || []);
-    renderEvaluations(run.evaluations || []);
-    $("grading-panel").hidden = !run.can_grade;
-    if (resetReference) clearReferences();
-    renderHistory();
-    syncControls();
-  }
-  async function selectRun(id) {
-    const version = ++state.viewVersion;
-    state.selected = id;
-    errorAt("page-error");
-    renderHistory();
-    $("topbar-label").textContent = "Loading experiment…";
+  async function selectExam(id) {
+    if (state.exam?.id === id) { closeSidebar(); return; }
+    if (!(await canLeave())) return;
+    const version = ++state.viewVersion; errorAt("page-error");
     try {
-      const run = await api(`/api/runs/${encodeURIComponent(id)}`);
+      const exam = await api(`/api/exams/${encodeURIComponent(id)}`);
+      if (version !== state.viewVersion) return;
+      state.exam = exam; state.run = null; state.draft = []; state.dirty = false;
+      $("run-detail").hidden = true; $("exam-preview").open = false;
+      renderExam(); closeSidebar(); $("main-scroll").scrollTop = 0;
+      if (exam.runs?.length) await selectRun(exam.runs[0].id, false);
+    } catch (error) { if (version === state.viewVersion) errorAt("page-error", error.message); }
+  }
+  async function selectRun(id, protect = true) {
+    if (protect && !(await canLeave())) return;
+    const version = ++state.viewVersion; errorAt("page-error");
+    try {
+      const run = await api(`/api/exam-runs/${encodeURIComponent(id)}`);
       if (version !== state.viewVersion) return;
       renderRun(run);
-      $("main-scroll").scrollTop = 0;
-    } catch (error) {
-      if (version !== state.viewVersion) return;
-      errorAt("page-error", error.message);
-      $("topbar-label").textContent = "Could not load experiment";
+    } catch (error) { if (version === state.viewVersion) errorAt("page-error", error.message); }
+  }
+  function settingsValid() {
+    const budget = Number($("token-budget").value);
+    if (!Number.isSafeInteger(budget) || budget < 512) {
+      errorAt("settings-error", "Enter a valid whole-number budget of at least 512 output tokens."); return false;
     }
-  }
-  function showPending(question, images, modes, demo = false) {
-    state.viewVersion += 1;
-    state.selected = null;
-    state.run = null;
-    $("welcome").hidden = true;
-    $("experiment").hidden = false;
-    $("experiment-title").textContent = demo ? "Exploring the demo" : "Putting the model to the test";
-    $("experiment-eyebrow").textContent = "NEW EXPERIMENT";
-    $("experiment-kind").hidden = !demo;
-    $("topbar-label").textContent = demo ? "Synthetic demo" : "Running experiment";
-    showQuestion(question, images);
-    renderRecords(modes.map((mode) => ({id: "pending", mode, status: "pending"})));
-    $("evaluation-results").hidden = true;
-    $("grading-panel").hidden = true;
-    $("job-status").hidden = false;
-    $("job-stage").textContent = demo ? "Preparing the synthetic demo…" : "Starting experiment…";
-    renderHistory();
-    $("main-scroll").scrollTop = 0;
-  }
-  function beginJob(id, kind, version = state.viewVersion) {
-    clearTimeout(state.timer);
-    state.job = {id, kind, version};
-    state.busy = true;
-    syncControls();
-    state.timer = setTimeout(pollJob, 500);
+    if (!["", "low", "high", "max"].includes($("reasoning-effort").value)) {
+      errorAt("settings-error", "Choose Provider default, Low, High, or Max reasoning effort."); return false;
+    }
+    errorAt("settings-error"); return true;
   }
   async function pollJob() {
-    const job = state.job;
-    if (!job) return;
-    let result;
-    try { result = await api(`/api/jobs/${encodeURIComponent(job.id)}`); }
-    catch (error) {
-      if (state.job !== job) return;
-      errorAt("page-error", `${error.message} Waiting to reconnect…`);
-      state.timer = setTimeout(pollJob, 2000);
-      return;
+    if (!state.job?.id) return;
+    try {
+      const job = await api(`/api/jobs/${encodeURIComponent(state.job.id)}`);
+      $("job-status").hidden = false; $("job-stage").textContent = job.stage || "Running whole-exam baseline…";
+      if (["complete", "completed", "done", "failed"].includes(job.status)) {
+        const requestedExam = state.job.exam_id;
+        state.job = null; state.busy = false; $("job-status").hidden = true;
+        await refreshState();
+        if (job.error) errorAt("page-error", job.error);
+        if (state.exam) {
+          const examId = state.exam.id;
+          const updated = await api(`/api/exams/${encodeURIComponent(examId)}`);
+          if (state.exam?.id === examId) { state.exam = updated; renderExam(); }
+          if (job.run_id && !state.dirty && (!requestedExam || requestedExam === state.exam?.id) && state.exam?.runs?.some((run) => run.id === job.run_id)) await selectRun(job.run_id, false);
+        } else if (state.demoOnly && state.exams.length) await selectExam(state.exams[0].id);
+        syncControls(); return;
+      }
+      state.timer = window.setTimeout(pollJob, 900);
+    } catch (error) {
+      state.job = null; state.busy = false; $("job-status").hidden = true;
+      errorAt("page-error", `${error.message} Refresh the exam list to recover saved runs.`); syncControls();
     }
-    if (state.job !== job) return;
-    const isCurrent = job.version === state.viewVersion;
-    if (isCurrent) {
-      errorAt("page-error");
-      $("job-status").hidden = false;
-      $("job-stage").textContent = result.stage || (job.kind === "grade" ? "Evaluating answers…" : "Solving the question…");
-    }
-    if (result.status === "running") {
-      state.timer = setTimeout(pollJob, 1000);
-      return;
-    }
-    state.job = null;
-    state.busy = false;
-    if (isCurrent) $("job-status").hidden = true;
-    if (result.status === "failed") {
-      const message = result.error || "The experiment could not be completed. Check your local configuration and try again.";
-      errorAt(job.kind === "grade" && isCurrent ? "grade-error" : "page-error", message);
-      if (isCurrent && job.kind !== "grade") {
-        $("experiment-title").textContent = "Experiment interrupted";
-        $("topbar-label").textContent = "Experiment failed";
-        $("results").replaceChildren();
+  }
+  $("run-form").addEventListener("submit", async (event) => {
+    event.preventDefault(); if (!state.exam || state.busy || state.demoOnly) return;
+    if (!settingsValid()) { $("settings-dialog").showModal(); return; }
+    if (!(await canLeave())) return;
+    const previousRun = state.run; const version = state.viewVersion;
+    state.busy = true; syncControls(); errorAt("run-error"); errorAt("page-error");
+    try {
+      const examId = state.exam.id;
+      const result = await api("/api/exam-run", {exam_id: examId, model: $("solver-model").value.trim(), budget: Number($("token-budget").value), reasoning_effort: $("reasoning-effort").value || null});
+      if (version === state.viewVersion && previousRun) renderRun(previousRun);
+      state.job = {id: result.job_id, exam_id: examId};
+      $("job-status").hidden = false; $("job-stage").textContent = "Sending the whole exam to the baseline…"; pollJob();
+    } catch (error) { state.busy = false; errorAt("run-error", error.message); syncControls(); }
+  });
+  $("grade-form").addEventListener("submit", async (event) => {
+    event.preventDefault(); if (!state.run || state.saving) return;
+    errorAt("grade-error");
+    const finalized = $("finalize-grading").checked;
+    for (const item of state.draft) {
+      if (!item.problem.trim()) { errorAt("grade-error", "Give each added part a problem label before saving."); return; }
+      if (!Number.isFinite(item.max_points) || item.max_points <= 0 || item.max_points > 10000 || (item.points !== null && (!Number.isFinite(item.points) || item.points < 0 || item.points > item.max_points))) {
+        errorAt("grade-error", "Maximum points must be positive and at most 10,000. Earned points must be between zero and the maximum, or blank for ungraded."); return;
       }
     }
+    if (finalized && (!state.draft.length || state.draft.some((item) => item.points === null))) {
+      errorAt("grade-error", "Grade every listed part before finalizing. Use zero for unanswered parts."); return;
+    }
+    const runId = state.run.id; const version = state.viewVersion;
+    state.saving = true; syncControls();
+    // Freeze editing while the revision is saved so no changes can be lost in flight.
+    $("grade-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = true; });
+    try {
+      const run = await api("/api/manual-grade", {run_id: runId, revision: state.run.grading?.revision || 0, finalized, items: state.draft.map((item) => ({...item}))});
+      if (version === state.viewVersion && state.run?.id === runId) renderRun(run);
+      const examId = state.exam?.id;
+      if (examId) { const exam = await api(`/api/exams/${encodeURIComponent(examId)}`); if (examId === state.exam?.id) { state.exam = exam; renderExam(); } }
+      await refreshState();
+    } catch (error) {
+      if (version === state.viewVersion && state.run?.id === runId) { errorAt("grade-error", error.message); $("reload-run").hidden = false; }
+    } finally {
+      state.saving = false;
+      $("grade-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = false; });
+      syncControls();
+    }
+  });
+  $("finalize-grading").addEventListener("change", () => {
+    state.dirty = true; $("save-status").textContent = "Unsaved changes · save to apply"; renderSummary(); syncControls();
+  });
+  $("add-part").addEventListener("click", () => {
+    if (state.draft.length >= 500) { errorAt("grade-error", "An exam can contain at most 500 grading parts."); return; }
+    const used = new Set(state.draft.map((item) => item.id)); let id;
+    do { id = `manual-${++state.partSequence}`; } while (used.has(id));
+    state.draft.push({id, problem: "", subproblem: "", points: null, max_points: 1, notes: ""});
+    dirty(); renderAnswers(); $("answer-list").lastElementChild?.querySelector("input")?.focus();
+  });
+  $("reload-run").addEventListener("click", () => { if (state.run) selectRun(state.run.id); });
+  $("refresh-exams").addEventListener("click", async () => {
+    errorAt("page-error"); state.loading = true; syncControls();
     try {
       await refreshState();
-      if (result.run_id && result.status === "done" && isCurrent) {
-        const run = await api(`/api/runs/${encodeURIComponent(result.run_id)}`);
-        if (job.version === state.viewVersion) {
-          renderRun(run, job.kind !== "grade");
-          if (job.kind === "grade") {
-            $("grading-panel").open = false;
-            $("evaluation-results").scrollIntoView({behavior: "smooth", block: "nearest"});
-          }
-        }
-      }
-    } catch (error) { errorAt("page-error", error.message); }
-    syncControls();
-  }
-  async function startRun(event) {
-    event.preventDefault();
-    if (state.busy || state.demoOnly || state.loading) return;
-    const question = $("question-input").value.trim();
-    if (!question) return;
-    if (!settingsValid()) { showSettings(); return; }
-    if (state.images.length && !$("solver-vision").checked) {
-      errorAt("composer-error", "Enable image support in Run settings after selecting a model that accepts figures.");
-      return;
-    }
-    errorAt("composer-error");
-    errorAt("page-error");
-    state.busy = true;
-    syncControls();
-    const originalText = $("question-input").value;
-    const images = state.images.map((item) => ({data: item.data}));
-    const imageVersion = state.attachmentVersion;
-    const mode = "baseline";
-    try {
-      const result = await api("/api/run", {
-        question, mode, model: $("solver-model").value.trim(), budget: Number($("token-budget").value),
-        vision: $("solver-vision").checked, images,
-      });
-      showPending(question, images, [mode]);
-      if ($("question-input").value === originalText) { $("question-input").value = ""; resizeComposer(); }
-      if (state.attachmentVersion === imageVersion) { state.images = []; renderAttachments(); }
-      beginJob(result.job_id, "run");
-    } catch (error) { state.busy = false; errorAt("composer-error", error.message); syncControls(); }
-  }
-  async function startDemo() {
-    if (state.busy || state.loading) return;
-    errorAt("page-error");
-    state.busy = true;
-    syncControls();
-    try {
-      const result = await api("/api/demo", {});
-      showPending("A synthetic engineering example with prepared model responses. No question data or API key is needed.", [], ["baseline"], true);
-      beginJob(result.job_id, "demo");
-    } catch (error) { state.busy = false; errorAt("page-error", error.message); syncControls(); }
-  }
-  function renderAttachments() {
-    $("attachments").replaceChildren();
-    $("attachments").hidden = !state.images.length;
-    state.images.forEach((item, index) => {
-      const container = element("div", "attachment");
-      const image = element("img");
-      image.src = item.data;
-      image.alt = item.name;
-      const button = element("button", "", "×");
-      button.type = "button";
-      button.setAttribute("aria-label", `Remove ${item.name}`);
-      button.addEventListener("click", () => { state.images.splice(index, 1); state.attachmentVersion += 1; renderAttachments(); });
-      container.append(image, button);
-      $("attachments").append(container);
-    });
-  }
-  function readFile(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error("Could not read that figure. Please try another file."));
-      reader.readAsDataURL(file);
-    });
-  }
-  async function addImages() {
-    const files = Array.from($("image-input").files || []);
-    $("image-input").value = "";
-    errorAt("composer-error");
-    if (state.images.length + files.length > 4) { errorAt("composer-error", "Attach up to four figures per question."); return; }
-    if (files.some((file) => !["image/png", "image/jpeg"].includes(file.type) || file.size > 4 * 1024 * 1024)) {
-      errorAt("composer-error", "Use PNG or JPEG figures no larger than 4 MB each (up to four figures).");
-      return;
-    }
-    try {
-      const items = await Promise.all(files.map(async (file) => ({name: file.name, data: await readFile(file)})));
-      if (state.images.length + items.length > 4) throw new Error("Attach up to four figures per question.");
-      state.images.push(...items);
-      state.attachmentVersion += 1;
-      renderAttachments();
-    } catch (error) { errorAt("composer-error", error.message); }
-  }
-  function addCriterion() {
-    const id = ++state.criterionSequence;
-    const row = element("div", "criterion-row");
-    row.dataset.criterionId = `criterion_${id}`;
-    const descriptionLabel = element("label", "", "Criterion");
-    const description = element("input", "criterion-description");
-    description.type = "text";
-    description.required = true;
-    description.placeholder = "e.g. Correct governing equation";
-    description.maxLength = 10000;
-    description.disabled = state.method !== "rubric";
-    descriptionLabel.append(description);
-    const pointsLabel = element("label", "", "Max points");
-    const points = element("input", "criterion-points");
-    points.type = "number";
-    points.step = "any";
-    points.min = "0.001";
-    points.max = "1000";
-    points.value = "1";
-    points.required = true;
-    points.disabled = state.method !== "rubric";
-    pointsLabel.append(points);
-    const remove = element("button", "icon-button", "×");
-    remove.type = "button";
-    remove.setAttribute("aria-label", "Remove criterion");
-    remove.disabled = state.method !== "rubric";
-    remove.addEventListener("click", () => {
-      if ($("criteria").children.length === 1) { description.value = ""; points.value = "1"; return; }
-      row.remove();
-    });
-    row.append(descriptionLabel, pointsLabel, remove);
-    $("criteria").append(row);
-  }
-  async function gradeRun(event) {
-    event.preventDefault();
-    if (state.busy || !state.run?.can_grade || (state.demoOnly && state.method === "rubric")) return;
-    const payload = {run_id: state.run.id, method: state.method};
-    if (state.method === "numeric") {
-      payload.numeric = {value: Number($("expected-value").value), unit: $("expected-unit").value.trim(), atol: Number($("absolute-tolerance").value), rtol: Number($("relative-tolerance").value)};
-    } else {
-      payload.reference_answer = $("reference-answer").value;
-      payload.rubric = Array.from($("criteria").children).map((row) => ({id: row.dataset.criterionId, description: row.querySelector(".criterion-description").value.trim(), max_points: Number(row.querySelector(".criterion-points").value)}));
-      payload.grader_model = $("grader-model").value.trim();
-      payload.vision = $("grader-vision").checked;
-    }
-    errorAt("grade-error");
-    state.busy = true;
-    syncControls();
-    const version = state.viewVersion;
-    try {
-      const result = await api("/api/grade", payload);
-      if (version === state.viewVersion) { $("job-status").hidden = false; $("job-stage").textContent = "Evaluating answers separately…"; }
-      beginJob(result.job_id, "grade", version);
-    } catch (error) { state.busy = false; errorAt("grade-error", error.message); syncControls(); }
-  }
-  async function loadModels() {
-    errorAt("settings-error");
-    $("load-models").disabled = true;
-    $("load-models").textContent = "Loading…";
+      if (state.exam) { const id = state.exam.id; const exam = await api(`/api/exams/${encodeURIComponent(id)}`); if (state.exam?.id === id) { state.exam = exam; renderExam(); } }
+    } catch (error) { state.loading = false; errorAt("page-error", error.message); syncControls(); }
+  });
+  $("load-models").addEventListener("click", async () => {
+    state.loadingModels = true; syncControls(); $("models-note").textContent = "Loading available models…"; errorAt("run-error");
     try {
       const result = await api("/api/models", {});
       $("model-options").replaceChildren();
-      (result.models || []).forEach((name) => { const option = element("option"); option.value = name; $("model-options").append(option); });
-      $("models-note").textContent = result.models?.length ? `${result.models.length} models available. Type in the model field to choose one.` : "The service returned no models. Enter a model ID from your project configuration.";
-    } catch (error) { errorAt("settings-error", error.message); }
-    $("load-models").textContent = "Load models";
-    syncControls();
-  }
-  function resizeComposer() {
-    const input = $("question-input");
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
-    syncControls();
-  }
-
-  $("question-form").addEventListener("submit", startRun);
-  $("question-input").addEventListener("input", resizeComposer);
-  $("question-input").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); $("question-form").requestSubmit(); }
+      (result.models || []).forEach((model) => { const option = element("option"); option.value = typeof model === "string" ? model : model.id; if (option.value) $("model-options").append(option); });
+      $("models-note").textContent = `${$("model-options").children.length} models loaded. Choose or type a model ID above.`;
+      $("solver-model").focus();
+    } catch (error) { errorAt("run-error", error.message); $("models-note").textContent = "Enter a model ID, or use the model from your local configuration."; }
+    finally { state.loadingModels = false; syncControls(); }
   });
-  document.addEventListener("keydown", (event) => {
-    if (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey) && !$("settings-dialog").open) { event.preventDefault(); newQuestion(); }
-    if (event.key === "Escape") closeSidebar();
+  $("demo-button").addEventListener("click", async () => {
+    if (state.busy || !(await canLeave())) return;
+    const previousRun = state.run; const version = state.viewVersion;
+    state.busy = true; syncControls(); errorAt("page-error");
+    try {
+      const result = await api("/api/exam-demo", {});
+      if (version === state.viewVersion && previousRun) renderRun(previousRun);
+      state.job = {id: result.job_id}; pollJob();
+    }
+    catch (error) { state.busy = false; errorAt("page-error", error.message); syncControls(); }
   });
-  document.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
-  document.querySelectorAll("[data-method]").forEach((button) => button.addEventListener("click", () => setMethod(button.dataset.method)));
-  document.querySelectorAll("[data-sample]").forEach((button) => button.addEventListener("click", () => { $("question-input").value = button.dataset.sample; resizeComposer(); $("question-input").focus(); }));
-  $("demo-button").addEventListener("click", startDemo);
-  $("new-question").addEventListener("click", newQuestion);
-  $("settings-button").addEventListener("click", showSettings);
-  $("setup-details").addEventListener("click", showSettings);
-  $("close-settings").addEventListener("click", () => $("settings-dialog").close());
-  $("save-settings").addEventListener("click", () => { if (settingsValid()) $("settings-dialog").close(); });
-  $("settings-dialog").addEventListener("click", (event) => { if (event.target === $("settings-dialog")) { const bounds = $("settings-dialog").getBoundingClientRect(); if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) $("settings-dialog").close(); } });
-  $("load-models").addEventListener("click", loadModels);
-  $("attach-button").addEventListener("click", () => $("image-input").click());
-  $("image-input").addEventListener("change", addImages);
-  $("grade-form").addEventListener("submit", gradeRun);
-  $("add-criterion").addEventListener("click", addCriterion);
-  $("menu-button").setAttribute("aria-controls", "sidebar");
-  $("menu-button").setAttribute("aria-expanded", "false");
+  ["settings-button", "budget-button"].forEach((id) => $(id).addEventListener("click", () => $("settings-dialog").showModal()));
+  $("close-settings").addEventListener("click", () => { if (settingsValid()) { $("settings-dialog").close(); syncControls(); } });
+  $("save-settings").addEventListener("click", () => { if (settingsValid()) { $("settings-dialog").close(); syncControls(); } });
+  $("settings-dialog").addEventListener("cancel", (event) => { if (!settingsValid()) event.preventDefault(); else syncControls(); });
   $("menu-button").addEventListener("click", () => { $("sidebar").classList.add("open"); $("sidebar-scrim").hidden = false; $("menu-button").setAttribute("aria-expanded", "true"); });
   $("sidebar-scrim").addEventListener("click", closeSidebar);
-  clearReferences();
-  syncControls();
-  refreshState().then((result) => {
-    if (result.active_job) {
-      $("job-stage").textContent = "An experiment is already running in this workspace.";
-      beginJob(result.active_job, "recovered");
-    }
-  }).catch((error) => { state.loading = false; errorAt("page-error", error.message); syncControls(); });
+  $("keep-editing").addEventListener("click", () => resolveLeave(false));
+  $("discard-changes").addEventListener("click", () => resolveLeave(true));
+  $("unsaved-dialog").addEventListener("cancel", (event) => { event.preventDefault(); resolveLeave(false); });
+  window.addEventListener("beforeunload", (event) => { if (state.dirty) { event.preventDefault(); event.returnValue = ""; } });
+  refreshState().catch((error) => { state.loading = false; $("exam-list").replaceChildren(element("p", "empty-small", "The local workspace is unavailable. Refresh to reconnect.")); errorAt("page-error", error.message); syncControls(); });
 })();

@@ -27,8 +27,10 @@ def run_experiment(client, questions: list[dict], output: Path, modes: list[str]
         raise HarnessError("Duplicate question identifiers.")
     if any(not valid_id(q["id"]) for q in questions):
         raise HarnessError("Invalid question identifier.")
-    if type(budget) is not int or not 512 <= budget <= 32768:
-        raise HarnessError("Output-token budget must be 512..32768.")
+    if type(budget) is not int or budget < 512:
+        raise HarnessError("Output-token budget must be an integer of at least 512.")
+    if "harness" in modes and budget > 32768:
+        raise HarnessError("The placeholder harness output-token budget must be 512..32768.")
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     manifest = {"schema_version": 1, "kind": kind, "created_at": datetime.now(timezone.utc).isoformat(),
                 "solver_model": client.model, "temperature": client.temperature, "modes": modes,

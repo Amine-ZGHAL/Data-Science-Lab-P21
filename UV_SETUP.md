@@ -32,6 +32,28 @@ configuration, private inputs, and saved results under `eth_agent_harness/`.
 existing `.env` only for an explicitly requested API action. Harness features
 remain placeholders.
 
+The sidebar shows exams already extracted to `pdf_text_extractor/output/` and
+their saved model runs. Select an exam, review the extracted source, send the
+whole exam to a baseline model in one request, then grade each answer/subpart
+manually. Numeric checking and model grading are not used by this UI. Grades
+and notes are local and are never sent back to the solver. The default exam
+output budget is 16,384 tokens.
+
+The UI and extractor run independently. Refresh the exam list after creating a
+new extraction; opening the app does not run Paddle or inspect source PDFs.
+The extractor omits figures, so review diagram-dependent questions and OCR
+quality yourself before treating the result as an accuracy measurement.
+
+For synthetic development without discovering real extracted exams:
+
+```bash
+uv run --locked --no-env-file --directory eth_agent_harness python -m eth_harness ui --demo-only
+```
+
+For another local Markdown extraction directory, add
+`--extractor-output /absolute/path/to/extracted-markdown` to the normal UI
+command. The override changes the catalog location, not the Python environment.
+
 ## Use the PDF extractor
 
 From the repository root, replace the example path with the PDF you choose:

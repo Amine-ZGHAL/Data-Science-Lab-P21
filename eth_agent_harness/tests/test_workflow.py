@@ -9,12 +9,50 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from eth_harness.__main__ import DemoClient, dispatch, parser
+from eth_harness.__main__ import DemoClient, dispatch, make_client, parser
 from eth_harness.client import Completion
 from eth_harness.experiment import evaluate_run, load_run, run_experiment
 from eth_harness.storage import HarnessError, load_answers, load_questions
 
 SOURCE = Path(__file__).resolve().parents[1]
+
+
+class ClientConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {"SWISSAI_API_KEY": "invented-config-key", "SWISSAI_SOLVER_MODEL": "invented-model"}
+        guard = patch("eth_harness.client.http.client.HTTPSConnection", side_effect=AssertionError("No network"))
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def test_existing_configuration_uses_long_exam_wait_without_file_edits(self):
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            client = make_client(Path("/synthetic-config-root"), "solver")
+        self.assertEqual(client.timeout, 600)
+        self.assertEqual(client.connect_timeout, 30)
+
+    def test_response_timeout_override_preserves_short_connection_limit(self):
+        self.config["SWISSAI_TIMEOUT_SECONDS"] = "900"
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            client = make_client(Path("/synthetic-config-root"), "solver", model="selected-model")
+        self.assertEqual(client.timeout, 900)
+        self.assertEqual(client.connect_timeout, 30)
+        self.assertEqual(client.model, "selected-model")
+
+    def test_bad_timeout_configuration_is_rejected_without_echoing_values(self):
+        for value in ("", "invented-private-value", "nan", "inf", "-1", "0", "3601"):
+            with self.subTest(value=value):
+                self.config["SWISSAI_TIMEOUT_SECONDS"] = value
+                with patch("eth_harness.__main__.load_env", return_value=self.config), self.assertRaises(HarnessError) as raised:
+                    make_client(Path("/synthetic-config-root"), "solver")
+                self.assertIn("SWISSAI_TIMEOUT_SECONDS", str(raised.exception))
+                self.assertNotIn("invented-private", str(raised.exception))
+                self.assertNotIn("invented-config-key", str(raised.exception))
+
+    def test_explicit_glm_reasoning_effort_is_forwarded_from_ui_selection(self):
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            client = make_client(Path("/synthetic-config-root"), "solver",
+                                 model="CSCS-Inference/zai-org/GLM-5.3", reasoning_effort="low")
+        self.assertEqual(client.reasoning_effort, "low")
 
 
 class WorkflowTests(unittest.TestCase):
