@@ -115,3 +115,55 @@ Tests use synthetic page results and temporary dummy files. They never read
 `exams/`, download weights, or measure model recognition accuracy. The tests
 also run with plain `python3 -m unittest discover -s tests -v` without installing
 Paddle, because model initialization is mocked.
+
+## NVIDIA GPU extraction
+
+For the complete GPU guide, see [README_GPU.md](README_GPU.md), including
+model details, installation, conversion examples, and troubleshooting.
+
+`extract_paddle_gpu.py` uses the same PaddleOCR-VL 1.6 model, native backend,
+page validation, figure placeholders, and overwrite protection as
+`extract_paddle.py`. It explicitly selects `gpu:0` and checks CUDA availability
+before opening the selected PDF. It fails if GPU support is missing.
+
+Use Linux (including WSL2 with NVIDIA GPU support) or Windows with a supported
+NVIDIA GPU. This CUDA path does not support Apple or AMD GPUs. In WSL, run all
+commands below in the Ubuntu terminal from the repository root. First check:
+
+```bash
+nvidia-smi
+```
+
+The locked GPU group uses PaddlePaddle GPU 3.2.1 with CUDA 12.6 wheels from
+Paddle's official index. CUDA 12.6 requires a compatible NVIDIA driver
+(Linux minimum 550.54.14; WSL uses the Windows host NVIDIA driver).
+See the [official installation guide](https://www.paddleocr.ai/v3.5.0/en/version3.x/paddlepaddle_installation.html)
+for driver requirements. A CUDA-enabled runtime is required in addition to
+selecting a GPU in the script.
+
+Install into the repository's shared environment, then convert one chosen PDF:
+
+```bash
+uv sync --locked --no-default-groups --group gpu
+FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-default-groups --group gpu python pdf_text_extractor/extract_paddle_gpu.py pdf_text_extractor/exams/your-exam.pdf
+```
+
+Replace `your-exam.pdf` with your selected filename. The result is
+`pdf_text_extractor/output/your-exam.paddle.md`. To choose a new destination:
+
+```bash
+FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-default-groups --group gpu python pdf_text_extractor/extract_paddle_gpu.py pdf_text_extractor/exams/your-exam.pdf --output pdf_text_extractor/output/your-exam.gpu.md
+```
+
+An existing destination is rejected. The first run still downloads model
+weights; GPU acceleration does not remove download time. Speed and maximum
+page size depend on GPU memory and document complexity. If memory is exhausted,
+close other GPU applications or use a GPU with more available memory. No GPU
+speed benchmark has been run for this addition.
+
+CPU and GPU dependency groups are mutually exclusive because both Paddle
+packages provide the same Python module. Keep `--no-default-groups --group gpu`
+on every GPU invocation; ordinary `uv run` selects the default CPU group.
+To restore the CPU setup, run `uv sync --locked`. No separate environment or
+manual pip replacement is needed. You can select another physical GPU by
+setting `CUDA_VISIBLE_DEVICES` before running; the script uses visible device 0.

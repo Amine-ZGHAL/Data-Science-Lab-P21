@@ -65,7 +65,18 @@ def make_pipeline(device: str):
             "Install the Paddle environment described in README.md "
             "(requirements-paddle.txt)."
         ) from exc
+    gpu_options = {}
+    if device.startswith("gpu"):
+        from paddlex.inference import load_pipeline_config
+
+        # Keep layout inference within consumer GPU memory limits. The upstream
+        # defaults batch up to eight layout pages and 64 pipeline pages.
+        config = load_pipeline_config("PaddleOCR-VL-1.6")
+        config["batch_size"] = 1
+        config["SubModules"]["LayoutDetection"]["batch_size"] = 1
+        gpu_options["paddlex_config"] = config
     return PaddleOCRVL(
+        **gpu_options,
         pipeline_version=PIPELINE_VERSION,
         vl_rec_model_name=MODEL_NAME,
         vl_rec_backend="native",
