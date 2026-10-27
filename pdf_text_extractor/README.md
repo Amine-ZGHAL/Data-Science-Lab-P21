@@ -3,7 +3,9 @@
 Convert one explicitly selected exam PDF into LLM-readable Markdown using
 PaddleOCR-VL 1.6 locally, with LaTeX for recognized equations and tables that
 may use HTML. This program transcribes documents; it does not answer or grade
-questions. Figures are replaced with placeholders.
+questions. Figures are replaced with placeholders. An optional Swiss AI step
+can organize the transcription and explicitly supplied reference documents
+into separate JSON files for review.
 
 ## Install and run
 
@@ -18,7 +20,7 @@ Replace `your-exam.pdf` with the PDF you choose. No activation is needed. The
 extractor and baseline app use the same repository `.venv`, Python version,
 and locked dependencies. Existing extractor environments are preserved but
 are not used by these commands. Initial model downloads can take several
-minutes. No API key is needed.
+minutes. Default Markdown extraction needs no API key and runs locally.
 
 The result is `pdf_text_extractor/output/your-exam.paddle.md`. Input exams, outputs, and virtual
 environments are ignored by Git. The program only opens the PDF explicitly
@@ -53,12 +55,13 @@ pypdf 6.20.0. Package version 3.6.0 and model version 1.6 are different things.
 
 The first run downloads weights; subsequent runs reuse them. PaddleX normally
 caches models under `~/.paddlex`; `PADDLE_PDX_CACHE_HOME` changes this location.
-The script sets no hosted inference endpoint and needs no API key. Model
+The OCR stage uses no hosted inference endpoint and needs no API key. Model
 downloads and registry checks still require network access. The repository's
 `uv.lock` freezes package dependencies; it does not freeze model revisions.
 
-This transcribes content; it does not solve, grade, or separate questions from
-printed answers. Equations and reading order still need review. A successful
+Default extraction transcribes content; it does not solve, grade, or separate
+questions from printed answers. The optional structuring step below performs
+that separation. Equations and reading order still need review. A successful
 run verifies page coverage, not recognition accuracy.
 
 Tested locally on an Apple M5 Mac with 24 GB RAM using Python 3.13: a one-page
@@ -77,6 +80,12 @@ and [pipeline reference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_
 | `pdf` | One existing local PDF file. |
 | `-o`, `--output` | New `.md` destination; relative paths use the shell's working directory. |
 | `--device` | `cpu` (default), or `gpu:0` with a separate CUDA setup. |
+| `--structure` | After extraction, send the selected text to Swiss AI to create a structured exam bundle. |
+| `--exam-id` | Stable exam identifier, required with `--structure`, such as `mechanics_2025`. |
+| `--solutions-pdf` | Optional, explicitly selected solution PDF for the structuring step. |
+| `--rubric-pdf` | Optional, explicitly selected rubric PDF for the structuring step. |
+| `--structured-output` | New bundle directory; defaults to `<Markdown parent>/<exam-id>`. |
+| `--structure-model` | Swiss AI structuring model; otherwise use `SWISSAI_SOLVER_MODEL`. |
 | `-h`, `--help` | Show usage without opening a PDF or initializing models. |
 
 The default destination is `output/<PDF filename stem>.paddle.md` beside the
@@ -94,27 +103,112 @@ and empty-page warnings. Exit codes are `0` after writing output, `1` for
 handled extraction/write failures, and `2` for invalid command-line syntax.
 Empty-page warnings alone do not make a run fail.
 
+## Optional structured exam bundle
+
+Add `--structure` to explicitly request a Swiss AI poststep after local OCR:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py path/to/exam.pdf --structure --exam-id mechanics_2025
+```
+
+Supply reference PDFs only when you have them. These options work with both
+the CPU and GPU entry points:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py path/to/exam.pdf \
+  --structure --exam-id mechanics_2025 \
+  --solutions-pdf path/to/solutions.pdf \
+  --rubric-pdf path/to/rubric.pdf \
+  --structured-output pdf_text_extractor/output/mechanics_2025 \
+  --structure-model MODEL_ID
+```
+
+Replace the paths and model ID with your choices; omit unavailable reference
+files. The exam Markdown destination and bundle directory must be new. Without
+`--structured-output`, the bundle is created beside the resulting Markdown in
+a directory named after `--exam-id`.
+
+To structure an existing, explicitly selected Markdown transcription without
+running OCR again:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/structure_exam.py \
+  --exam-markdown CHOSEN.md --exam-id mechanics_2025 \
+  --output-dir pdf_text_extractor/output/mechanics_2025 \
+  --solutions-markdown SOLUTIONS.md --rubric-markdown RUBRIC.md --model MODEL_ID
+```
+
+Here too, the solution, rubric, and model arguments are optional. Both entry
+points use the existing Swiss AI credential loader and default to
+`SWISSAI_SOLVER_MODEL`; the explicit model flags override it. Configure credentials
+locally in `eth_agent_harness/.env`. There is no new environment setting or
+dependency. All commands use the repository's shared uv environment.
+
+**This optional step makes model requests.** It sends selected extracted text
+only through the existing client restricted to the Swiss AI endpoint. The
+question-structuring request never receives the reference documents. Separate
+requests align supplied solutions and marking criteria to the question labels.
+No output-token cap or automatic retry is added; provider defaults and limits
+still apply. Without `--structure`, extraction remains local and key-free.
+
+The fresh bundle contains:
+
+| File | Contents |
+| --- | --- |
+| `questions.json` | Required question inventory: exam/shared context, labelled questions and subparts, MCQ choices, source pages, and any printed maximum marks. |
+| `solutions.json` | Only nonempty solutions extracted from an explicitly supplied solution document, aligned to question IDs. |
+| `rubric.json` | Only actual grading criteria with points found in the supplied solution or rubric document. A total mark allocation alone is not a rubric. |
+| `manifest.json` | Source hashes, model, token usage, prompt version, and extraction/review metadata. |
+
+Question documents contain `schema_version`, `exam_id`, `context`, `questions`,
+`review_required`, and `warnings`. Each question has `question_id`, `problem`,
+`subproblem`, `question`, `context`, `choices` (`label`/`text` pairs),
+`source_pages`, and `max_points`. Solution records contain `question_id`,
+`solution`, `selected_option`, and `source_pages`. Rubric records contain
+`question_id`, `criteria` (`id`, `description`, `max_points`), `source`
+(`solutions` or `rubric`), and `source_pages`.
+
+The step does not invent missing solutions or rubrics. Labels must align
+strictly; all structured documents have `review_required: true`. Check question
+coverage, shared instructions, choices, equations, source pages, and reference
+alignment before using the bundle. Omitted figures are flagged for review;
+structuring does not recover diagrams or establish correctness.
+
+All model results are validated before a fresh destination directory is
+created. Each JSON file is flushed and synced; `manifest.json` is written last
+as the completion marker. A directory without it is incomplete. Handled
+failures remove newly created bundle files. Existing destinations and symlink
+paths are rejected. Bundle directories use owner-only `0700` permissions and
+files use `0600`; keep custom destinations private and Git-ignored too. Source
+text and reference material must not enter public repos or cloud tools.
+
+**The current exam UI still reads flat Markdown outputs.** It does not import
+these JSON bundles automatically. Keep references separate from the Markdown
+sent to the solver; structuring is preparation for a future importer.
+
 ## Limits
 
 The model can misread equations, symbols, tables, handwriting, and reading order.
 Check the transcription against the original before using it as a benchmark.
 Misclassified text can be omitted with a figure. Questions requiring a diagram
 still need that diagram; the extractor does not invent figure descriptions.
-It retains instructions and any supplied answers, and does not separate
-individual questions into JSON records. No images or grades are exported.
+Default Markdown retains instructions and any printed answers. Optional
+structuring creates separate question/reference records, which still require
+human review. No images or grades are exported.
 
 ## Tests
 
 ```bash
 uv run --locked --no-env-file --directory pdf_text_extractor python -m unittest discover -s tests -v
+uv run --locked --no-env-file --directory eth_agent_harness python -m unittest discover -s tests -v
 ```
 
 Run this command from the repository root.
 
 Tests use synthetic page results and temporary dummy files. They never read
-`exams/`, download weights, or measure model recognition accuracy. The tests
-also run with plain `python3 -m unittest discover -s tests -v` without installing
-Paddle, because model initialization is mocked.
+`exams/`, download weights, or measure model recognition accuracy. OCR and Swiss
+AI requests are mocked; the tests do not need credentials or make live model
+requests.
 
 ## NVIDIA GPU extraction
 

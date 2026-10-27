@@ -4,7 +4,8 @@ Convert one selected exam PDF to Markdown locally with
 [`extract_paddle_gpu.py`](extract_paddle_gpu.py). This entry point uses an NVIDIA
 CUDA GPU and reuses [`extract_paddle.py`](extract_paddle.py) for PDF processing
 and Markdown export. It transcribes text, formulas, and tables; it does not
-solve or grade questions. Figures become placeholders.
+solve or grade questions. Figures become placeholders. An optional Swiss AI
+poststep can organize the extracted text into a structured exam bundle.
 
 ## Requirements
 
@@ -14,7 +15,8 @@ solve or grade questions. Figures become placeholders.
 - `uv` and the repository checkout. The project selects Python 3.13 and uses
   the shared repository `.venv` and `uv.lock`.
 - Internet access for dependency installation and initial model downloads.
-  No API key is required.
+  Default Markdown extraction needs no API key. Optional `--structure` uses
+  the project's existing Swiss AI credentials.
 
 Run all commands from the repository root. On WSL2, use an **Ubuntu terminal**.
 The command examples below use Bash syntax:
@@ -91,6 +93,12 @@ FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-defau
 | --- | --- |
 | `pdf` | One explicitly selected local PDF. |
 | `-o`, `--output` | New Markdown destination. Existing files are never overwritten. |
+| `--structure` | After local OCR, explicitly send selected text to Swiss AI for structuring. |
+| `--exam-id` | Stable identifier required with `--structure`, such as `mechanics_2025`. |
+| `--solutions-pdf` | Optional, explicitly selected solution PDF. |
+| `--rubric-pdf` | Optional, explicitly selected rubric PDF. |
+| `--structured-output` | New bundle directory; defaults to `<Markdown parent>/<exam-id>`. |
+| `--structure-model` | Swiss AI model override; otherwise use `SWISSAI_SOLVER_MODEL`. |
 | `-h`, `--help` | Display usage and exit. |
 
 The GPU entry point always selects `gpu:0`; it has no `--device` argument and
@@ -103,6 +111,50 @@ FLAGS_allocator_strategy=naive_best_fit CUDA_VISIBLE_DEVICES=1 uv run --locked -
 
 This example requires a second GPU. Device numbers refer to the devices visible
 to the process.
+
+## Optional structuring after GPU extraction
+
+CPU and GPU wrappers support the same structuring flags. For example:
+
+```bash
+FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-default-groups --group gpu python pdf_text_extractor/extract_paddle_gpu.py path/to/exam.pdf \
+  --structure --exam-id mechanics_2025 \
+  --solutions-pdf path/to/solutions.pdf \
+  --rubric-pdf path/to/rubric.pdf \
+  --structured-output pdf_text_extractor/output/mechanics_2025 \
+  --structure-model MODEL_ID
+```
+
+Replace the paths and model ID; omit unavailable reference PDFs and the model
+override when using the configured `SWISSAI_SOLVER_MODEL`. The optional step
+uses the existing credential loader for `eth_agent_harness/.env`; no new
+environment key or dependency is needed. OCR stays local, while `--structure`
+explicitly sends extracted text through the client restricted to Swiss AI.
+The question pass never receives reference documents. There is no app output
+cap and no automatic retry; provider defaults and limits still apply.
+
+The fresh bundle contains `questions.json` and `manifest.json`, plus
+`solutions.json` only when supplied solutions yield nonempty entries and
+`rubric.json` only when supplied reference documents contain actual criteria
+with points. No missing solution or rubric is invented. Printed total marks
+alone do not create a rubric. All structured documents require human review;
+omitted figures remain flagged. Existing bundle directories and symlink paths
+are rejected, and bundle permissions are owner-only (`0700`/`0600`).
+
+Existing Markdown can be structured without rerunning OCR. To keep the shared
+environment on the GPU dependency group:
+
+```bash
+uv run --locked --no-env-file --no-default-groups --group gpu python pdf_text_extractor/structure_exam.py \
+  --exam-markdown CHOSEN.md --exam-id mechanics_2025 \
+  --output-dir pdf_text_extractor/output/mechanics_2025 \
+  --solutions-markdown SOLUTIONS.md --rubric-markdown RUBRIC.md --model MODEL_ID
+```
+
+Reference/model arguments are optional, and the output directory must be new.
+See the [structuring guide](README.md#optional-structured-exam-bundle) for the
+schema, source tracking, and review requirements. **The current exam UI still
+reads flat Markdown; it does not import structured bundles automatically.**
 
 ## Model and extraction pipeline
 
@@ -136,7 +188,7 @@ Package version `3.6.0` and model version `1.6` describe different components.
 6. Write UTF-8 Markdown using exclusive creation to prevent overwrites.
    Missing or duplicate pages and entirely empty transcriptions cause failure.
 
-Inference runs locally without a hosted inference endpoint. Initial model
+OCR inference runs locally without a hosted inference endpoint. Initial model
 weights and registry checks still need network access. Weights are normally
 cached under `~/.paddlex`; `PADDLE_PDX_CACHE_HOME` changes the cache location.
 `uv.lock` pins packages, not downloaded model revisions.
@@ -190,8 +242,9 @@ Review equations, symbols, tables, handwriting, and reading order against the
 original PDF. Page coverage checks do not establish recognition accuracy.
 Figures are omitted, and text misclassified as a figure may be omitted too.
 Questions depending on diagrams still need the original diagrams. Printed
-answers remain in the transcription; the code does not separate questions
-from answers or export individual questions as JSON.
+answers remain in the default Markdown transcription. Optional `--structure`
+separates question/reference records into JSON, but these records still need
+human review. Keep reference text out of the Markdown sent to the solver.
 
 ## Synthetic tests
 
@@ -199,9 +252,11 @@ Run the shared extractor and GPU entry point tests from the repository root:
 
 ```bash
 uv run --locked --no-env-file --no-default-groups --group gpu --directory pdf_text_extractor python -m unittest discover -s tests -v
+uv run --locked --no-env-file --no-default-groups --group gpu --directory eth_agent_harness python -m unittest discover -s tests -v
 ```
 
 Tests use mocked Paddle initialization, synthetic page results, and temporary
 dummy files. They do not open real exams, scan exam/output directories,
-download model weights, or measure GPU speed or recognition quality. The test
-run command may install locked dependencies if they are not already present.
+download model weights, make live Swiss AI requests, or measure GPU speed or
+recognition quality. Structuring uses mocked requests and needs no credentials.
+The test commands may install locked dependencies if they are not already present.

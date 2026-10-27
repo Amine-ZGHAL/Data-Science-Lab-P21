@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract one local exam PDF with PaddleOCR-VL 1.6, without hosted inference."""
+"""Extract a PDF locally with PaddleOCR-VL 1.6; optionally structure it with Swiss AI."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import sys
 import time
+
+import structure_exam
 
 FIGURE_PLACEHOLDER = "[FIGURE OMITTED: consult the original PDF if this question depends on it.]"
 
@@ -131,7 +133,7 @@ def collect_pages(results, expected_pages: int) -> Extraction:
     if not any_text:
         raise ExtractionError("No readable text was extracted. No output was written.")
     header = (
-        "<!-- PaddleOCR-VL 1.6 transcription, not solutions. "
+        "<!-- PaddleOCR-VL 1.6 transcription. "
         "Figures are omitted. Check equations and reading order against the PDF. -->"
     )
     return Extraction(
@@ -161,14 +163,32 @@ def main(argv=None) -> int:
     parser.add_argument("pdf", type=Path, help="One local PDF; no directory discovery")
     parser.add_argument("-o", "--output", type=Path, help="New .md file (default: output/<exam>.paddle.md)")
     parser.add_argument("--device", default="cpu", choices=["cpu", "gpu:0"], help="cpu for Apple Silicon; gpu:0 needs a separate CUDA installation")
+    structure_exam.add_structuring_arguments(parser)
     args = parser.parse_args(argv)
     output = args.output or Path(__file__).resolve().parent / "output" / (args.pdf.stem + ".paddle.md")
     started = time.monotonic()
+    markdown_saved = False
     try:
+        plan = structure_exam.validate_structuring_arguments(parser, args, output)
+        if plan is not None:
+            structure_exam.validate_pdf_source(args.pdf)
         source, output = validate_paths(args.pdf, output)
         print(f"Loading {MODEL_NAME} locally on {args.device}. First run downloads model weights.", file=sys.stderr, flush=True)
         extraction = convert_pdf(source, args.device)
         write_output(output, extraction.markdown)
+        markdown_saved = True
+        if plan is not None:
+            print("Structuring explicitly selected documents through Swiss AI; outputs require review.", file=sys.stderr, flush=True)
+            transcriptions = {key: convert_pdf(path, args.device).markdown
+                              for key, path in plan["sources"].items()}
+            structure_exam.structure_texts(
+                extraction.markdown, plan["output_dir"], exam_id=args.exam_id,
+                solutions_markdown=transcriptions.get("solutions"),
+                rubric_markdown=transcriptions.get("rubric"), model=args.structure_model)
+    except structure_exam.StructuringError as exc:
+        prefix = "Markdown was saved; structuring failed. " if markdown_saved else ""
+        print(f"Error: {prefix}{exc}", file=sys.stderr)
+        return 1
     except (ExtractionError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -177,6 +197,8 @@ def main(argv=None) -> int:
         return 1
     elapsed = time.monotonic() - started
     print(f"Wrote {output} ({extraction.page_count} pages; {extraction.figure_count} omitted figures; {elapsed:.1f}s).")
+    if plan is not None:
+        print(f"Wrote structured bundle to {plan['output_dir']}. Review questions, reference alignment and marking criteria before evaluation.")
     if extraction.empty_pages:
         print("Review required: no text on PDF page(s) " + ", ".join(map(str, extraction.empty_pages)), file=sys.stderr)
     return 0

@@ -32,10 +32,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pdf", type=Path, help="One explicitly selected local PDF")
     parser.add_argument("-o", "--output", type=Path, help="New .md destination")
+    extractor.structure_exam.add_structuring_arguments(parser)
     args = parser.parse_args(argv)
     try:
+        output = args.output or Path(__file__).resolve().parent / "output" / (args.pdf.stem + ".paddle.md")
+        extractor.structure_exam.validate_structuring_arguments(parser, args, output)
+        if args.structure:
+            extractor.structure_exam.validate_pdf_source(args.pdf)
         require_gpu()
-    except extractor.ExtractionError as exc:
+    except (extractor.ExtractionError, extractor.structure_exam.StructuringError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except Exception:
@@ -44,6 +49,13 @@ def main(argv=None) -> int:
     forwarded = [str(args.pdf), "--device", "gpu:0"]
     if args.output is not None:
         forwarded.extend(["--output", str(args.output)])
+    if args.structure:
+        forwarded.append("--structure")
+        for flag, value in (("--exam-id", args.exam_id), ("--solutions-pdf", args.solutions_pdf),
+                            ("--rubric-pdf", args.rubric_pdf), ("--structured-output", args.structured_output),
+                            ("--structure-model", args.structure_model)):
+            if value is not None:
+                forwarded.extend([flag, str(value)])
     return extractor.main(forwarded)
 
 

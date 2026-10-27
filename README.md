@@ -23,6 +23,11 @@ Extract a PDF separately:
 uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py path/to/exam.pdf
 ```
 
+Optional `--structure --exam-id mechanics_2025` adds a Swiss AI step that separates
+questions and any supplied solutions or rubrics into reviewable JSON files.
+See the [structuring guide](pdf_text_extractor/README.md#optional-structured-exam-bundle).
+The current UI continues to read flat Markdown; it does not import these bundles.
+
 Start the UI:
 
 ```bash
