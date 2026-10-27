@@ -8,7 +8,8 @@
     busy: false, demoOnly: true, loading: true, viewVersion: 0,
     job: null, timer: null, partSequence: 0, loadingModels: false, leaveResolve: null,
     assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
-    assessmentVersion: 0, pendingMaterials: null,
+    assessmentVersion: 0, pendingMaterials: null, structured: null,
+    customAnswers: [], customDirty: false, pendingTest: null,
   };
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -17,6 +18,7 @@
     return node;
   }
   function errorAt(id, message = "") { $(id).textContent = message; $(id).hidden = !message; }
+  function assessmentError(message = "") { errorAt("assessment-error", message); errorAt("model-score-error", message); }
   async function api(path, body) {
     const options = {headers: {"X-UI-Token": token}, cache: "no-store", credentials: "same-origin"};
     if (body !== undefined) {
@@ -52,7 +54,7 @@
   }
   async function canLeave() {
     if (state.saving) return false;
-    if (!state.dirty && !state.materialsDirty) return true;
+    if (!state.dirty && !state.materialsDirty && !state.customDirty) return true;
     if (state.leaveResolve) return false;
     $("unsaved-dialog").showModal();
     return new Promise((resolve) => { state.leaveResolve = resolve; });
@@ -90,7 +92,7 @@
       const text = element("span", "exam-item-text");
       text.append(element("strong", "exam-item-title", exam.title || exam.filename));
       const count = exam.run_count || 0;
-      text.append(element("span", "exam-item-meta", `${count} ${count === 1 ? "run" : "runs"}${exam.available === false ? " · saved results only" : " · Markdown"}`));
+      text.append(element("span", "exam-item-meta", `${count} ${count === 1 ? "run" : "runs"}${exam.available === false ? " · saved results only" : exam.structured ? " · Structured exam" : " · Markdown"}`));
       button.append(text); button.addEventListener("click", () => selectExam(exam.id)); list.append(button);
     });
   }
@@ -102,7 +104,7 @@
     $("exam-title").textContent = exam.title || exam.filename;
     const metadata = [exam.filename];
     if (exam.page_count) metadata.push(`${exam.page_count} ${exam.page_count === 1 ? "page" : "pages"}`);
-    metadata.push("Manual evaluation");
+    metadata.push(exam.structured_questions ? "Structured exam · automatic grading" : "Markdown extraction");
     $("exam-meta").textContent = metadata.filter(Boolean).join(" · ");
     $("exam-markdown").textContent = exam.markdown || "The current extraction is unavailable. Previous runs retain their original exam text.";
     const warnings = Array.isArray(exam.warnings) ? exam.warnings.slice() : [];
@@ -134,12 +136,12 @@
     const saved = state.run.grading || {};
     const finalized = saved.finalized && !state.dirty;
     const score = element("div", "score-primary");
-    score.append(element("span", "eyebrow", finalized ? "FINAL EXAM SCORE" : "GRADING PROGRESS"));
+    score.append(element("span", "eyebrow", finalized ? "HUMAN-REVIEWED SCORE" : "MANUAL GRADING"));
     score.append(element("strong", "", finalized && typeof saved.summary?.percent === "number" ? `${quantity(saved.summary.percent)}%` : `${graded} / ${state.draft.length}`));
     score.append(element("small", "", finalized ? `${quantity(saved.summary?.points)} of ${quantity(saved.summary?.max_points)} points` : "parts graded · score not finalized"));
     const explanation = element("div", "score-explanation");
-    explanation.append(element("strong", "", state.dirty ? "Unsaved changes" : finalized ? "Manually reviewed" : "Your review completes the evaluation"));
-    explanation.append(element("p", "", finalized ? "This score reflects the parts and maximum marks you confirmed for this exam." : "Review the answers, include any omitted subparts, then finalize to calculate the exam percentage."));
+    explanation.append(element("strong", "", state.dirty ? "Unsaved changes" : finalized ? "Manually reviewed" : "Optional human review"));
+    explanation.append(element("p", "", finalized ? "This score reflects the parts and maximum marks you confirmed for this exam." : "Edit marks if needed, then save your review. The automatic score remains separate."));
     container.append(score, explanation);
   }
   function dirty() {
@@ -158,33 +160,115 @@
     const problem = item.problem ? `Problem ${item.problem}` : "Unlabelled problem";
     return item.subproblem ? `${problem} · ${item.subproblem}` : problem;
   }
+  function hasStructuredRun() {
+    return Array.isArray(state.run?.structured_questions?.questions) || state.structured?.available === true;
+  }
+  function isTestAssessment(assessment) { return assessment?.kind === "test"; }
+  function latestGrading() { return state.assessments.find((assessment) => !isTestAssessment(assessment)); }
+  function latestExamScore() { return latestGrading()?.exam_score || null; }
+  function renderModelScore() {
+    const container = $("model-score-summary"); container.replaceChildren();
+    if (!state.run) return;
+    const structured = hasStructuredRun(); const assessment = latestGrading();
+    const score = latestExamScore();
+    const complete = score?.status === "complete" && Number.isFinite(score.percent);
+    const primary = element("div", "model-score-primary");
+    primary.append(element("span", "eyebrow", structured ? "PROVISIONAL EXAM SCORE" : "ANSWER ASSESSMENT"));
+    const value = complete ? `${quantity(score.percent)}%`
+      : score?.status === "incomplete" ? "Incomplete"
+      : score?.status === "unavailable" ? "Unavailable"
+      : state.assessmentLoading && !assessment ? "Loading…"
+      : assessment && !structured ? "Answers assessed" : "Not graded yet";
+    primary.append(element("strong", `model-score-value${complete ? " complete" : ""}`, value));
+    if (complete) primary.append(element("small", "", `${quantity(score.points)} / ${quantity(score.max_points)} points · ${score.total} questions`));
+    else if (score) primary.append(element("small", "", `${score.graded_count || 0} / ${score.total || 0} questions assessed`));
+    else if (structured) primary.append(element("small", "", `${state.structured?.question_count ?? state.run.structured_questions?.questions?.length ?? 0} questions in the exam`));
+    else primary.append(element("small", "", "No full exam inventory available"));
+    const explanation = element("div", "model-score-explanation");
+    if (!structured) {
+      explanation.append(element("strong", "", "Review individual answers"), element("p", "", "This Markdown run has no structured question inventory. Model assessments stay at answer level; they do not produce a full exam percentage."));
+    } else if (!score) {
+      explanation.append(element("strong", "", "Ready to grade the exam"), element("p", "", "Questions and any available solutions or rubrics are loaded automatically. Grade the run to see a provisional score across the full exam, including unanswered questions."));
+    } else {
+      explanation.append(element("strong", "", score.policy === "equal_weight" ? "Equal weight per question" : "Provided point allocations"));
+      explanation.append(element("p", "", complete ? "A model estimate across the full question inventory. Human review is optional." : "No exam percentage yet. Failed, unassessable, or ungraded questions remain unresolved."));
+      if ((score.items || []).some((item) => item.basis === "estimated_verdict")) explanation.append(element("p", "", "Without rubric marks, correct earns full credit, partly correct earns half, and incorrect earns zero."));
+      const counts = [];
+      if (score.missing_count) counts.push(`${score.missing_count} unanswered · counted as zero`);
+      if (score.failed_count) counts.push(`${score.failed_count} failed`);
+      if (score.unassessable_count) counts.push(`${score.unassessable_count} unassessable`);
+      if (counts.length) explanation.append(element("p", "model-score-progress", counts.join(" · ")));
+    }
+    if (assessment) explanation.append(element("p", "model-score-source", `${assessment.model || "Configured grader"} · ${datetime(assessment.created_at)}`));
+    const warnings = [...(state.structured?.warnings || []), ...(score?.warnings || [])];
+    if (warnings.length) explanation.append(element("p", "model-score-warning", [...new Set(warnings)].join(" ")));
+    container.append(primary, explanation);
+    $("assessment-intro").textContent = structured
+      ? "Questions and available grading materials are filled from the structured exam. You can edit them or assess a subset below. The full exam score still includes every question; ungraded answers leave it incomplete."
+      : "Review answers with a Swiss AI grader. Add a rubric for proposed marks, a solution for a qualitative review, or neither for an assessment with a generated reference. These assessments stay separate from manual grades.";
+    $("manual-grade-hint").textContent = structured
+      ? "Human review is optional. An untouched draft can start from the model’s score, including unanswered questions. Your saved marks and notes are preserved."
+      : "Maximum marks start at 1; adjust them to the exam’s allocation. Add missing parts so they count toward your reviewed score.";
+    syncAssessmentControls();
+  }
+  function openHumanReview() {
+    if (!state.run || state.saving) return;
+    const score = latestExamScore();
+    const untouched = !state.dirty && !state.run.grading?.revision && !state.run.grading?.finalized
+      && state.draft.every((item) => (item.points === null || item.points === "") && !item.notes?.trim());
+    if (untouched && Array.isArray(score?.items) && score.items.length) {
+      const existing = new Map(state.draft.map((item) => [item.id, item]));
+      state.draft = score.items.map((item) => {
+        const maximum = Number.isFinite(item.max_points) && item.max_points > 0 && item.max_points <= 10000 ? item.max_points : null;
+        return {
+          id: item.answer_id || item.question_id, problem: item.problem || "", subproblem: item.subproblem || "",
+          points: maximum !== null && Number.isFinite(item.points) && item.points >= 0 && item.points <= maximum ? item.points : null,
+          max_points: maximum, notes: existing.get(item.answer_id || item.question_id)?.notes || "",
+        };
+      });
+      dirty(); renderAnswers(); $("save-status").textContent = "Model score copied to your manual draft · edit and save if needed";
+    }
+    $("human-review-panel").open = true;
+  }
   function assessmentAllowed() {
     return !!state.run && ["ok", "truncated"].includes(state.run.status) && !!state.run.answers?.length;
   }
   function syncAssessmentControls() {
     const disabled = state.demoOnly || state.busy || state.saving || state.assessmentLoading || !assessmentAllowed();
     $("assessment-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
+    $("custom-test-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
+    $("test-custom-answers").disabled = disabled || !state.customAnswers.some((item) => item.selected);
     $("assess-answers").disabled = disabled || !state.materials.some((item) => item.selected);
+    $("grade-exam").disabled = disabled || !state.materials.length;
+    $("grade-exam").textContent = state.busy ? "Request in progress…" : hasStructuredRun() ? "Grade exam" : "Assess answers";
+    $("grader-model").disabled = disabled;
+    $("human-review").hidden = !latestExamScore();
+    $("human-review").disabled = state.saving || state.busy;
     $("refresh-assessments").disabled = !state.run || state.assessmentLoading;
-    $("assessment-history").querySelectorAll("button[data-action]").forEach((node) => {
+    $("refresh-tests").disabled = !state.run || state.assessmentLoading;
+    document.querySelectorAll("#assessment-history button[data-action], #custom-test-history button[data-action]").forEach((node) => {
       node.disabled = state.saving || state.busy || (node.dataset.action === "retry" && disabled);
     });
     $("assessment-availability").textContent = state.demoOnly ? "Live model assessments are disabled in synthetic demo mode. Manual grading remains available."
       : !assessmentAllowed() ? "Choose a completed or truncated baseline run with structured answers to assess it."
       : state.assessmentLoading ? "Loading saved assessment materials…"
       : state.busy ? "Another model request is in progress."
-      : "Only the answers listed below are assessed. Check for omitted questions separately before finalizing your exam score.";
+      : hasStructuredRun() ? "Missing questions remain in the full exam total. Materials below apply only to the solver’s returned answers."
+      : "Only the answers listed below are assessed. Check for omitted questions separately before finalizing your reviewed score.";
     $("assessment-material-status").textContent = state.materialsDirty ? "Unsaved materials · saved when you start an assessment" : "Materials are saved when you start an assessment.";
+    $("custom-test-status").textContent = state.customDirty ? "Unsaved custom answers · run a test to save selected answers" : "Custom answers are saved only when you run a test.";
   }
   function assessmentMode(item) {
     return item.rubric.length ? "Rubric · proposed marks" : item.reference_solution.trim() ? "Solution · qualitative review" : "No reference · provisional assessment";
   }
   function materialChanged() {
-    state.materialsDirty = true; state.pendingMaterials = null; errorAt("assessment-error"); syncAssessmentControls();
+    state.materialsDirty = true; state.pendingMaterials = null; assessmentError(); syncAssessmentControls();
   }
   function resetAssessments() {
-    state.assessmentVersion++; state.assessments = []; state.materials = []; state.materialsDirty = false; state.assessmentLoading = false; state.pendingMaterials = null;
-    errorAt("assessment-error"); $("assessment-panel").open = false;
+    state.assessmentVersion++; state.assessments = []; state.materials = []; state.materialsDirty = false; state.assessmentLoading = false; state.pendingMaterials = null; state.structured = null;
+    state.customAnswers = []; state.customDirty = false; state.pendingTest = null;
+    errorAt("custom-test-error"); $("custom-test-panel").open = false;
+    assessmentError(); $("assessment-panel").open = false; $("human-review-panel").open = false;
     $("assessment-warnings").textContent = ""; $("assessment-warnings").hidden = true;
   }
   function useMaterials(saved = []) {
@@ -198,6 +282,43 @@
       };
     });
     renderMaterials();
+  }
+  function useSolverAnswers() {
+    state.customAnswers = (state.run?.answers || []).map((answer) => ({answer_id: answer.id, selected: true, text: answer.answer || "", selected_option: answer.selected_option || ""}));
+    renderCustomAnswers();
+  }
+  function customChanged() {
+    state.customDirty = true; state.pendingTest = null; errorAt("custom-test-error"); syncAssessmentControls();
+  }
+  function renderCustomAnswers() {
+    const container = $("custom-test-answers"); container.replaceChildren();
+    const originals = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
+    if (!state.customAnswers.length) container.append(element("p", "field-hint", "Choose a baseline run with returned answers to test the grader."));
+    state.customAnswers.forEach((item) => {
+      const original = originals.get(item.answer_id) || {};
+      const card = element("div", "assessment-material custom-answer-card");
+      const heading = element("div", "custom-answer-heading");
+      const select = element("label", "check-label assessment-part-select");
+      const checkbox = element("input"); checkbox.type = "checkbox"; checkbox.checked = item.selected;
+      checkbox.addEventListener("change", () => { item.selected = checkbox.checked; syncAssessmentControls(); });
+      select.append(checkbox, element("strong", "", partLabel(original))); heading.append(select);
+      const actions = element("div", "custom-answer-actions");
+      const restore = element("button", "text-button", "Use solver answer"); restore.type = "button";
+      const clear = element("button", "text-button", "Clear"); clear.type = "button";
+      actions.append(restore, clear); heading.append(actions); card.append(heading);
+      const body = element("div", "assessment-material-body");
+      const textLabel = element("label", "assessment-text-label", "Custom answer");
+      const textarea = element("textarea"); textarea.rows = 4; textarea.value = item.text;
+      textarea.placeholder = "Write the answer you want to test";
+      textarea.addEventListener("input", () => { item.text = textarea.value; customChanged(); }); textLabel.append(textarea);
+      const option = inputField("Chosen MCQ option (optional)", item.selected_option, "text", (value) => { item.selected_option = value; customChanged(); });
+      option.input.placeholder = "For example, B";
+      body.append(textLabel, option.label); card.append(body);
+      restore.addEventListener("click", () => { item.text = original.answer || ""; item.selected_option = original.selected_option || ""; textarea.value = item.text; option.input.value = item.selected_option; customChanged(); });
+      clear.addEventListener("click", () => { item.text = ""; item.selected_option = ""; textarea.value = ""; option.input.value = ""; customChanged(); textarea.focus(); });
+      container.append(card);
+    });
+    syncAssessmentControls();
   }
   function materialText(labelText, value, placeholder, onChange) {
     const label = element("label", "assessment-text-label", labelText);
@@ -263,6 +384,41 @@
       rubric: (item.rubric || []).map((criterion) => ({id: criterion.id, description: criterion.description, max_points: criterion.max_points})),
     })).sort((a, b) => a.answer_id.localeCompare(b.answer_id)));
   }
+  function customSnapshot(answers) {
+    return JSON.stringify(answers.map((item) => ({answer_id: item.answer_id, text: item.text, selected_option: item.selected_option || null})).sort((a, b) => a.answer_id.localeCompare(b.answer_id)));
+  }
+  function renderVotes(result, criteria) {
+    if (!result.voting) return null;
+    const voting = result.voting;
+    const ballots = Array.isArray(voting.ballots) ? voting.ballots : [];
+    const details = element("details", "assessment-reference assessment-votes");
+    const winner = voting.winner ? String(voting.winner).replaceAll("_", " ") : null;
+    details.append(element("summary", "", winner
+      ? `Majority: ${winner} · ${voting.agreement_count || 0} / ${voting.total || 3} votes agree`
+      : ballots.length ? "No majority · answer remains unscored" : "No votes · reference preparation did not complete"));
+    const body = element("div", "assessment-vote-list");
+    ballots.forEach((ballot, index) => {
+      const row = element("section", "assessment-ballot");
+      const verdict = ballot.status === "failed" ? "Failed" : ballot.verdict ? String(ballot.verdict).replaceAll("_", " ") : "Unassessable";
+      row.append(element("strong", "", `Vote ${index + 1} · ${verdict}`));
+      if (ballot.status !== "failed" && Number.isFinite(ballot.points) && Number.isFinite(ballot.max_points)) row.append(element("p", "assessment-score", `${quantity(ballot.points)} / ${quantity(ballot.max_points)} points`));
+      if (ballot.reason) row.append(element("p", "assessment-reason", ballot.reason));
+      if (ballot.review_reason) row.append(element("p", "field-hint", ballot.review_reason));
+      if (ballot.scores?.length) {
+        const scores = element("ul", "assessment-score-list");
+        ballot.scores.forEach((score) => {
+          const criterion = criteria.get(score.criterion_id); const line = element("li");
+          line.append(element("strong", "", `${criterion?.description || score.criterion_id}: ${quantity(score.points)}${criterion ? ` / ${quantity(criterion.max_points)}` : ""}`));
+          if (score.reason) line.append(element("p", "", score.reason)); scores.append(line);
+        }); row.append(scores);
+      }
+      body.append(row);
+    });
+    if (!ballots.length && voting.reference_generation?.reason) body.append(element("p", "assessment-reason", voting.reference_generation.reason));
+    if (result.mode === "rubric" && winner) body.append(element("p", "field-hint", "For two agreeing votes, marks are averaged. For three, the middle-scoring vote supplies the marks."));
+    body.append(element("p", "field-hint", "Failed votes do not count as incorrect answers."));
+    details.append(body); return details;
+  }
   function canUseMarks(result) {
     return result.mode === "rubric" && result.status !== "failed" && Number.isFinite(result.points) && Number.isFinite(result.max_points)
       && result.max_points > 0 && result.max_points <= 10000 && result.points >= 0 && result.points <= result.max_points
@@ -270,19 +426,35 @@
   }
   function renderAssessmentHistory() {
     const container = $("assessment-history"); container.replaceChildren();
+    const tests = $("custom-test-history"); tests.replaceChildren();
     const answers = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
-    if (!state.assessments.length) container.append(element("p", "empty-history", "No model assessments for this run yet. Your manual grades remain independent."));
-    state.assessments.forEach((assessment, index) => {
-      const entry = element("details", "assessment-record"); entry.open = index === 0;
+    if (!latestGrading()) container.append(element("p", "empty-history", "No model assessments for this run yet. Your manual grades remain independent."));
+    if (!state.assessments.some(isTestAssessment)) tests.append(element("p", "empty-history", "No custom-answer tests yet. Tests stay separate from the exam’s assessment history."));
+    state.assessments.forEach((assessment) => {
+      const isTest = isTestAssessment(assessment); const target = isTest ? tests : container;
+      const entry = element("details", "assessment-record"); entry.open = target.children.length === 0;
       const summary = element("summary");
       const title = element("span", "assessment-record-title");
-      title.append(element("strong", "", assessment.model || "Configured grader"), element("small", "", `${datetime(assessment.created_at)}${assessment.parent_id ? " · retry of failed answers" : ""}`));
+      title.append(element("strong", "", `${isTest ? "Custom-answer test · " : ""}${assessment.model || "Configured grader"}`), element("small", "", `${datetime(assessment.created_at)}${assessment.parent_id ? " · retry of failed answers" : ""}`));
       const status = {running: "Running", complete: "Complete", partial: "Partially complete", failed: "Failed"}[assessment.status] || "Saved";
       summary.append(title, element("span", `tag${assessment.status === "failed" || assessment.status === "partial" ? " failed" : ""}`, status)); entry.append(summary);
       const body = element("div", "assessment-record-body");
-      if (assessment.summary) body.append(element("p", "field-hint", `${assessment.summary.completed || 0} of ${assessment.summary.total || 0} answers assessed · ${assessment.summary.failed || 0} failed. These assessments do not finalize the exam score.`));
+      if (!isTest && assessment.exam_score) {
+        const examScore = assessment.exam_score;
+        body.append(element("p", "assessment-score", examScore.status === "complete" && Number.isFinite(examScore.percent)
+          ? `Provisional exam score: ${quantity(examScore.percent)}% · ${quantity(examScore.points)} / ${quantity(examScore.max_points)} points`
+          : `Exam score ${examScore.status === "unavailable" ? "unavailable" : "incomplete"} · ${examScore.graded_count || 0} / ${examScore.total || 0} questions assessed`));
+      }
+      if (assessment.summary) body.append(element("p", "field-hint", `${assessment.summary.completed || 0} of ${assessment.summary.total || 0} answers assessed · ${assessment.summary.failed || 0} failed. ${isTest ? "Test only · original answers and grades unchanged." : "Manual grades stay separate."}`));
+      if (isTest) (assessment.cases || []).forEach((item) => {
+        const candidate = element("details", "assessment-reference custom-answer-snapshot");
+        const label = assessment.answer_labels?.[item.question_id] || answers.get(item.question_id);
+        candidate.append(element("summary", "", `Submitted custom answer · ${label ? partLabel(label) : item.question_id}`));
+        if (item.answer?.selected_option) candidate.append(element("p", "custom-snapshot-option", `Chosen option: ${item.answer.selected_option}`));
+        candidate.append(element("pre", "markdown-source", item.answer?.text || "(Blank answer)")); body.append(candidate);
+      });
       (assessment.results || []).forEach((result) => {
-        const answer = answers.get(result.question_id);
+        const answer = assessment.answer_labels?.[result.question_id] || answers.get(result.question_id);
         const card = element("section", "assessment-result");
         const heading = element("div", "assessment-result-heading");
         heading.append(element("h4", "", answer ? partLabel(answer) : result.question_id), element("span", "assessment-mode", resultMode(result.mode))); card.append(heading);
@@ -294,8 +466,8 @@
         if (result.mode === "rubric" && Number.isFinite(result.points) && Number.isFinite(result.max_points) && !failed) {
           card.append(element("p", "assessment-score", `Proposed marks: ${quantity(result.points)} / ${quantity(result.max_points)}`));
         }
+        const criteria = new Map((assessment.materials || []).find((item) => item.answer_id === result.question_id)?.rubric?.map((criterion) => [criterion.id, criterion]) || []);
         if (result.scores?.length) {
-          const criteria = new Map((assessment.materials || []).find((item) => item.answer_id === result.question_id)?.rubric?.map((criterion) => [criterion.id, criterion]) || []);
           const scores = element("ul", "assessment-score-list");
           result.scores.forEach((score) => {
             const criterion = criteria.get(score.criterion_id);
@@ -304,13 +476,14 @@
             if (score.reason) line.append(element("p", "", score.reason)); scores.append(line);
           }); card.append(scores);
         }
+        const votes = renderVotes(result, criteria); if (votes) card.append(votes);
         if (typeof result.reference_solution === "string" && result.reference_solution) {
           const reference = element("details", "assessment-reference");
           const generated = ["reference_free", "reference-free"].includes(result.mode);
           const referenceLabel = generated ? `Generated reference${result.reference_reused ? " · reused from the previous assessment" : ""} · provisional, may contain errors` : "Reference used for this assessment";
           reference.append(element("summary", "", referenceLabel), element("pre", "markdown-source", result.reference_solution)); card.append(reference);
         }
-        if (canUseMarks(result)) {
+        if (!isTest && canUseMarks(result)) {
           const use = element("button", "secondary-button", "Use proposed marks"); use.type = "button"; use.dataset.action = "copy";
           use.title = "Replace this part’s marks in your manual draft. Notes are preserved; nothing is saved or finalized.";
           use.addEventListener("click", () => {
@@ -318,6 +491,7 @@
             const item = state.draft.find((draft) => draft.id === result.question_id);
             if (!item) return;
             item.points = result.points; item.max_points = result.max_points; dirty(); renderAnswers();
+            $("human-review-panel").open = true;
             $("save-status").textContent = "Proposed marks copied to your manual draft · review and save to apply";
           }); card.append(use);
         }
@@ -328,7 +502,7 @@
         retry.addEventListener("click", () => retryAssessment(assessment.id)); body.append(retry);
         body.append(element("p", "field-hint", "Available when no request is running. Creates a new assessment with the same model and materials; completed results are reused and only failed or unfinished answers are requested again."));
       }
-      entry.append(body); container.append(entry);
+      entry.append(body); target.append(entry);
     });
     syncAssessmentControls();
   }
@@ -340,34 +514,43 @@
       const data = await api(`/api/exam-assessments/${encodeURIComponent(runId)}`);
       if (state.run?.id !== runId || version !== state.assessmentVersion) return;
       state.assessments = data.assessments || [];
+      state.structured = data.structured || null;
       const pending = state.pendingMaterials;
       if (pending && pending.run_id === runId && pending.editorSnapshot === JSON.stringify(state.materials)
-        && state.assessments.some((assessment) => !pending.knownIds.has(assessment.id) && assessment.run_id === runId
+        && state.assessments.some((assessment) => !isTestAssessment(assessment) && !pending.knownIds.has(assessment.id) && assessment.run_id === runId
           && assessment.budget === pending.budget && (!pending.model || assessment.model === pending.model)
           && materialSnapshot(assessment.materials || []) === pending.savedSnapshot)) {
         state.materialsDirty = false; state.pendingMaterials = null;
       }
+      const pendingTest = state.pendingTest;
+      if (pendingTest && pendingTest.run_id === runId && pendingTest.editorSnapshot === JSON.stringify(state.customAnswers)
+        && state.assessments.some((assessment) => isTestAssessment(assessment) && !pendingTest.knownIds.has(assessment.id) && assessment.run_id === runId
+          && assessment.budget === null && (!pendingTest.model || assessment.model === pendingTest.model)
+          && materialSnapshot(assessment.materials || []) === pendingTest.materialSnapshot
+          && customSnapshot((assessment.cases || []).map((item) => ({answer_id: item.question_id, text: item.answer?.text || "", selected_option: item.answer?.selected_option}))) === pendingTest.savedSnapshot)) {
+        state.customDirty = false; state.pendingTest = null;
+      }
       const warnings = Array.isArray(data.warnings) ? data.warnings : [];
       $("assessment-warnings").textContent = warnings.join(" "); $("assessment-warnings").hidden = !warnings.length;
       if (prefill && !state.materialsDirty) useMaterials(data.materials || []);
-      renderAssessmentHistory();
+      renderAssessmentHistory(); renderModelScore();
     } catch (error) {
-      if (state.run?.id === runId && version === state.assessmentVersion) errorAt("assessment-error", error.message);
+      if (state.run?.id === runId && version === state.assessmentVersion) assessmentError(error.message);
     } finally {
-      if (state.run?.id === runId && version === state.assessmentVersion) { state.assessmentLoading = false; syncAssessmentControls(); }
+      if (state.run?.id === runId && version === state.assessmentVersion) { state.assessmentLoading = false; renderModelScore(); }
     }
   }
   async function retryAssessment(id) {
     if (state.busy || state.demoOnly || state.saving || !assessmentAllowed()) return;
     const runId = state.run.id; const examId = state.exam?.id;
-    state.busy = true; syncControls(); errorAt("assessment-error");
+    state.busy = true; syncControls(); assessmentError();
     try {
       const result = await api("/api/exam-assess-retry", {assessment_id: id});
       state.job = {id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment"};
       $("job-status").hidden = false; $("job-stage").textContent = "Retrying failed assessments…";
       if (state.run?.id === runId) await loadAssessments();
       pollJob();
-    } catch (error) { state.busy = false; errorAt("assessment-error", error.message); syncControls(); }
+    } catch (error) { state.busy = false; assessmentError(error.message); syncControls(); }
   }
   function renderAnswers() {
     const list = $("answer-list"); list.replaceChildren();
@@ -455,8 +638,8 @@
       if (grading.summary) row.append(element("small", "", markLabel(grading.summary, grading.finalized)));
       $("grade-history").append(row);
     });
-    renderAnswers(); renderSummary(); renderHistory();
-    if (newAssessmentView) { useMaterials(); renderAssessmentHistory(); loadAssessments(true); }
+    renderAnswers(); renderSummary(); renderHistory(); renderModelScore();
+    if (newAssessmentView) { useMaterials(); useSolverAnswers(); renderAssessmentHistory(); loadAssessments(true); }
     syncControls();
   }
   async function refreshState() {
@@ -515,7 +698,7 @@
           const examId = state.exam.id;
           const updated = await api(`/api/exams/${encodeURIComponent(examId)}`);
           if (state.exam?.id === examId) { state.exam = updated; renderExam(); }
-          if (job.run_id && !assessmentJob && !state.dirty && !state.materialsDirty && (!requestedExam || requestedExam === state.exam?.id) && state.exam?.runs?.some((run) => run.id === job.run_id)) await selectRun(job.run_id, false);
+          if (job.run_id && !assessmentJob && !state.dirty && !state.materialsDirty && !state.customDirty && (!requestedExam || requestedExam === state.exam?.id) && state.exam?.runs?.some((run) => run.id === job.run_id)) await selectRun(job.run_id, false);
           else if (state.run?.id === job.run_id) await loadAssessments();
         } else if (state.demoOnly && state.exams.length) await selectExam(state.exams[0].id);
         syncControls(); return;
@@ -540,37 +723,58 @@
       $("job-status").hidden = false; $("job-stage").textContent = "Sending the whole exam to the baseline…"; pollJob();
     } catch (error) { state.busy = false; errorAt("run-error", error.message); syncControls(); }
   });
-  $("assessment-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
+  async function startAssessment(allAnswers = false, customTest = false) {
     if (!assessmentAllowed() || state.busy || state.demoOnly || state.saving || state.assessmentLoading) return;
-    errorAt("assessment-error");
-    const selected = state.materials.filter((item) => item.selected);
-    if (!selected.length) { errorAt("assessment-error", "Select at least one answer to assess."); return; }
+    const showError = customTest ? (message = "") => errorAt("custom-test-error", message) : assessmentError;
+    showError();
+    if (allAnswers) { state.materials.forEach((item) => { item.selected = true; }); renderMaterials(); }
+    const customSelection = new Set(state.customAnswers.filter((item) => item.selected).map((item) => item.answer_id));
+    const selected = state.materials.filter((item) => customTest ? customSelection.has(item.answer_id) : item.selected);
+    if (!selected.length) { showError("Select at least one answer to assess."); return; }
     for (const item of selected) {
       if (item.rubric.some((criterion) => !criterion.description.trim() || !Number.isFinite(criterion.max_points) || criterion.max_points <= 0 || criterion.max_points > 1000)) {
-        errorAt("assessment-error", "Each rubric criterion needs a description and maximum points greater than zero and at most 1,000."); return;
+        showError("Each rubric criterion needs a description and maximum points greater than zero and at most 1,000."); return;
       }
     }
     const runId = state.run.id; const examId = state.exam?.id; const version = state.viewVersion;
     const materials = selected.map((item) => ({answer_id: item.answer_id, question: item.question.trim(), reference_solution: item.reference_solution.trim(), rubric: item.rubric.map((criterion) => ({...criterion, description: criterion.description.trim()}))}));
     const model = $("grader-model").value.trim();
     const submitted = {run_id: runId, model, budget: null, editorSnapshot: JSON.stringify(state.materials), savedSnapshot: materialSnapshot(materials), knownIds: new Set(state.assessments.map((assessment) => assessment.id))};
+    const testAnswers = customTest ? state.customAnswers.filter((item) => customSelection.has(item.answer_id)).map((item) => ({answer_id: item.answer_id, text: item.text, selected_option: item.selected_option.trim() || null})) : null;
+    const submittedTest = customTest ? {run_id: runId, model, editorSnapshot: JSON.stringify(state.customAnswers), savedSnapshot: customSnapshot(testAnswers), materialSnapshot: materialSnapshot(materials), knownIds: submitted.knownIds} : null;
     state.busy = true; syncControls();
     try {
-      const result = await api("/api/exam-assess", {run_id: runId, model, materials});
+      const payload = {run_id: runId, model, materials}; if (customTest) payload.test_answers = testAnswers;
+      const result = await api("/api/exam-assess", payload);
       // Acceptance does not guarantee persistence. Clear the warning only after
       // history confirms the submitted materials; unselected edits stay protected.
-      if (version === state.viewVersion && state.run?.id === runId && selected.length === state.materials.length) state.pendingMaterials = submitted;
+      if (version === state.viewVersion && state.run?.id === runId && selected.length === state.materials.length) {
+        if (customTest) state.pendingTest = submittedTest;
+        else state.pendingMaterials = submitted;
+      }
       state.job = {id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment"};
-      $("job-status").hidden = false; $("job-stage").textContent = "Assessing selected answers…";
+      $("job-status").hidden = false; $("job-stage").textContent = customTest ? "Testing custom answers with three grader votes…" : "Assessing selected answers with three grader votes…";
       if (state.run?.id === runId) await loadAssessments();
       pollJob(); syncControls();
-    } catch (error) { state.busy = false; errorAt("assessment-error", error.message); syncControls(); }
+    } catch (error) { state.busy = false; showError(error.message); syncControls(); }
+  }
+  $("assessment-form").addEventListener("submit", (event) => { event.preventDefault(); startAssessment(); });
+  $("custom-test-form").addEventListener("submit", (event) => { event.preventDefault(); startAssessment(false, true); });
+  $("custom-select-all").addEventListener("click", () => {
+    state.customAnswers.forEach((item) => { item.selected = true; }); renderCustomAnswers();
+  });
+  $("refresh-tests").addEventListener("click", () => { errorAt("custom-test-error"); loadAssessments(); });
+  $("grade-exam").addEventListener("click", () => startAssessment(true));
+  $("human-review").addEventListener("click", () => openHumanReview());
+  $("human-review-panel").querySelector("summary").addEventListener("click", (event) => {
+    event.preventDefault();
+    if ($("human-review-panel").open) $("human-review-panel").open = false;
+    else openHumanReview();
   });
   $("assessment-select-all").addEventListener("click", () => {
     state.materials.forEach((item) => { item.selected = true; }); renderMaterials();
   });
-  $("refresh-assessments").addEventListener("click", () => { errorAt("assessment-error"); loadAssessments(); });
+  $("refresh-assessments").addEventListener("click", () => { assessmentError(); loadAssessments(); });
   $("grade-form").addEventListener("submit", async (event) => {
     event.preventDefault(); if (!state.run || state.saving) return;
     errorAt("grade-error");
@@ -651,6 +855,6 @@
   $("keep-editing").addEventListener("click", () => resolveLeave(false));
   $("discard-changes").addEventListener("click", () => resolveLeave(true));
   $("unsaved-dialog").addEventListener("cancel", (event) => { event.preventDefault(); resolveLeave(false); });
-  window.addEventListener("beforeunload", (event) => { if (state.dirty || state.materialsDirty) { event.preventDefault(); event.returnValue = ""; } });
+  window.addEventListener("beforeunload", (event) => { if (state.dirty || state.materialsDirty || state.customDirty) { event.preventDefault(); event.returnValue = ""; } });
   refreshState().catch((error) => { state.loading = false; $("exam-list").replaceChildren(element("p", "empty-small", "The local workspace is unavailable. Refresh to reconnect.")); errorAt("page-error", error.message); syncControls(); });
 })();

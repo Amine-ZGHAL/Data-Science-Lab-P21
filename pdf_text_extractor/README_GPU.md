@@ -136,10 +136,11 @@ cap and no automatic retry; provider defaults and limits still apply.
 The fresh bundle contains `questions.json` and `manifest.json`, plus
 `solutions.json` only when supplied solutions yield nonempty entries and
 `rubric.json` only when supplied reference documents contain actual criteria
-with points. No missing solution or rubric is invented. Printed total marks
-alone do not create a rubric. All structured documents require human review;
-omitted figures remain flagged. Existing bundle directories and symlink paths
-are rejected, and bundle permissions are owner-only (`0700`/`0600`).
+with points. It extracts supplied references rather than generating missing
+solutions or rubrics. Printed total marks alone do not create a rubric.
+Structured documents are provisional; their review flags are informational and
+do not block grading. Omitted figures remain flagged. Existing bundle directories
+and symlink paths are rejected, and permissions are owner-only (`0700`/`0600`).
 
 Existing Markdown can be structured without rerunning OCR. To keep the shared
 environment on the GPU dependency group:
@@ -153,8 +154,12 @@ uv run --locked --no-env-file --no-default-groups --group gpu python pdf_text_ex
 
 Reference/model arguments are optional, and the output directory must be new.
 See the [structuring guide](README.md#optional-structured-exam-bundle) for the
-schema, source tracking, and review requirements. **The current exam UI still
-reads flat Markdown; it does not import structured bundles automatically.**
+schema and source tracking. The UI automatically discovers
+`output/<bundle>/questions.json` alongside Markdown files after a refresh.
+The baseline reads questions only; **Grade exam** loads optional solutions and
+rubrics and shows a provisional model score. **Human review** is optional.
+Importing and browsing make no model requests. See the
+[app guide](../eth_agent_harness/README.md#model-assessment) for grading details.
 
 ## Model and extraction pipeline
 
@@ -243,8 +248,8 @@ original PDF. Page coverage checks do not establish recognition accuracy.
 Figures are omitted, and text misclassified as a figure may be omitted too.
 Questions depending on diagrams still need the original diagrams. Printed
 answers remain in the default Markdown transcription. Optional `--structure`
-separates question/reference records into JSON, but these records still need
-human review. Keep reference text out of the Markdown sent to the solver.
+separates question/reference records into provisional JSON documents, with
+optional human review. Keep reference text out of the Markdown sent to the solver.
 
 ## Synthetic tests
 

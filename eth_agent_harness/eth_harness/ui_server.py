@@ -17,9 +17,10 @@ from urllib.parse import urlsplit
 from .client import ClientError, Completion
 from .assessment_store import AssessmentStore, validate_settings
 from .exams import ExamStore
-from .grading_adapters import build_cases
+from .grading_adapters import apply_test_answers, build_cases
 from .grading_contracts import validate_materials
-from .grading_pipeline import GradingPipeline
+from .grading_pipeline import GradingPipeline, MAJORITY_PROMPT_VERSION, MajorityGradingPipeline
+from .structured_exams import build_structured_cases, prepare_grading
 from .experiment import evaluate_run, load_run, run_experiment
 from .solver import HARNESS_PLACEHOLDER_MESSAGE
 from .storage import (HarnessError, confined, load_answers, load_questions, local_area,
@@ -162,28 +163,65 @@ class UIApp:
         return self.exam_store.run(identifier)
 
     def exam_assessments(self, identifier):
-        return self.assessment_store.for_run(self.exam_store.run(identifier))
+        run = self.exam_store.run(identifier)
+        history = self.assessment_store.for_run(run)
+        try:
+            bundle = self.exam_store.structured_bundle_for_run(run)
+            plan = prepare_grading(run, bundle) if bundle is not None else None
+        except HarnessError as exc:
+            # Saved assessments remain reviewable when a current import needs
+            # correcting. Starting another grade still validates the source.
+            history["structured"] = {"available": False, "warnings": [str(exc)]}
+            history["warnings"].append(str(exc))
+            return history
+        if bundle is not None:
+            # Structured references are the default; same-run user edits may be
+            # restored from its latest assessment without mixing other runs.
+            latest = next((record for record in history["assessments"]
+                           if record.get("kind", "grading") != "test"), None)
+            previous = {item["answer_id"]: item for item in latest["materials"]} if latest else {}
+            history["materials"] = [previous.get(item["answer_id"], item) for item in plan["materials"]]
+            history["structured"] = {"available": True, "bundle_id": bundle["questions"]["exam_id"],
+                                     "question_count": len(plan["inventory"]),
+                                     "missing_count": sum(item["answer_id"] is None for item in plan["inventory"]),
+                                     "warnings": plan["warnings"]}
+        return history
 
     def start_exam_assessment(self, payload):
         if self.demo_only:
             raise HarnessError("Live assessment is disabled in the synthetic demo.")
-        required = {"run_id", "model", "materials"}
+        required = {"run_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
-                or set(payload) - required - {"budget"}):
+                or set(payload) - required - {"budget", "materials", "test_answers"}):
             raise HarnessError("Assessment requires a saved run, grader model and selected answer materials.")
         model, budget = payload["model"], payload.get("budget")
         validate_settings(model, budget, allow_default=True)
         run = self.exam_store.run(payload["run_id"])
-        materials = validate_materials(payload["materials"])
-        build_cases(run, materials)  # Validate adapters before loading credentials.
+        bundle = self.exam_store.structured_bundle_for_run(run)
+        plan = prepare_grading(run, bundle) if bundle is not None else None
+        materials = validate_materials(payload.get("materials", plan["materials"] if plan else None))
+        cases = (build_structured_cases(run, materials, bundle["questions"]) if plan else build_cases(run, materials))
+        is_test = "test_answers" in payload
+        if is_test:
+            cases = apply_test_answers(cases, payload["test_answers"])
+        if plan is not None:
+            supplied = {item["answer_id"]: item for item in materials}
+            for item in plan["inventory"]:
+                material = supplied.get(item["answer_id"])
+                if material is not None:
+                    item["rubric_max_points"] = (sum(criterion["max_points"] for criterion in material["rubric"])
+                                                  if material["rubric"] else None)
 
         def worker(job_id):
             from .__main__ import make_client
-            self._stage(job_id, "Preparing the selected answers for assessment")
+            self._stage(job_id, "Preparing custom answers for a grader test" if is_test
+                        else "Preparing the selected answers for majority grading")
             client = make_client(self.root, "grader", model=model.strip() or None)
-            pipeline = GradingPipeline(client, budget=budget)
+            pipeline = MajorityGradingPipeline(client, budget=budget)
             self.assessment_store.assess(run, materials, pipeline,
-                                        progress=lambda stage: self._stage(job_id, stage))
+                                        progress=lambda stage: self._stage(job_id, stage),
+                                        cases=cases, inventory=plan["inventory"] if plan else None,
+                                        kind="test" if is_test else "grading")
             return run["id"]
 
         return self._start(worker)
@@ -201,7 +239,8 @@ class UIApp:
             from .__main__ import make_client
             self._stage(job_id, "Preparing failed or unfinished answers for retry")
             client = make_client(self.root, "grader", model=parent["model"])
-            pipeline = GradingPipeline(client)
+            pipeline_class = MajorityGradingPipeline if parent["prompt_version"] == MAJORITY_PROMPT_VERSION else GradingPipeline
+            pipeline = pipeline_class(client)
             self.assessment_store.retry(parent["id"], pipeline,
                                        progress=lambda stage: self._stage(job_id, stage))
             return parent["run_id"]

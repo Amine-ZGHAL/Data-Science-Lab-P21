@@ -6,11 +6,14 @@ import time
 
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, bounded_text, grading_mode,
                                 validate_case, validate_result)
-from .grading_strategies import ReferenceFreeStrategy, RubricStrategy, SolutionStrategy
+from .grading_strategies import (REFERENCE_SYSTEM, ReferenceFreeStrategy, RubricStrategy,
+                                 SolutionStrategy, _complete_json)
+from .grading_votes import aggregate_votes
 from .storage import HarnessError
 
 
 PROMPT_VERSION = "grading-v1"
+MAJORITY_PROMPT_VERSION = "grading-majority-v1"
 
 
 class _TrackedClient:
@@ -47,6 +50,8 @@ class GradingPipeline:
     remains provisional (review_required=True); reference-free always needs review.
     """
 
+    prompt_version = PROMPT_VERSION
+
     def __init__(self, client, budget: int | None = None):
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional grading output-token budget must be an integer of at least 512.")
@@ -78,4 +83,76 @@ class GradingPipeline:
                            "reason": FAILURE_REASON, "review_reason": FAILURE_REVIEW_REASON})
         result.update({"usage": tracked.usage, "api_calls": tracked.api_calls,
                        "latency_seconds": round(time.monotonic() - started, 4)})
+        return validate_result(result, case)
+
+
+class _BallotClient:
+    """A fresh, stateless prompt for each voter; never supplies another vote."""
+
+    DIRECTIONS = (
+        "Independently check the candidate from the question's givens and requirements.",
+        "Independently verify the candidate's intermediate reasoning and final conclusion.",
+        "Independently check the candidate against the task, including units and valid alternative methods.",
+    )
+
+    def __init__(self, client, index: int):
+        self.client, self.index = client, index
+
+    def complete(self, messages, max_tokens):
+        messages = [dict(message) for message in messages]
+        messages[0]["content"] += "\n" + self.DIRECTIONS[self.index]
+        return self.client.complete(messages, max_tokens=max_tokens)
+
+
+class MajorityGradingPipeline:
+    """Three independent votes, sharing one blind reference when none is supplied.
+
+    Reference generation is the only request before voting. No ballot sees any
+    other judgement. An explicit retry reuses a generated reference when supplied
+    but collects three fresh votes. Model calls are never automatically retried.
+    """
+
+    prompt_version = MAJORITY_PROMPT_VERSION
+
+    def __init__(self, client, budget: int | None = None):
+        # Preserve the same optional-budget contract as the legacy pipeline.
+        GradingPipeline(client, budget)
+        self.client, self.budget = client, budget
+
+    def grade(self, case: dict, *, generated_reference: str | None = None) -> dict:
+        case = validate_case(case)
+        mode = grading_mode(case)
+        if generated_reference is not None and (mode != "reference_free" or not bounded_text(generated_reference)):
+            raise HarnessError("A resumed reference must be nonempty generated text for a reference-free case.")
+        reference = generated_reference if generated_reference is not None else case["reference_solution"]
+        metadata = {"status": "not_needed", "reason": "The case supplies grading material.",
+                    "usage": {"input_tokens": 0, "output_tokens": 0}, "api_calls": 0,
+                    "latency_seconds": 0.0}
+        if generated_reference is not None:
+            metadata.update(status="reused", reason="A saved generated reference was reused.")
+        elif mode == "reference_free":
+            tracked = _TrackedClient(self.client)
+            started = time.monotonic()
+            try:
+                response = _complete_json(tracked, REFERENCE_SYSTEM, {
+                    "question": case["question"], "context": case["context"],
+                }, self.budget)
+                if (set(response) != {"reference_solution", "assessable", "reason"}
+                        or type(response["assessable"]) is not bool
+                        or not bounded_text(response["reference_solution"], empty=not response["assessable"])
+                        or not bounded_text(response["reason"], 10_000)):
+                    raise HarnessError("Grader response does not match the required schema.")
+                reference = response["reference_solution"]
+                metadata.update(status="generated" if response["assessable"] else "unassessable",
+                                reason=response["reason"])
+            except Exception:
+                metadata.update(status="failed", reason=FAILURE_REASON)
+            metadata.update(usage=tracked.usage, api_calls=tracked.api_calls,
+                            latency_seconds=round(time.monotonic() - started, 4))
+        ballots = []
+        if metadata["status"] not in {"failed", "unassessable"}:
+            for index in range(3):
+                pipeline = GradingPipeline(_BallotClient(self.client, index), self.budget)
+                ballots.append(pipeline.grade(case, generated_reference=reference if mode == "reference_free" else None))
+        result = aggregate_votes(case, ballots, metadata, reference, generated_reference is not None)
         return validate_result(result, case)

@@ -18,7 +18,8 @@ from .exams import EXAM_ID, RUN_ID, _no_symlinks, _read_text
 from .grading_adapters import build_cases
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, grading_mode,
                                 validate_case, validate_materials, validate_result)
-from .grading_pipeline import PROMPT_VERSION
+from .grading_pipeline import MAJORITY_PROMPT_VERSION, PROMPT_VERSION
+from .exam_scoring import build_exam_score, validate_inventory
 from .storage import HarnessError, strict_json
 
 ASSESSMENT_ID = re.compile(r"assessment_[0-9a-f]{32}\Z")
@@ -72,7 +73,9 @@ class AssessmentStore:
         keys = {"id", "run_id", "exam_id", "exam_sha256", "created_at", "model", "budget",
                 "status", "materials", "cases", "results", "parent_id", "summary",
                 "schema_version", "prompt_version", "input_sha256", "answer_labels"}
-        if (not isinstance(record, dict) or set(record) != keys or record["id"] != identifier
+        optional = {"grading_context", "exam_score", "kind"}
+        if (not isinstance(record, dict) or not keys <= set(record) or set(record) - keys - optional
+                or record["id"] != identifier
                 or type(record["schema_version"]) is not int or record["schema_version"] != 1
                 or not isinstance(record["prompt_version"], str)
                 or not record["prompt_version"] or len(record["prompt_version"]) > 100
@@ -85,6 +88,8 @@ class AssessmentStore:
                 or (record["parent_id"] is not None and
                     (not isinstance(record["parent_id"], str) or not ASSESSMENT_ID.fullmatch(record["parent_id"])))):
             raise HarnessError("Invalid assessment record.")
+        if record.get("kind", "grading") not in {"grading", "test"}:
+            raise HarnessError("Invalid assessment kind.")
         datetime.fromisoformat(record["created_at"])
         validate_settings(record["model"], record["budget"])
         materials = validate_materials(record["materials"])
@@ -121,6 +126,14 @@ class AssessmentStore:
         expected_summary = _summary(cases, results)
         if record["summary"] != expected_summary:
             raise HarnessError("Invalid assessment totals.")
+        if "grading_context" in record or "exam_score" in record:
+            context = record.get("grading_context")
+            if not isinstance(context, dict) or set(context) != {"inventory"}:
+                raise HarnessError("Invalid saved exam grading inventory.")
+            inventory = validate_inventory(context["inventory"])
+            answer_ids = {item["answer_id"] for item in inventory if item["answer_id"] is not None}
+            if not set(by_id) <= answer_ids or record.get("exam_score") != build_exam_score(inventory, results):
+                raise HarnessError("The saved exam score does not match its question inventory and results.")
         if record["status"] != "running":
             expected_status = ("complete" if expected_summary["failed"] == 0 else
                                "failed" if expected_summary["completed"] == 0 else "partial")
@@ -133,6 +146,8 @@ class AssessmentStore:
         return hashlib.sha256(raw).hexdigest()
 
     def _write(self, record):
+        if "grading_context" in record:
+            record["exam_score"] = build_exam_score(record["grading_context"]["inventory"], record["results"])
         self._validate(record, record["id"])
         path = self._path(record["id"])
         raw = (json.dumps(record, ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
@@ -197,6 +212,8 @@ class AssessmentStore:
                          for answer in run["answers"]}
         materials = {}
         for record in history:
+            if record.get("kind", "grading") == "test":
+                continue
             if record["exam_id"] == run["exam_id"] and record["exam_sha256"] == run["exam_sha256"]:
                 for item in record["materials"]:
                     if (item["answer_id"] in answer_labels and
@@ -205,9 +222,11 @@ class AssessmentStore:
         return {"assessments": [record for record in history if record["run_id"] == run["id"]],
                 "materials": list(materials.values()), "warnings": list(self.history_warnings)}
 
-    def assess(self, run, materials, pipeline, progress=None):
+    def assess(self, run, materials, pipeline, progress=None, *, cases=None, inventory=None, kind="grading"):
+        if kind not in {"grading", "test"}:
+            raise HarnessError("Invalid assessment kind.")
         materials = validate_materials(materials)
-        cases = build_cases(run, materials)
+        cases = build_cases(run, materials) if cases is None else [validate_case(case) for case in cases]
         selected = {case["question_id"] for case in cases}
         labels = {answer["id"]: {key: answer[key] for key in ("problem", "subproblem")}
                   for answer in run["answers"] if answer["id"] in selected}
@@ -219,20 +238,26 @@ class AssessmentStore:
                   "status": "running", "materials": copy.deepcopy(materials), "cases": copy.deepcopy(cases),
                   "results": [], "parent_id": None, "summary": _summary(cases, []),
                   "answer_labels": labels,
-                  "schema_version": 1, "prompt_version": PROMPT_VERSION,
+                  "schema_version": 1, "prompt_version": getattr(pipeline, "prompt_version", PROMPT_VERSION),
+                  "kind": kind,
                   "input_sha256": self._input_hash(cases)}
+        if inventory is not None:
+            record["grading_context"] = {"inventory": validate_inventory(inventory)}
+            record["exam_score"] = build_exam_score(inventory, [])
         return self._execute(record, pipeline, progress)
 
     def retryable(self, identifier):
         record = self.get(identifier)
         if record["status"] == "complete":
             raise HarnessError("This assessment has no failed or unfinished answers to retry.")
-        if record["prompt_version"] != PROMPT_VERSION:
+        if record["prompt_version"] not in {PROMPT_VERSION, MAJORITY_PROMPT_VERSION}:
             raise HarnessError("The grading method has changed. Start a new assessment instead.")
         return record
 
     def retry(self, identifier, pipeline, progress=None):
         parent = self.retryable(identifier)
+        if parent["prompt_version"] != getattr(pipeline, "prompt_version", PROMPT_VERSION):
+            raise HarnessError("Retries must use the original grading method.")
         if (parent["model"] != pipeline.client.model or
                 (pipeline.budget is not None and parent["budget"] != pipeline.budget)):
             raise HarnessError("Retries must use the original grader model; a previous token cap can only be removed.")

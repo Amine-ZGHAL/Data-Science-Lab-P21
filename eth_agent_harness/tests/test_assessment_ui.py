@@ -32,7 +32,10 @@ class AssessmentGrader:
 class QueuedGrader(AssessmentGrader):
     def __init__(self, responses):
         super().__init__()
-        self.responses = responses
+        # Existing integration scenarios specify one judgment per question;
+        # the majority policy makes three independent requests for that judgment.
+        self.responses = [deepcopy(response) for response in responses
+                          for _ in range(1 if isinstance(response, dict) and "assessable" in response else 3)]
 
     def complete(self, messages, max_tokens):
         self.calls.append((deepcopy(messages), max_tokens))
@@ -97,7 +100,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(job["run_id"], run_id)
         self.assertEqual(self.app.exam_run_detail(run_id), manual)
         self.assertEqual(len(solver.calls), 1)
-        self.assertEqual(len(grader.calls), 2)
+        self.assertEqual(len(grader.calls), 6)
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.calls))
         self.assertIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(grader.calls))
         self.assertNotIn("SYNTHETIC-MANUAL-NOTE", json.dumps(grader.calls))
@@ -157,7 +160,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
     def test_partial_selection_grades_only_selected_answer(self):
         run_id = self.run_exam()
         assessment, grader = self.assess(run_id, materials=self.materials(("1a",)))
-        self.assertEqual(len(grader.calls), 1)
+        self.assertEqual(len(grader.calls), 3)
         self.assertEqual([item["question_id"] for item in assessment["results"]], ["1a"])
         self.assertEqual(assessment["summary"]["total"], 1)
         self.assertFalse(self.app.exam_run_detail(run_id)["grading"]["finalized"])
@@ -172,7 +175,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
             self.finish(self.app, self.app.start_exam_assessment(self.assessment_payload(
                 run_id, model="", materials=[material])))
         make.assert_called_once_with(self.root, "grader", model=None)
-        self.assertEqual(len(grader.calls), 1)
+        self.assertEqual(len(grader.calls), 3)
         self.assertIn("# Invented arithmetic", json.dumps(grader.calls))
         assessment = self.app.exam_assessments(run_id)["assessments"][0]
         self.assertEqual(assessment["cases"][0]["context"], exam_fixtures.MARKDOWN)
@@ -191,7 +194,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertIsNone(result["points"])
         self.assertIsNone(result["max_points"])
         self.assertIsNone(assessment["summary"]["points"])
-        self.assertEqual(len(grader.calls), 1)
+        self.assertEqual(len(grader.calls), 3)
 
     def test_reference_free_mode_solves_blind_then_reviews_without_numeric_marks(self):
         run_id = self.run_exam()
@@ -209,7 +212,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(result["status"], "needs_review")
         self.assertIsNone(result["points"])
         self.assertIsNone(result["max_points"])
-        self.assertEqual(len(grader.calls), 2)
+        self.assertEqual(len(grader.calls), 4)
         candidate = exam_fixtures.ANSWERS[0]["answer"]
         self.assertNotIn(candidate, json.dumps(grader.calls[0]))
         self.assertIn(candidate, json.dumps(grader.calls[1]))
@@ -241,7 +244,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         run_id = self.run_exam(exam_fixtures.FakeClient(finish_reason="length"))
         self.assertEqual(self.app.exam_run_detail(run_id)["status"], "truncated")
         assessment, grader = self.assess(run_id)
-        self.assertEqual(len(grader.calls), 2)
+        self.assertEqual(len(grader.calls), 6)
         self.assertEqual(assessment["status"], "complete")
 
     def test_failed_and_unstructured_solver_runs_rejected_before_client(self):
@@ -256,8 +259,8 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_grader_failure_is_recorded_without_automatic_retry(self):
         run_id = self.run_exam()
-        assessment, grader = self.assess(run_id, AssessmentGrader(fail_calls=(1, 2)))
-        self.assertEqual(len(grader.calls), 2)
+        assessment, grader = self.assess(run_id, AssessmentGrader(fail_calls=range(1, 7)))
+        self.assertEqual(len(grader.calls), 6)
         self.assertEqual(assessment["status"], "failed")
         self.assertEqual(assessment["summary"]["failed"], 2)
         for result in assessment["results"]:
@@ -267,7 +270,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_unexpected_pipeline_failure_saves_safe_failed_results(self):
         run_id = self.run_exam()
-        with patch("eth_harness.ui_server.GradingPipeline.grade", side_effect=RuntimeError("SYNTHETIC-SENSITIVE-DETAIL")):
+        with patch("eth_harness.ui_server.MajorityGradingPipeline.grade", side_effect=RuntimeError("SYNTHETIC-SENSITIVE-DETAIL")):
             assessment, grader = self.assess(run_id)
         self.assertEqual(assessment["status"], "failed")
         self.assertEqual(assessment["summary"]["failed"], 2)
@@ -276,15 +279,15 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_explicit_retry_preserves_original_and_successful_results(self):
         run_id = self.run_exam()
-        original, first_grader = self.assess(run_id, AssessmentGrader(fail_calls=(2,)))
+        original, first_grader = self.assess(run_id, AssessmentGrader(fail_calls=(4, 5, 6)))
         original = deepcopy(original)
-        self.assertEqual(len(first_grader.calls), 2)
+        self.assertEqual(len(first_grader.calls), 6)
         self.assertEqual(original["status"], "partial")
         retry_grader = AssessmentGrader()
         with patch("eth_harness.__main__.make_client", return_value=retry_grader):
             job = self.finish(self.app, self.app.retry_exam_assessment({"assessment_id": original["id"]}))
         self.assertEqual(job["run_id"], run_id)
-        self.assertEqual(len(retry_grader.calls), 1)
+        self.assertEqual(len(retry_grader.calls), 3)
         records = self.app.exam_assessments(run_id)["assessments"]
         self.assertEqual(len(records), 2)
         before = next(item for item in records if item["id"] == original["id"])
@@ -330,7 +333,7 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_routes_start_list_and_explicit_retry_keep_solver_run_identity(self):
         run_id = self.run_exam()
-        with patch("eth_harness.__main__.make_client", return_value=AssessmentGrader(fail_calls=(2,))):
+        with patch("eth_harness.__main__.make_client", return_value=AssessmentGrader(fail_calls=(4, 5, 6))):
             status, _, body = self.request("/api/exam-assess", "POST", self.assessment_payload(run_id))
             self.assertEqual(status, 200)
             self.assertEqual(self.finish(self.app, json.loads(body))["run_id"], run_id)
@@ -363,7 +366,7 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
         status, _, body = self.request("/api/exam-assessments/" + run_id)
         self.assertEqual(status, 200)
         parent = json.loads(body)["assessments"][0]
-        self.assertEqual(len(first_grader.calls), 2)
+        self.assertEqual(len(first_grader.calls), 4)
         self.assertEqual(parent["status"], "failed")
         self.assertEqual(parent["results"][0]["reference_solution"], generated)
         self.assertIs(parent["results"][0]["reference_reused"], False)
@@ -385,7 +388,7 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(next(record for record in records if record["id"] == parent["id"]), parent)
         child = next(record for record in records if record["parent_id"] == parent["id"])
         self.assertEqual(child["status"], "complete")
-        self.assertEqual(len(retry_grader.calls), 1)
+        self.assertEqual(len(retry_grader.calls), 3)
         self.assertIn(generated, json.dumps(retry_grader.calls))
         self.assertEqual(child["cases"], parent["cases"])
         self.assertEqual(child["materials"], parent["materials"])
@@ -395,7 +398,7 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(result["mode"], "reference_free")
         self.assertIs(result["reference_reused"], True)
         self.assertEqual(result["reference_solution"], generated)
-        self.assertEqual(result["api_calls"], 1)
+        self.assertEqual(result["api_calls"], 3)
         self.assertEqual(result["status"], "needs_review")
         self.assertIsNone(result["points"])
         self.assertIsNone(result["max_points"])

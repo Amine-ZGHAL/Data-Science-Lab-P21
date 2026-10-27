@@ -105,3 +105,24 @@ def build_cases(run: object, materials: object, *, answer_adapter: AnswerAdapter
                                     "answer": answer["answer"], "rubric": material["rubric"],
                                     "reference_solution": material["reference_solution"]}))
     return cases
+
+
+def apply_test_answers(cases: list[dict], answers: object) -> list[dict]:
+    """Replace candidate answers in detached cases for an explicit grader test.
+
+    Every selected case needs a complete replacement, including its MCQ choice.
+    This prevents a stale correct choice from accompanying deliberately wrong
+    worked text. The saved solver run and supporting materials are untouched.
+    """
+    normalized = [validate_case(case) for case in cases]
+    if not isinstance(answers, list) or len(answers) != len(normalized):
+        raise HarnessError("Provide one custom test answer for each selected question.")
+    replacements = {}
+    expected = {case["question_id"] for case in normalized}
+    for answer in answers:
+        if (not isinstance(answer, dict) or set(answer) != {"answer_id", "text", "selected_option"}
+                or not valid_question_id(answer["answer_id"])
+                or answer["answer_id"] not in expected or answer["answer_id"] in replacements):
+            raise HarnessError("Custom test answers must match the selected questions exactly.")
+        replacements[answer["answer_id"]] = {"text": answer["text"], "selected_option": answer["selected_option"]}
+    return [validate_case({**case, "answer": replacements[case["question_id"]]}) for case in normalized]

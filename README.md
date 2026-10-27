@@ -1,10 +1,10 @@
 # Data Science Lab — Project 21
 
-Evaluate Swiss AI models on ETH D-MAVT exams: extract PDFs to Markdown, send a
-whole exam to a baseline model, and review each problem or subpart. Optional
-model assessment supports a rubric, a solution, or neither; manual grades stay
-separate. The UI saves model runs, answers, and grading history. **Harness development is
-a placeholder; no model training is required.**
+Evaluate Swiss AI models on ETH D-MAVT exams: extract PDFs, send a whole exam
+to a baseline model, then grade its answers with a rubric, a solution, or
+neither. Structured exams get a provisional model score; human review is
+optional. Runs, answers, and grading history stay local. **Harness development
+is a placeholder; no model training is required.**
 
 ## Quick start
 
@@ -23,10 +23,10 @@ Extract a PDF separately:
 uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py path/to/exam.pdf
 ```
 
-Optional `--structure --exam-id mechanics_2025` adds a Swiss AI step that separates
-questions and any supplied solutions or rubrics into reviewable JSON files.
+Add `--structure --exam-id mechanics_2025` for a Swiss AI step that separates
+questions and any supplied solutions or rubrics into JSON files.
 See the [structuring guide](pdf_text_extractor/README.md#optional-structured-exam-bundle).
-The current UI continues to read flat Markdown; it does not import these bundles.
+The UI discovers Markdown files and `output/<bundle>/questions.json` automatically.
 
 Start the UI:
 
@@ -34,18 +34,23 @@ Start the UI:
 uv run --locked --no-env-file --directory eth_agent_harness python -m eth_harness ui
 ```
 
-Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an extracted exam, choose a
-model, and run the baseline. Review answers, assign marks, then finalize the
-exam score. Refresh the exam list after new extractions. Figures are omitted
-from the extracted text.
+Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
+run the baseline. Then choose a grader and press **Grade exam** to see the model
+score and per-question results. **Human review** opens an optional manual draft.
+Grading uses three separate calls to the selected grader with a two-of-three
+majority. **Test custom answers** lets you try wrong answers without changing
+the solver run or its grades; test results have their own labelled history.
+Refresh the list after new extractions; the extractor runs separately. Figures
+are omitted from the extracted text.
 
 Solver and grader requests have no app-set output-token cap. Swiss AI's default
 allowance and model limits still apply.
 
-For grading assistance, open **Model assessment** on a saved run, select answers,
-and optionally add a rubric or solution. Choose a grader model (or configure
-`SWISSAI_GRADER_MODEL` locally). Only rubrics produce proposed marks; all model
-assessments need human review. **Use proposed marks** fills a manual draft.
+Configure `SWISSAI_GRADER_MODEL` locally or choose a grader in the UI. Available
+solutions and rubrics load only for grading; the baseline receives questions
+only. Structured exams count unanswered questions as zero. A failed or unfinished
+assessment leaves the exam percentage unavailable. Plain Markdown runs without
+a matching question inventory support per-answer assessment only.
 
 Keep keys, exams, outputs, and results local and Git-ignored. Never commit or
 share them, and keep solutions out of solver inputs.

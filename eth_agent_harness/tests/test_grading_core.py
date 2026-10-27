@@ -6,6 +6,7 @@ import math
 import unittest
 
 from eth_harness.client import Completion
+from eth_harness.exam_scoring import build_exam_score
 from eth_harness.grading_adapters import build_cases
 from eth_harness.grading_contracts import validate_case, validate_materials, validate_result
 from eth_harness.grading_pipeline import GradingPipeline, PROMPT_VERSION
@@ -216,6 +217,28 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "graded")
         self.assertEqual(result["verdict"], "incorrect")
 
+    def test_rubric_review_flag_retains_provisional_points_and_complete_exam_score(self):
+        case = example_case()
+        case["rubric"] = rubric()
+        client = FakeClient(completion({
+            "scores": [{"criterion_id": "method", "points": 2, "reason": "Correct method."},
+                       {"criterion_id": "result", "points": 1.5, "reason": "Partial arithmetic credit."}],
+            "review_required": True, "review_reason": "An alternative method may merit additional credit.",
+        }))
+        result = GradingPipeline(client).grade(case)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(result["verdict"], "partially_correct")
+        self.assertTrue(result["review_required"])
+        self.assertEqual((result["points"], result["max_points"]), (3.5, 5))
+        self.assertEqual(result["review_reason"], "An alternative method may merit additional credit.")
+        score = build_exam_score([{"question_id": "1(a)", "answer_id": "1(a)",
+                                   "problem": "1", "subproblem": "a", "max_points": 5,
+                                   "rubric_max_points": 5}], [result])
+        self.assertEqual(score["status"], "complete")
+        self.assertEqual(score["label"], "Provisional exam score")
+        self.assertEqual((score["points"], score["max_points"], score["percent"]), (3.5, 5, 70))
+        self.assertEqual(score["unassessable_count"], 0)
+
     def test_solution_only_has_no_invented_marks(self):
         case = example_case()
         case["reference_solution"] = "Sum is 5."
@@ -403,6 +426,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertNotEqual(result["status"], "failed")
                 self.assertEqual(result["mode"], mode)
                 self.assertEqual([tokens for _, tokens in client.calls], [None] * len(responses))
+                self.assertIn("human review is available", result["review_reason"])
+                self.assertNotIn("requires human validation", result["review_reason"])
 
     def test_explicit_optional_budget_has_no_artificial_upper_cap(self):
         case = example_case()

@@ -5,7 +5,7 @@ PaddleOCR-VL 1.6 locally, with LaTeX for recognized equations and tables that
 may use HTML. This program transcribes documents; it does not answer or grade
 questions. Figures are replaced with placeholders. An optional Swiss AI step
 can organize the transcription and explicitly supplied reference documents
-into separate JSON files for review.
+into separate JSON files that the exam UI imports for solving and grading.
 
 ## Install and run
 
@@ -68,7 +68,7 @@ Tested locally on an Apple M5 Mac with 24 GB RAM using Python 3.13: a one-page
 synthetic demo completed in 231 seconds, including the initial model downloads.
 The questions, numerical values, and simple math were retained. This is a smoke
 test, not a formula-accuracy benchmark or a steady-state time-per-page estimate.
-No private exam was used for this test. Twelve synthetic wrapper tests also pass.
+No private exam was used for this test.
 
 Paddle documentation: [Apple Silicon setup](https://www.paddleocr.ai/v3.6.0/en/version3.x/pipeline_usage/PaddleOCR-VL-Apple-Silicon.html)
 and [pipeline reference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_usage/PaddleOCR-VL.html).
@@ -168,11 +168,12 @@ Question documents contain `schema_version`, `exam_id`, `context`, `questions`,
 `question_id`, `criteria` (`id`, `description`, `max_points`), `source`
 (`solutions` or `rubric`), and `source_pages`.
 
-The step does not invent missing solutions or rubrics. Labels must align
-strictly; all structured documents have `review_required: true`. Check question
-coverage, shared instructions, choices, equations, source pages, and reference
-alignment before using the bundle. Omitted figures are flagged for review;
-structuring does not recover diagrams or establish correctness.
+The step extracts supplied references rather than generating missing solutions
+or rubrics. Labels must align strictly. All structured documents have
+`review_required: true`; this is informational and does not block import or
+grading. Question coverage, equations and reference alignment can still contain
+errors. Omitted figures are flagged; structuring does not recover diagrams or
+establish correctness.
 
 All model results are validated before a fresh destination directory is
 created. Each JSON file is flushed and synced; `manifest.json` is written last
@@ -182,9 +183,20 @@ paths are rejected. Bundle directories use owner-only `0700` permissions and
 files use `0600`; keep custom destinations private and Git-ignored too. Source
 text and reference material must not enter public repos or cloud tools.
 
-**The current exam UI still reads flat Markdown outputs.** It does not import
-these JSON bundles automatically. Keep references separate from the Markdown
-sent to the solver; structuring is preparation for a future importer.
+### Use the bundle in the exam UI
+
+The UI discovers `output/<bundle>/questions.json` alongside flat Markdown files.
+Refresh the exam list after structuring. The baseline reads only the question
+document; **Grade exam** loads optional solutions and rubrics and produces a
+provisional model score over the question inventory. **Human review** is optional.
+Browsing or importing files makes no model request.
+
+Earlier Markdown runs can use a matching bundle without rerunning the solver:
+the manifest's exam source hash must match the saved run, and answer labels must
+match the structured questions. The grader receives each exact question and its
+shared context. See the [app guide](../eth_agent_harness/README.md#model-assessment)
+for score weights, unanswered questions and grading history. The extractor and
+UI continue to run independently with shared dependencies.
 
 ## Limits
 
@@ -193,8 +205,8 @@ Check the transcription against the original before using it as a benchmark.
 Misclassified text can be omitted with a figure. Questions requiring a diagram
 still need that diagram; the extractor does not invent figure descriptions.
 Default Markdown retains instructions and any printed answers. Optional
-structuring creates separate question/reference records, which still require
-human review. No images or grades are exported.
+structuring creates separate, provisional question/reference records; human
+review is available. No images or grades are exported by the extractor.
 
 ## Tests
 

@@ -119,9 +119,9 @@ class UncappedUIRequestsTests(unittest.TestCase):
 
     def test_all_default_grading_modes_omit_token_fields_and_reload_null_budget(self):
         run, _ = self.solve()
-        for mode, responses in (("rubric", [RUBRIC_RESPONSE]),
-                                ("solution", [ASSESSMENT_RESPONSE]),
-                                ("reference_free", [REFERENCE_RESPONSE, ASSESSMENT_RESPONSE])):
+        for mode, responses in (("rubric", [RUBRIC_RESPONSE] * 3),
+                                ("solution", [ASSESSMENT_RESPONSE] * 3),
+                                ("reference_free", [REFERENCE_RESPONSE] + [ASSESSMENT_RESPONSE] * 3)):
             with self.subTest(mode=mode):
                 job, payloads = self.run_action(lambda: self.app.start_exam_assessment({
                     "run_id": run["id"], "model": MODEL, "materials": [self.material(mode)],
@@ -145,8 +145,8 @@ class UncappedUIRequestsTests(unittest.TestCase):
         _, initial_payloads = self.run_action(lambda: self.app.start_exam_assessment({
             "run_id": run["id"], "model": MODEL, "budget": 4096,
             "materials": [self.material("reference_free")],
-        }), [REFERENCE_RESPONSE, {"invalid_assessment": "Invented malformed grading response."}])
-        self.assertEqual([payload["max_tokens"] for payload in initial_payloads], [4096, 4096])
+        }), [REFERENCE_RESPONSE] + [{"invalid_assessment": "Invented malformed grading response."}] * 3)
+        self.assertEqual([payload["max_tokens"] for payload in initial_payloads], [4096] * 4)
         parent = deepcopy(self.app.exam_assessments(run["id"])["assessments"][0])
         self.assertEqual(parent["status"], "failed")
         self.assertEqual(parent["budget"], 4096)
@@ -155,8 +155,8 @@ class UncappedUIRequestsTests(unittest.TestCase):
 
         _, retry_payloads = self.run_action(lambda: self.app.retry_exam_assessment({
             "assessment_id": parent["id"],
-        }), [ASSESSMENT_RESPONSE])
-        self.assert_uncapped(retry_payloads, 1)
+        }), [ASSESSMENT_RESPONSE] * 3)
+        self.assert_uncapped(retry_payloads, 3)
         child = self.app.exam_assessments(run["id"])["assessments"][0]
         self.assertEqual(child["parent_id"], parent["id"])
         self.assertEqual(child["status"], "complete")
@@ -165,8 +165,8 @@ class UncappedUIRequestsTests(unittest.TestCase):
         self.assertEqual((result["mode"], result["status"]), ("reference_free", "needs_review"))
         self.assertTrue(result["reference_reused"])
         self.assertEqual(result["reference_solution"], reference)
-        self.assertEqual(result["api_calls"], 1)
-        self.assertEqual(result["usage"], {"input_tokens": 25, "output_tokens": 15})
+        self.assertEqual(result["api_calls"], 3)
+        self.assertEqual(result["usage"], {"input_tokens": 75, "output_tokens": 45})
         self.assertIsNone(result["points"])
         self.assertEqual(self.app.assessment_store.get(parent["id"]), parent)
         reopened = UIApp(self.root, exam_output=self.source)

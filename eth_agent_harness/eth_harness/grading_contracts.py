@@ -114,6 +114,9 @@ def validate_result(result: object, case: object) -> dict:
     is reusable by storage on both write and read; no persistence is owned here.
     """
     case = validate_case(case)
+    if isinstance(result, dict) and "voting" in result:
+        from .grading_votes import validate_voting_result
+        return validate_voting_result(result, case)
     mode = grading_mode(case)
     if (not isinstance(result, dict) or set(result) != RESULT_FIELDS
             or result["question_id"] != case["question_id"] or result["mode"] != mode

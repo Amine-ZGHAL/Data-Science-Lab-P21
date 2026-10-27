@@ -28,8 +28,8 @@
       <section id="welcome" class="welcome" aria-labelledby="welcome-title">
         <div class="eyebrow"><span class="spark" aria-hidden="true">✳</span> THE EXAM WORKSPACE</div>
         <h1 id="welcome-title">Your exams.<br><span>A clearer baseline.</span></h1>
-        <p>Choose an extracted exam to test a model,<br class="desktop-break"> review every answer, and add your own marks.</p>
-        <div class="workflow-grid"><div><span>01</span><strong>Choose an exam</strong><p>Markdown outputs appear in the library.</p></div><div><span>02</span><strong>Run a baseline</strong><p>The whole exam goes in one request.</p></div><div><span>03</span><strong>Review and grade</strong><p>Save marks for each problem and subpart.</p></div></div>
+        <p>Choose an extracted exam to test a model,<br class="desktop-break"> grade the results, and review them if needed.</p>
+        <div class="workflow-grid"><div><span>01</span><strong>Choose an exam</strong><p>Markdown and structured exams appear here.</p></div><div><span>02</span><strong>Run a baseline</strong><p>The whole exam goes in one request.</p></div><div><span>03</span><strong>Grade the exam</strong><p>Get a model score; review marks if needed.</p></div></div>
         <div class="welcome-note"><span class="status-dot"></span> Baseline available <span class="placeholder-tag">Harness · placeholder</span></div>
       </section>
       <section id="exam-workspace" hidden aria-label="Selected exam">
@@ -42,14 +42,18 @@
           <div class="run-detail-heading"><div><div class="eyebrow">SELECTED RUN</div><h2 id="run-title"></h2><p id="run-meta" class="muted"></p></div><span id="run-status" class="tag"></span></div>
           <div id="run-failure" class="inline-error" role="alert" hidden></div>
           <div id="snapshot-notice" class="notice" hidden>This run used an earlier extraction. Its original exam text is saved with the run.</div>
-          <div id="score-summary" class="score-summary" aria-live="polite"></div>
+          <section id="model-score-panel" class="model-score-panel" aria-label="Automatic exam score">
+            <div id="model-score-summary" class="model-score-summary" aria-live="polite"></div>
+            <div class="model-score-controls"><label class="model-field">Grader model<input id="grader-model" type="text" list="model-options" placeholder="Use the grader from your local configuration" autocomplete="off"></label><button id="grade-exam" type="button" class="primary-button">Grade exam</button><button id="human-review" type="button" class="secondary-button" hidden>Human review</button></div>
+            <p class="field-hint">Each answer gets three independent votes from the grader; the majority decides. Leave the model blank to use your configured grader. Human review is optional.</p>
+            <div id="model-score-error" class="inline-error" role="alert" hidden></div>
+          </section>
           <details id="assessment-panel" class="preview-panel assessment-panel"><summary><span>Model assessment <small>Separate from manual grades</small></span><span class="expand-symbol" aria-hidden="true">＋</span></summary>
             <div class="assessment-body">
-              <p class="assessment-intro">Review answers with a Swiss AI grader. Add a rubric to propose marks, a reference solution for a qualitative review, or neither for a provisional assessment with a generated reference. Every assessment stays separate from your manual grades.</p>
+              <p id="assessment-intro" class="assessment-intro">Review answers with a Swiss AI grader. Add a rubric, a reference solution, or neither for an assessment with a generated reference. Saved model assessments stay separate from manual grades.</p>
               <p id="assessment-availability" class="field-hint"></p>
               <form id="assessment-form" novalidate>
-                <div class="assessment-controls"><label class="model-field">Grader model<input id="grader-model" type="text" list="model-options" placeholder="Use the grader from your local configuration" autocomplete="off"></label></div>
-                <p class="field-hint">Leave the model blank to use your configured grader. Each selected answer is assessed separately. With neither a rubric nor a solution, each answer uses two requests: one to generate a reference without seeing the answer, then one to assess it. Provider defaults and limits apply to every request; the app sets no output-token cap.</p>
+                <p class="field-hint">Each answer gets three independent grading requests. With neither a rubric nor a solution, one additional request first generates a shared reference without seeing the answer. Without a majority, the answer remains unscored. Provider defaults and limits apply; the app sets no output-token cap.</p>
                 <div class="assessment-material-heading"><h3>Answers and grading material</h3><button id="assessment-select-all" class="text-button" type="button">Select all</button></div>
                 <div id="assessment-materials" class="assessment-materials"></div>
                 <div id="assessment-error" class="inline-error" role="alert" hidden></div>
@@ -60,7 +64,24 @@
               <div id="assessment-history" class="assessment-history"></div>
             </div>
           </details>
-          <form id="grade-form" novalidate><div class="section-heading answers-heading"><div><h2>Answers & manual grading</h2><p>Maximum marks start at 1; adjust them to the exam’s allocation. Add missing parts so they count toward the final score.</p></div><button id="add-part" type="button" class="secondary-button">＋ Add missing part</button></div><div id="answer-list" class="answer-list"></div><div class="grade-save-panel"><label class="check-label"><input id="finalize-grading" type="checkbox"><span>I have checked every problem and subpart, including missing answers. Finalize this exam score.</span></label><p class="field-hint">A final percentage appears only after all listed parts are graded and you confirm coverage. Correct and Incorrect set full or zero marks; use points for partial credit.</p><div id="grade-error" class="inline-error" role="alert" hidden></div><div class="grade-actions"><span id="save-status" role="status">Manual grades stay local. No model request.</span><div><button id="reload-run" type="button" class="text-button" hidden>Reload saved grades</button><button id="save-grades" type="submit" class="primary-button">Save grading</button></div></div></div></form>
+          <details id="custom-test-panel" class="preview-panel custom-test-panel"><summary><span>Test the grader <small>Separate custom answers</small></span><span class="expand-symbol" aria-hidden="true">＋</span></summary>
+            <div class="assessment-body">
+              <p class="assessment-intro">Enter deliberately wrong answers to check the grader.</p>
+              <p class="field-hint">Edit copies of the solver’s answers below, or clear them and write your own. Tests use the grader and grading materials above, with three independent votes. Test results never change the original answers, exam score, or manual grades.</p>
+              <form id="custom-test-form" novalidate>
+                <div class="assessment-material-heading"><h3>Custom answers</h3><button id="custom-select-all" class="text-button" type="button">Select all</button></div>
+                <div id="custom-test-answers" class="assessment-materials"></div>
+                <div id="custom-test-error" class="inline-error" role="alert" hidden></div>
+                <div class="assessment-actions"><span id="custom-test-status" role="status">Custom answers are saved only when you run a test.</span><button id="test-custom-answers" class="primary-button" type="submit">Test custom answers</button></div>
+              </form>
+              <div class="assessment-history-heading"><h3>Custom-answer test history</h3><button id="refresh-tests" class="text-button" type="button">Refresh history</button></div>
+              <div id="custom-test-history" class="assessment-history"></div>
+            </div>
+          </details>
+          <details id="human-review-panel" class="preview-panel human-review-panel"><summary><span>Human review <small>Optional manual grades</small></span><span class="expand-symbol" aria-hidden="true">＋</span></summary><div class="human-review-body">
+            <div id="score-summary" class="score-summary" aria-live="polite"></div>
+            <form id="grade-form" novalidate><div class="section-heading answers-heading"><div><h2>Answers & manual grading</h2><p id="manual-grade-hint">Maximum marks start at 1; adjust them to the exam’s allocation. Add missing parts so they count toward your reviewed score.</p></div><button id="add-part" type="button" class="secondary-button">＋ Add missing part</button></div><div id="answer-list" class="answer-list"></div><div class="grade-save-panel"><label class="check-label"><input id="finalize-grading" type="checkbox"><span>I have checked every problem and subpart, including missing answers. Finalize this human-reviewed score.</span></label><p class="field-hint">This optional review is separate from the automatic score. Correct and Incorrect set full or zero marks; use points for partial credit.</p><div id="grade-error" class="inline-error" role="alert" hidden></div><div class="grade-actions"><span id="save-status" role="status">Manual grades stay local. No model request.</span><div><button id="reload-run" type="button" class="text-button" hidden>Reload saved grades</button><button id="save-grades" type="submit" class="primary-button">Save grading</button></div></div></div></form>
+          </div></details>
           <details class="preview-panel raw-panel"><summary><span>Full model response <small>Original output</small></span><span class="expand-symbol" aria-hidden="true">＋</span></summary><pre id="raw-response" class="markdown-source"></pre></details>
           <details id="snapshot-panel" class="preview-panel" hidden><summary><span>Exam text used for this run</span><span class="expand-symbol" aria-hidden="true">＋</span></summary><pre id="snapshot-markdown" class="markdown-source"></pre></details>
           <details id="grade-history-panel" class="preview-panel" hidden><summary><span>Grading history</span><span class="expand-symbol" aria-hidden="true">＋</span></summary><div id="grade-history" class="grade-history"></div></details>
@@ -69,7 +90,7 @@
       </section>
     </div>
   </main>
-  <dialog id="unsaved-dialog" class="settings-dialog" aria-labelledby="unsaved-title"><div class="dialog-heading"><h2 id="unsaved-title">Keep your grading changes?</h2></div><div class="settings-body"><p class="unsaved-copy">There are unsaved marks, notes, or assessment materials in this run. Return to keep editing, or discard these changes and continue.</p></div><div class="dialog-actions"><button id="keep-editing" class="secondary-button" type="button">Keep editing</button><button id="discard-changes" class="primary-button" type="button">Discard changes</button></div></dialog>
+  <dialog id="unsaved-dialog" class="settings-dialog" aria-labelledby="unsaved-title"><div class="dialog-heading"><h2 id="unsaved-title">Keep your grading changes?</h2></div><div class="settings-body"><p class="unsaved-copy">There are unsaved marks, notes, assessment materials, or custom test answers in this run. Return to keep editing, or discard these changes and continue.</p></div><div class="dialog-actions"><button id="keep-editing" class="secondary-button" type="button">Keep editing</button><button id="discard-changes" class="primary-button" type="button">Discard changes</button></div></dialog>
   <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title"><div class="dialog-heading"><div><div class="eyebrow">CONFIGURATION</div><h2 id="settings-title">Run settings</h2></div><button id="close-settings" class="icon-button" aria-label="Close settings">×</button></div><div class="settings-body"><p class="field-hint">The app sets no output-token cap for solving or grading. Provider defaults, context windows, and service limits still apply.</p><label class="reasoning-setting">GLM-5.3 reasoning effort<select id="reasoning-effort" aria-describedby="reasoning-hint"><option value="">Provider default</option><option value="low">Low</option><option value="high">High</option><option value="max">Max</option></select></label><p id="reasoning-hint" class="field-hint">GLM-5.3 defaults to maximum reasoning. Lower effort can leave more room for the final answer, but changes the experiment setting. This option applies only to GLM-5.3; use Provider default for other models.</p><div class="settings-note"><strong>Your local connection</strong><p>The application loads your Swiss AI key from its local configuration only when you request a live action. Keys are never entered in this interface.</p><p>The PDF extractor is a separate process. Refresh the exam list after a new extraction.</p></div><div id="settings-error" class="inline-error" role="alert" hidden></div></div><div class="dialog-actions"><span>Applies to your next run.</span><button id="save-settings" class="primary-button">Done</button></div></dialog>
 </body>
 </html>

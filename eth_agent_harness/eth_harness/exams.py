@@ -20,10 +20,12 @@ import uuid
 
 from .storage import HarnessError, finite_number, strict_json
 from .client import ClientError, EmptyAnswerError
+from .structured_exams import render_questions, validate_documents, validate_questions
 
 
 MAX_EXAM_BYTES = 4 * 1024 * 1024
 MAX_RUN_BYTES = 24 * 1024 * 1024
+MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
 MAX_ANSWERS = 500
 EXAM_ID = re.compile(r"exam_[0-9a-f]{32}\Z")
 RUN_ID = re.compile(r"run_[0-9a-f]{32}\Z")
@@ -63,7 +65,13 @@ def _exam_id(filename: str) -> str:
 
 def _title(filename: str) -> str:
     stem = filename[:-10] if filename.endswith(".paddle.md") else filename[:-3]
+    if filename.endswith(".structured.md"):
+        stem = filename.removesuffix(".structured.md") + " (structured)"
     return stem.replace("_", " ").strip() or "Untitled exam"
+
+
+def _source_filename(path: Path) -> str:
+    return path.parent.name + ".structured.md" if path.name == "questions.json" else path.name
 
 
 def _no_symlinks(path: Path) -> None:
@@ -211,6 +219,13 @@ def _validate_record(record, run_id: str) -> None:
         raise HarnessError("Invalid saved run metadata.")
     _validate_answers(record["answers"], allow_empty=record["status"] != "ok")
     effort = record.get("reasoning_effort")
+    if record.get("structured_questions") is not None:
+        questions = validate_questions(record["structured_questions"])
+        bundle = record.get("structured_bundle")
+        if (not isinstance(bundle, str) or not bundle or bundle in (".", "..")
+                or Path(bundle).name != bundle or "/" in bundle or "\\" in bundle
+                or render_questions(questions) != record["exam_markdown"]):
+            raise HarnessError("Invalid saved structured exam snapshot.")
     if effort is not None and (not isinstance(effort, str) or effort not in ("low", "high", "max")):
         raise HarnessError("Invalid saved reasoning setting.")
     diagnostic = record.get("response_diagnostics")
@@ -267,12 +282,22 @@ class ExamStore:
         try:
             with os.scandir(self.output_dir) as entries:
                 for entry in entries:
-                    if (entry.name.startswith(".") or not entry.name.endswith(".md")
-                            or not entry.is_file(follow_symlinks=False)):
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                        source = self.output_dir / entry.name
+                    elif entry.is_dir(follow_symlinks=False):
+                        source = self.output_dir / entry.name / "questions.json"
+                        if source.is_symlink() or not source.is_file():
+                            continue
+                    else:
                         continue
                     if len(sources) >= 10000:
                         raise HarnessError("The exam catalog exceeds the 10000-file limit.")
-                    sources[_exam_id(entry.name)] = self.output_dir / entry.name
+                    identifier = _exam_id(_source_filename(source))
+                    if identifier in sources:
+                        raise HarnessError("Two extracted sources have the same exam name. Rename one source.")
+                    sources[identifier] = source
         except OSError:
             raise HarnessError("Cannot list the local extractor output directory.") from None
         return sources
@@ -350,8 +375,9 @@ class ExamStore:
     def catalog(self) -> list[dict]:
         sources = self._sources()
         history = self._history()
-        catalog = {exam_id: {"id": exam_id, "title": _title(path.name),
-                            "filename": path.name, "available": True, "run_count": 0,
+        catalog = {exam_id: {"id": exam_id, "title": _title(_source_filename(path)),
+                            "filename": _source_filename(path), "structured": path.name == "questions.json",
+                            "available": True, "run_count": 0,
                             "last_run_at": None, "latest_score": None}
                    for exam_id, path in sources.items()}
         for record in history:
@@ -375,20 +401,33 @@ class ExamStore:
         history = [record for record in self._history() if record["exam_id"] == exam_id]
         path = sources.get(exam_id)
         available = path is not None
+        structured_questions = structured_bundle = None
         if path is None:
             if not history:
                 raise HarnessError("This exam is not available in the local catalog.")
             latest = history[0]
             markdown = latest["exam_markdown"]
             filename, title = latest["exam_filename"], latest["exam_title"]
+            structured_questions = latest.get("structured_questions")
+            structured_bundle = latest.get("structured_bundle")
         else:
-            markdown = _read_text(path, MAX_EXAM_BYTES)
+            if path.name == "questions.json":
+                structured_questions = validate_questions(strict_json(_read_text(path, MAX_STRUCTURED_BYTES)))
+                structured_bundle = path.parent.name
+                markdown = render_questions(structured_questions)
+            else:
+                markdown = _read_text(path, MAX_EXAM_BYTES)
             if not markdown.strip():
                 raise HarnessError("The extracted exam is empty.")
-            filename, title = path.name, _title(path.name)
+            if len(markdown.encode("utf-8")) > MAX_EXAM_BYTES:
+                raise HarnessError("The rendered exam exceeds the local text limit.")
+            filename = _source_filename(path)
+            title = _title(filename)
         pages = {int(value) for value in PAGE_MARKER.findall(markdown)}
         omitted = markdown.count("[FIGURE OMITTED:")
         warnings = list(self.history_warnings)
+        if structured_questions is not None:
+            warnings.extend(structured_questions.get("warnings", []))
         if omitted or "Figures are omitted." in markdown:
             warnings.append("The extractor omits figures. Questions requiring diagrams may be incomplete.")
         if "[NO TEXT EXTRACTED ON THIS PAGE:" in markdown:
@@ -398,7 +437,51 @@ class ExamStore:
         return {"id": exam_id, "title": title, "filename": filename, "available": available,
                 "markdown": markdown, "sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
                 "page_count": len(pages) or None, "figures_omitted": omitted,
+                "structured_questions": structured_questions, "structured_bundle": structured_bundle,
                 "warnings": warnings, "runs": [_run_summary(record) for record in history]}
+
+    def structured_bundle_for_run(self, run: dict) -> dict | None:
+        """Read references only for grading; solving reads questions.json alone."""
+        questions = run.get("structured_questions")
+        if questions is None:
+            # Older Markdown runs can use a subsequently prepared bundle without
+            # repeating inference. Match its exact transcription hash, not names.
+            matches = []
+            for source in self._sources().values():
+                if source.name != "questions.json":
+                    continue
+                manifest = source.parent / "manifest.json"
+                if not manifest.exists():
+                    continue
+                try:
+                    metadata = strict_json(_read_text(manifest, MAX_STRUCTURED_BYTES))
+                    hashes = metadata.get("structuring", {}).get("source_sha256", {})
+                    if hashes.get("exam") == run["exam_sha256"]:
+                        matches.append(source)
+                except (HarnessError, AttributeError, TypeError):
+                    continue
+            if not matches:
+                return None
+            if len(matches) != 1:
+                raise HarnessError("More than one structured bundle matches this run. Keep one matching bundle in the catalog.")
+            current_questions = matches[0]
+            questions = validate_questions(strict_json(_read_text(current_questions, MAX_STRUCTURED_BYTES)))
+            directory = current_questions.parent
+        else:
+            questions = validate_questions(questions)
+            directory = self.output_dir / run["structured_bundle"]
+        _no_symlinks(directory)
+        current_questions = directory / "questions.json"
+        if run.get("structured_questions") is not None and current_questions.exists():
+            current = validate_questions(strict_json(_read_text(current_questions, MAX_STRUCTURED_BYTES)))
+            if render_questions(current) != run["exam_markdown"]:
+                raise HarnessError("The structured questions changed since this run. Select a run of the current exam.")
+        references = {}
+        for key, filename in (("solutions", "solutions.json"), ("rubric", "rubric.json")):
+            source = directory / filename
+            _no_symlinks(source)
+            references[key] = strict_json(_read_text(source, MAX_STRUCTURED_BYTES)) if source.exists() else None
+        return validate_documents(questions, references["solutions"], references["rubric"])
 
     def run(self, run_id: str) -> dict:
         path = self._record_path(run_id)
@@ -428,6 +511,9 @@ class ExamStore:
                   "latency_seconds": 0, "api_calls": 1, "finish_reason": None,
                   "grading": {"revision": 0, "finalized": False, "items": [],
                               "summary": _summary([], False)}, "grade_history": []}
+        if exam.get("structured_questions") is not None:
+            record["structured_questions"] = exam["structured_questions"]
+            record["structured_bundle"] = exam["structured_bundle"]
         # Save the exact input before making the only request, including if the
         # process later stops or the provider returns no usable answer.
         self._write(record)
@@ -436,7 +522,9 @@ class ExamStore:
         started = time.monotonic()
         try:
             completion = client.complete([
-                {"role": "system", "content": EXAM_BASELINE_SYSTEM},
+                {"role": "system", "content": EXAM_BASELINE_SYSTEM + (
+                    "\nUse each supplied question_id as the answer id and preserve its original problem/subproblem labels."
+                    if record.get("structured_questions") is not None else "")},
                 {"role": "user", "content": exam["markdown"]}], max_tokens=budget)
         except EmptyAnswerError as exc:
             record["status"] = "truncated" if exc.finish_reason == "length" else "failed"
