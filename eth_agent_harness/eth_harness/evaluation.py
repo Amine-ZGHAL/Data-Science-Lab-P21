@@ -81,7 +81,7 @@ def _rubric_reference(reference: dict) -> list[dict]:
 
 
 def grade_rubric(client, question: dict, prediction: dict | None,
-                 reference: dict, max_tokens: int = 4096) -> dict:
+                 reference: dict, max_tokens: int | None = None) -> dict:
     """Grade through the caller's SwissClient; model grades are provisional.
 
     Invalid/truncated grader output aborts evaluation rather than silently losing
@@ -100,7 +100,7 @@ def grade_rubric(client, question: dict, prediction: dict | None,
         return result
     if (not isinstance(prediction, dict) or not isinstance(question, dict)
             or not isinstance(question.get("_content"), list)
-            or type(max_tokens) is not int or not 1 <= max_tokens <= 32768):
+            or (max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1))):
         raise HarnessError("Invalid rubric grading input.")
     authoritative = {"rubric": criteria}
     if "reference_answer" in reference:

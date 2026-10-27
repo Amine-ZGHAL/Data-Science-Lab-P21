@@ -1,0 +1,107 @@
+"""Boundary adapters from saved exam runs to the grading domain.
+
+Only this module knows the current exam/solver representation. A future parser
+can implement either protocol without changing grading strategies or prompts.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from .grading_contracts import (MAX_CONTEXT_BYTES, MAX_ITEMS, bounded_text,
+                                validate_case, validate_materials, valid_question_id)
+from .storage import HarnessError
+
+
+class AnswerAdapter(Protocol):
+    def adapt(self, source: object) -> list[dict]:
+        """Return {question_id, label, answer:{text, selected_option}} entries."""
+        ...
+
+
+class QuestionAdapter(Protocol):
+    def adapt(self, source: object, answer: dict, material: dict) -> dict:
+        """Return {question, context} for one labelled answer."""
+        ...
+
+
+class StructuredAnswerAdapter:
+    """Adapt the current solver's structured answers without copying metadata."""
+
+    def adapt(self, source: object) -> list[dict]:
+        if (not isinstance(source, dict) or not isinstance(source.get("status"), str)
+                or source["status"] not in {"ok", "truncated"}):
+            raise HarnessError("This solver run has no usable structured answers to grade.")
+        answers = source.get("answers")
+        if not isinstance(answers, list) or not 1 <= len(answers) <= MAX_ITEMS:
+            raise HarnessError("This solver run has no usable structured answers to grade.")
+        adapted, seen = [], set()
+        for item in answers:
+            if (not isinstance(item, dict)
+                    or set(item) != {"id", "problem", "subproblem", "answer", "selected_option"}
+                    or not valid_question_id(item["id"]) or item["id"] in seen
+                    or not bounded_text(item["problem"], 80)
+                    or not bounded_text(item["subproblem"], 80, empty=True)
+                    or not bounded_text(item["answer"])
+                    or (item["selected_option"] is not None
+                        and not bounded_text(item["selected_option"], 100))):
+                raise HarnessError("Invalid or duplicate structured answer.")
+            seen.add(item["id"])
+            label = "Problem " + item["problem"]
+            if item["subproblem"].strip():
+                label += ", subproblem " + item["subproblem"]
+            adapted.append({"question_id": item["id"], "label": label,
+                            "answer": {"text": item["answer"],
+                                       "selected_option": item["selected_option"]}})
+        return adapted
+
+
+class ExamQuestionAdapter:
+    """Use explicit question text, or locate its label in saved exam context.
+
+    This deliberately does not pretend a model-derived label is a verified
+    question inventory. An ambiguous/missing question must be flagged by the
+    grading strategy; absent solver answers are never silently added as zeros.
+    """
+
+    def adapt(self, source: object, answer: dict, material: dict) -> dict:
+        context = source.get("exam_markdown") if isinstance(source, dict) else None
+        if (not bounded_text(context, MAX_CONTEXT_BYTES)
+                or len(context.encode("utf-8")) > MAX_CONTEXT_BYTES):
+            raise HarnessError("The saved exam context is missing or too large.")
+        question = material["question"]
+        if not question.strip():
+            question = ("Assess only the question labelled " + answer["label"]
+                        + " (answer ID " + answer["question_id"] + ") in the exam context. "
+                        "If that question cannot be identified unambiguously, report it as unassessable.")
+        return {"question": question, "context": context}
+
+
+def build_cases(run: object, materials: object, *, answer_adapter: AnswerAdapter | None = None,
+                question_adapter: QuestionAdapter | None = None) -> list[dict]:
+    """Assemble selected cases via adapters, then validate the shared contract."""
+    selected = validate_materials(materials)
+    answers = (answer_adapter or StructuredAnswerAdapter()).adapt(run)
+    if not isinstance(answers, list) or not 1 <= len(answers) <= MAX_ITEMS:
+        raise HarnessError("Answer adapter returned an invalid inventory.")
+    inventory = {}
+    for item in answers:
+        if (not isinstance(item, dict) or set(item) != {"question_id", "label", "answer"}
+                or not valid_question_id(item["question_id"])
+                or item["question_id"] in inventory or not bounded_text(item["label"], 200)):
+            raise HarnessError("Answer adapter returned invalid or duplicate identities.")
+        inventory[item["question_id"]] = item
+    adapter = question_adapter or ExamQuestionAdapter()
+    cases = []
+    for material in selected:
+        answer = inventory.get(material["answer_id"])
+        if answer is None:
+            raise HarnessError("Grading material refers to an unknown answer.")
+        question = adapter.adapt(run, answer, material)
+        if not isinstance(question, dict) or set(question) != {"question", "context"}:
+            raise HarnessError("Question adapter returned an invalid question.")
+        cases.append(validate_case({"question_id": answer["question_id"],
+                                    "question": question["question"], "context": question["context"],
+                                    "answer": answer["answer"], "rubric": material["rubric"],
+                                    "reference_solution": material["reference_solution"]}))
+    return cases

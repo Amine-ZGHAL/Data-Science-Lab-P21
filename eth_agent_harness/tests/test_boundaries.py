@@ -175,12 +175,38 @@ class BoundaryTests(unittest.TestCase):
 
     def test_baseline_experiment_rejects_invalid_budgets_without_calling_or_writing(self):
         client = RecordingClient()
-        for budget in (True, False, 0, -1, 511, 512.5, "65536", None):
+        for budget in (True, False, 0, -1, 511, 512.5, "65536"):
             with self.subTest(budget=budget):
                 with self.assertRaises(HarnessError):
                     run_experiment(client, self.questions(), self.results / "unused", ["baseline"], budget)
                 with self.assertRaises(HarnessError):
                     solve(client, self.questions()[0], "baseline", budget)
+        self.assertFalse(client.calls)
+        self.assertFalse((self.results / "unused").exists())
+
+    def test_default_baseline_omits_cap_and_null_budgets_survive_reload(self):
+        client = RecordingClient()
+        with patch("eth_harness.__main__.load_env", side_effect=AssertionError("No credentials")):
+            direct = solve(client, self.questions()[0], "baseline")
+            output = self.results / "uncapped-baseline"
+            run_experiment(client, self.questions(), output, ["baseline"], kind="synthetic_offline")
+        self.assertEqual(direct["status"], "ok")
+        self.assertIsNone(direct["trace"][0]["max_tokens"])
+        manifest, records = load_run(output)
+        for field in ("total_output_token_budget", "harness_plan_budget", "harness_final_budget"):
+            self.assertIsNone(manifest[field])
+        self.assertEqual(records[0]["status"], "ok")
+        self.assertIsNone(records[0]["trace"][0]["max_tokens"])
+        self.assertEqual(len(client.calls), 2)
+        self.assertTrue(all(call["max_tokens"] is None for call in client.calls))
+
+    def test_placeholder_harness_requires_explicit_budget_without_calls_or_files(self):
+        client = RecordingClient()
+        with self.assertRaisesRegex(HarnessError, "placeholder harness.*explicit"):
+            solve(client, self.questions()[0], "harness")
+        for modes in (["harness"], ["baseline", "harness"]):
+            with self.subTest(modes=modes), self.assertRaisesRegex(HarnessError, "placeholder harness.*explicit"):
+                run_experiment(client, self.questions(), self.results / "unused", modes)
         self.assertFalse(client.calls)
         self.assertFalse((self.results / "unused").exists())
 

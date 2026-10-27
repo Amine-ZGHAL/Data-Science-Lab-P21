@@ -26,7 +26,7 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MACOS_CA_FILE = "/etc/ssl/cert.pem"
 DEFAULT_CONNECT_TIMEOUT = 30
-DEFAULT_RESPONSE_TIMEOUT = 600
+DEFAULT_RESPONSE_TIMEOUT = 3600
 
 
 class ClientError(ValueError):
@@ -51,8 +51,8 @@ class EmptyAnswerError(ClientError):
         self.reasoning_present = reasoning_present
         self.reasoning_tokens = reasoning_tokens
         if finish_reason == "length":
-            message = ("The model exhausted its output budget before returning a final answer. "
-                       "Try a higher output budget. No retry was attempted.")
+            message = ("The model reached an output limit before returning a final answer. "
+                       "The service's output and context limits still apply. No retry was attempted.")
         elif reasoning_present:
             message = ("The model returned reasoning without a final answer. "
                        "No retry was attempted.")
@@ -287,10 +287,10 @@ class SwissClient:
             names.append(name)
         return sorted(set(names))
 
-    def complete(self, messages: list[dict], max_tokens: int) -> Completion:
-        """Make exactly one non-streamed request; report truncation to the caller."""
-        if type(max_tokens) is not int or max_tokens < 1:
-            raise ClientError("max_tokens must be a positive integer.")
+    def complete(self, messages: list[dict], max_tokens: int | None = None) -> Completion:
+        """One request; None omits the app cap and uses the service's defaults."""
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+            raise ClientError("max_tokens must be a positive integer or omitted.")
         if not isinstance(messages, list) or not messages:
             raise ClientError("Provide a nonempty list of messages.")
         for message in messages:
@@ -323,10 +323,11 @@ class SwissClient:
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
-            "max_tokens": max_tokens,
             "stream": False,
             "n": 1,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         # GLM-5.3's documented serving option is opt-in. Other models retain
         # their existing request shape and the provider controls any default.
         if self.reasoning_effort is not None:

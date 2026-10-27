@@ -74,13 +74,14 @@ def parse_prediction(content: str) -> dict:
     return value
 
 
-def solve(client, question: dict, mode: str, budget: int = 4096) -> dict:
-    if mode not in {"baseline", "harness"} or type(budget) is not int or budget < 512:
-        raise HarnessError("Select a valid mode and an integer output-token budget of at least 512.")
+def solve(client, question: dict, mode: str, budget: int | None = None) -> dict:
+    if (mode not in {"baseline", "harness"}
+            or (budget is not None and (type(budget) is not int or budget < 512))):
+        raise HarnessError("Select a valid mode; an optional output-token budget must be an integer of at least 512.")
     # Preserve the deferred prototype's original limits; active baseline runs
     # let the selected provider and model enforce their own output ceiling.
-    if mode == "harness" and budget > 32768:
-        raise HarnessError("The placeholder harness output-token budget must be 512..32768.")
+    if mode == "harness" and (budget is None or budget > 32768):
+        raise HarnessError("The placeholder harness requires an explicit output-token budget of 512..32768.")
     started = time.monotonic()
     record = {"id": question["id"], "mode": mode, "split": question.get("split", "dev"),
               "question_sha256": question["_sha256"], "status": "failed", "prediction": None,

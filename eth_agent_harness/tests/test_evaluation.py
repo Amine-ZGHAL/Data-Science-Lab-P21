@@ -82,6 +82,23 @@ class RubricTests(unittest.TestCase):
         self.assertEqual(len(result["scores"]), 2)
         self.assertEqual(result["usage"]["input_tokens"], 0)
 
+    def test_default_has_no_output_token_limit_and_explicit_budget_is_optional(self):
+        client = FakeGrader(self.response)
+        grade_rubric(client, self.question, self.prediction, self.reference)
+        self.assertIsNone(client.calls[0][1])
+        for budget in (1, 4096, 65536, 1_000_001):
+            client = FakeGrader(self.response)
+            grade_rubric(client, self.question, self.prediction, self.reference, max_tokens=budget)
+            with self.subTest(budget=budget):
+                self.assertEqual(client.calls[0][1], budget)
+
+    def test_invalid_explicit_budget_rejected_before_api(self):
+        for budget in (0, -1, True, 3.5, "4096"):
+            client = FakeGrader(self.response)
+            with self.subTest(budget=budget), self.assertRaises(HarnessError):
+                grade_rubric(client, self.question, self.prediction, self.reference, max_tokens=budget)
+            self.assertEqual(client.calls, [])
+
     def test_invalid_criterion_outputs_abort(self):
         variants = []
         for points in [-1, 3.01, True, math.inf, math.nan, "1"]:

@@ -77,7 +77,8 @@ def parser():
     run.add_argument("--mode", choices=("baseline", "harness", "both"), default="baseline",
                      help="baseline (default); harness and both are disabled placeholders")
     run.add_argument("--model")
-    run.add_argument("--budget", type=int, default=4096)
+    run.add_argument("--budget", type=int, default=None,
+                     help="Optional output-token cap (at least 512); default: provider/model limits only")
     run.add_argument("--temperature", type=float, default=0.0)
     run.add_argument("--split", choices=("dev", "test", "all"), default="dev")
     run.add_argument("--limit", type=int)
@@ -88,7 +89,8 @@ def parser():
     grade.add_argument("--method", choices=("numeric", "rubric"), default="numeric")
     grade.add_argument("--questions", type=Path)
     grade.add_argument("--grader-model")
-    grade.add_argument("--grader-budget", type=int, default=4096)
+    grade.add_argument("--grader-budget", type=int, default=None,
+                       help="Optional grader output-token cap (at least 512); default: provider/model limits only")
     grade.add_argument("--name", default="evaluation")
     grade.add_argument("--vision", action="store_true", help="Confirm selected grader supports image inputs")
     return p
@@ -128,6 +130,8 @@ def dispatch(args, root=ROOT):
         # Reject placeholder modes before reading inputs or credentials.
         if args.mode != "baseline":
             raise HarnessError(HARNESS_PLACEHOLDER_MESSAGE)
+        if args.budget is not None and (type(args.budget) is not int or args.budget < 512):
+            raise HarnessError("An optional output-token budget must be an integer of at least 512.")
         if not valid_id(args.name):
             raise HarnessError("Use a short alphanumeric run name.")
         if args.limit is not None and args.limit < 1:
@@ -145,11 +149,11 @@ def dispatch(args, root=ROOT):
         run_experiment(client, questions, output, ["baseline"], args.budget)
         print("Run saved locally in results/" + args.name + ". Inspect statuses there before grading.")
     elif args.command == "evaluate":
+        if args.grader_budget is not None and (type(args.grader_budget) is not int or args.grader_budget < 512):
+            raise HarnessError("An optional grader output-token budget must be an integer of at least 512.")
         output = confined(args.run, results)
         answers = load_answers(args.answers, private)
         client, questions = None, None
-        if not 512 <= args.grader_budget <= 32768:
-            raise HarnessError("Grader output-token budget must be 512..32768.")
         if args.method == "rubric":
             if not args.questions:
                 raise HarnessError("Rubric grading requires the original --questions file.")

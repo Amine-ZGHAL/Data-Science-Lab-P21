@@ -102,13 +102,13 @@ class SwissClientTests(unittest.TestCase):
     def test_default_inference_wait_is_longer_than_connection_setup(self):
         self.complete()
         self.assertEqual(DEFAULT_CONNECT_TIMEOUT, 30)
-        self.assertEqual(DEFAULT_RESPONSE_TIMEOUT, 600)
+        self.assertEqual(DEFAULT_RESPONSE_TIMEOUT, 3600)
         self.assertEqual(self.factory.call_args.kwargs["timeout"], 30)
         self.connection.connect.assert_called_once_with()
-        self.connection.sock.settimeout.assert_called_once_with(600)
+        self.connection.sock.settimeout.assert_called_once_with(3600)
         events = self.connection.mock_calls
-        self.assertLess(events.index(call.connect()), events.index(call.sock.settimeout(600)))
-        self.assertLess(events.index(call.sock.settimeout(600)),
+        self.assertLess(events.index(call.connect()), events.index(call.sock.settimeout(3600)))
+        self.assertLess(events.index(call.sock.settimeout(3600)),
                         next(i for i, event in enumerate(events) if event[0] == "request"))
 
     def test_output_budget_has_no_app_ceiling_and_is_sent_unchanged_once(self):
@@ -122,10 +122,18 @@ class SwissClientTests(unittest.TestCase):
                 self.connection.request.assert_called_once()
 
     def test_output_budget_requires_positive_integer_before_network(self):
-        for budget in (True, False, 0, -1, 512.5, "65536", None):
+        for budget in (True, False, 0, -1, 512.5, "65536"):
             with self.subTest(budget=budget), self.assertRaisesRegex(ClientError, "positive integer"):
                 self.client.complete([{"role": "user", "content": "Synthetic: 2 + 2?"}], budget)
         self.factory.assert_not_called()
+
+    def test_default_output_budget_is_omitted_from_the_wire_request(self):
+        for options in ({}, {"max_tokens": None}):
+            with self.subTest(options=options):
+                self.client.complete([{"role": "user", "content": "Synthetic: 2 + 2?"}], **options)
+                payload = json.loads(self.connection.request.call_args.kwargs["body"])
+                self.assertNotIn("max_tokens", payload)
+                self.assertNotIn("max_completion_tokens", payload)
 
     def test_explicit_glm_reasoning_effort_is_sent_once(self):
         for effort in ("low", "high", "max"):
@@ -163,13 +171,13 @@ class SwissClientTests(unittest.TestCase):
         self.factory.assert_not_called()
 
     def test_configured_response_timeout_preserves_positional_compatibility(self):
-        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", 0, 900,
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", 0, 1200,
                                   connect_timeout=12)
         self.complete()
-        self.assertEqual(self.client.timeout, 900)
+        self.assertEqual(self.client.timeout, 1200)
         self.assertEqual(self.client.connect_timeout, 12)
         self.assertEqual(self.factory.call_args.kwargs["timeout"], 12)
-        self.connection.sock.settimeout.assert_called_once_with(900)
+        self.connection.sock.settimeout.assert_called_once_with(1200)
 
     def test_connect_timeout_stops_before_credentials_and_never_retries(self):
         self.connection.connect.side_effect = TimeoutError("synthetic-test-key private prompt")
@@ -194,7 +202,7 @@ class SwissClientTests(unittest.TestCase):
                 self.factory.reset_mock()
                 method.side_effect = TimeoutError("synthetic-test-key private prompt")
                 try:
-                    with self.assertRaisesRegex(ClientError, phase + ".*600-second socket limit") as caught:
+                    with self.assertRaisesRegex(ClientError, phase + ".*3600-second socket limit") as caught:
                         self.complete()
                     self.assertNotIn("synthetic-test-key", str(caught.exception))
                     self.assertNotIn("private", str(caught.exception))
@@ -352,13 +360,13 @@ class SwissClientTests(unittest.TestCase):
             "completion_tokens_details": {"reasoning_tokens": 100},
         }
         self.set_response(value)
-        with self.assertRaisesRegex(EmptyAnswerError, "exhausted its output budget") as caught:
+        with self.assertRaisesRegex(EmptyAnswerError, "reached an output limit") as caught:
             self.complete()
         error = caught.exception
         self.assertEqual(error.finish_reason, "length")
         self.assertEqual((error.input_tokens, error.output_tokens, error.reasoning_tokens), (12, 100, 100))
         self.assertTrue(error.reasoning_present)
-        self.assertIn("higher output budget", str(error))
+        self.assertIn("service's output and context limits", str(error))
         self.assertIn("No retry was attempted", str(error))
         self.assertEqual(set(vars(error)), {
             "finish_reason", "input_tokens", "output_tokens", "reasoning_present", "reasoning_tokens",

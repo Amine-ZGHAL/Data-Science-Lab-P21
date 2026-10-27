@@ -2,14 +2,14 @@
 
 Current scope: measure a model's accuracy on D-MAVT exams using a direct baseline.
 No model training is needed. In the browser, the complete extracted exam is sent
-in one model request, with no tools and a default 16,384 output-token ceiling.
-Answers are displayed by problem/subpart and graded manually.
+in one model request, with no tools and no app-set output-token ceiling.
+Answers are displayed by problem/subpart, with manual grading and optional
+model assessment kept separate.
 
-The baseline has no app-imposed maximum output-token budget. Enter the desired
-whole-number budget (at least 512) in Run settings; the default remains 16,384.
-The selected model's service still determines whether that request fits its
-output and context limits. Removing the app cap does not establish a Swiss AI
-maximum or change the response timeout.
+Solver and grader requests omit `max_tokens` by default. The service selects its
+default allowance and still enforces its output and context limits; omitting
+the field does not mean unlimited generation. There are no token-budget controls
+in the UI. Timeouts are configured separately.
 
 **Harness: placeholder. Comparison: placeholder.** The earlier harness prototype
 is retained for later work and reading historical results, but new harness and
@@ -52,7 +52,7 @@ For a real exam:
    equations, reading order, empty-page warnings and any diagram-dependent
    questions against your PDF. It does not remove printed solutions: ensure the
    selected Markdown contains only material the solver is allowed to receive.
-2. Select a model, set the output budget, and start the baseline. The **whole
+2. Select a model and start the baseline. The **whole
    exam is sent once**, with instructions to label each problem and subpart.
    Previous answers, manual grades and notes are never added to the solver
    request. Each new run starts independently and preserves earlier runs.
@@ -60,8 +60,9 @@ For a real exam:
    token usage. Previous outcomes and grades are grouped under their exam.
 4. Grade each part manually as correct, incorrect or partial, with earned and
    maximum points and optional notes. For an MCQ, use its official point scheme;
-   a simple one-point question can receive one or zero. There is no numerical
-   checker or model grader in this UI.
+   a simple one-point question can receive one or zero. For grading assistance,
+   open **Model assessment** as described below. There is no numerical checker
+   in the UI.
 5. Check coverage against the exam. The model may omit or merge subparts. Add
    missing parts and assign their grades before finalizing. Save draft grades
    while working; an exam score is final only after every listed part has been
@@ -70,19 +71,70 @@ For a real exam:
 
 Manual grades and notes stay local and are versioned; saving a revision preserves
 earlier grading versions. Ungraded work is not a completed accuracy result.
-Numerical and rubric evaluation remain available only in the legacy CLI workflow
-described below. Harness development and comparisons remain placeholders.
+The legacy CLI also retains its numerical and rubric evaluation commands.
+Harness development and comparisons remain placeholders.
 
 Starting or browsing the UI makes no Swiss AI request and does not read credentials.
-Live requests happen only when you start a baseline run or load the model list.
+Live requests happen only when you start a baseline run, explicitly start/retry
+model assessment, or load the model list.
 Enter API keys only in your local `.env`, never in the browser interface. Extracted
-exam text is sent to Swiss AI only when you explicitly start its run. Answers,
-manual grades and notes are stored in ignored local results.
+exam text is sent to Swiss AI only for those explicit solve/assessment actions.
+Assessment requests also include the selected answer and its supplied reference
+materials. Solver requests never include those materials or grading feedback.
+Answers, assessments, manual grades and notes stay in ignored local results.
 
-Whole-exam requests wait up to 600 seconds of socket inactivity for a response
-by default. Connection establishment and model listing have separate 30-second
-limits. To override the response wait, set `SWISSAI_TIMEOUT_SECONDS` locally
-(greater than 0, at most 3600); existing configurations use 600 when omitted.
+## Model assessment
+
+On a saved run with structured answers, expand **Model assessment**, select the
+parts to assess, and choose a grader model. Leaving its model field blank uses
+the local `SWISSAI_GRADER_MODEL` setting. Add optional question text to clarify
+which part to assess; otherwise the saved exam text and problem label are used.
+Question text supplements the full exam context, so shared data remains available.
+
+| Supplied material | Assessment |
+| --- | --- |
+| Rubric, with or without a solution | Proposed points and evidence for each criterion. |
+| Solution only | Qualitative verdict and reasoning; no invented points. |
+| Neither | Generate an independent reference without the candidate answer, then compare against it. Always requires review. |
+
+The grader uses Swiss AI only. Each selected part makes one request, or two when
+generating an independent reference. Neither request has an app-set output-token
+cap; the service's defaults and limits apply. Generated references and all
+assessments are provisional; missing diagrams or ambiguous questions require
+human review. Material reuse requires the same saved exam hash, answer ID and
+problem/subpart labels;
+check labels before assessing a different solver's output.
+
+History records the model, prompt version, frozen input and per-part
+results separately from solver runs and manual grades. A failed assessment has
+no score. **Retry failed / unfinished** creates a new history entry and reuses
+successful results; an already generated reference is reused if only its
+comparison failed. No automatic retries occur. Saved progress can be retried
+after a server interruption. Proposals never finalize an exam score.
+New UI runs and retries record `budget: null`; older records retain their original
+budgets. Retrying an older assessment removes its cap for newly requested parts
+while keeping the parent record and completed results unchanged.
+**Use proposed marks** copies rubric marks into an unsaved manual draft while
+preserving notes; review the marks and exam coverage before saving/finalizing.
+
+Code boundaries are deliberately small:
+
+- `grading_adapters.py`: converts question sources and labelled solver answers
+  into a common case; replace adapters when either input format changes.
+- `grading_contracts.py`: validates cases, supporting materials and results.
+- `grading_pipeline.py` / `grading_strategies.py`: grading modes, prompts,
+  response validation and usage tracking; no files or credential loading.
+- `assessment_store.py`: checkpoints and versioned history under
+  `results/assessments/`, independent of manual marks in `results/exams/`.
+- `ui_server.py` and `web/`: local actions and display. The offline demo disables
+  live assessment; tests use invented cases and fake model responses.
+
+Whole-exam requests wait up to 3600 seconds (one hour) of socket inactivity for
+a response by default. Connection establishment and model listing have separate
+30-second limits. An existing `SWISSAI_TIMEOUT_SECONDS` setting in `.env` overrides
+the default; set it to `3600` locally for one hour, then restart the UI server.
+Accepted values are greater than 0 and at most 3600 seconds; when omitted, the
+default is 3600 seconds.
 Timeouts distinguish a connection failure from waiting for an answer. Requests
 are never automatically retried; a timeout does not prove the provider stopped
 processing the exam.
@@ -91,8 +143,8 @@ For GLM-5.3, Run settings also offers explicit `low`, `high` or `max` reasoning
 effort. Provider default omits that parameter and preserves the existing
 baseline. The [official model card](https://huggingface.co/zai-org/GLM-5.3#note)
 says GLM-5.3 defaults to `max`; it has no non-thinking mode. Reasoning can use
-the output-token budget before a final answer is produced. To investigate an
-empty answer, try `low` effort or a larger output budget, and record the change
+the service's output allowance before a final answer is produced. To investigate
+an empty answer, try `low` effort and record the change
 when comparing accuracy. Each run saves the selected effort in its history.
 Other models must keep provider default for this control.
 
@@ -134,8 +186,10 @@ say nothing about model quality. Use `--name offline-demo-2` to repeat it.
 
 The existing CLI still accepts structured JSONL problems and supports its
 numerical/rubric grading commands. It is separate from the browser's extracted
-exam catalog and manual grading workflow. CLI problem runs retain their default
-4,096 output-token ceiling.
+exam catalog and manual grading workflow. CLI solver and grader requests also
+default to no app-set output-token cap. The optional `--budget` and
+`--grader-budget` flags remain available only for explicitly capped experiments;
+omit them for the service default. Historical capped runs remain readable.
 
 1. Edit `.env` locally with your Swiss AI key. Never paste it into a chat.
 2. Run `uv run --locked --no-env-file python -m eth_harness models` to list exact model IDs, then set

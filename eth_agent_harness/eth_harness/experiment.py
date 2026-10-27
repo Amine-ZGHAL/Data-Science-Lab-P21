@@ -20,22 +20,24 @@ def code_digest() -> str:
 
 
 def run_experiment(client, questions: list[dict], output: Path, modes: list[str],
-                   budget: int, kind: str = "live_swissai") -> dict:
+                   budget: int | None = None, kind: str = "live_swissai") -> dict:
     if not questions or not modes or len(set(modes)) != len(modes) or set(modes) - {"baseline", "harness"}:
         raise HarnessError("Select questions and valid, distinct experiment modes.")
     if len({q["id"] for q in questions}) != len(questions):
         raise HarnessError("Duplicate question identifiers.")
     if any(not valid_id(q["id"]) for q in questions):
         raise HarnessError("Invalid question identifier.")
-    if type(budget) is not int or budget < 512:
-        raise HarnessError("Output-token budget must be an integer of at least 512.")
-    if "harness" in modes and budget > 32768:
-        raise HarnessError("The placeholder harness output-token budget must be 512..32768.")
+    if budget is not None and (type(budget) is not int or budget < 512):
+        raise HarnessError("An optional output-token budget must be an integer of at least 512.")
+    if "harness" in modes and (budget is None or budget > 32768):
+        raise HarnessError("The placeholder harness requires an explicit output-token budget of 512..32768.")
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     manifest = {"schema_version": 1, "kind": kind, "created_at": datetime.now(timezone.utc).isoformat(),
                 "solver_model": client.model, "temperature": client.temperature, "modes": modes,
-                "total_output_token_budget": budget, "harness_plan_budget": budget * 3 // 8,
-                "harness_final_budget": budget - budget * 3 // 8, "python": platform.python_version(),
+                "total_output_token_budget": budget,
+                "harness_plan_budget": budget * 3 // 8 if budget is not None else None,
+                "harness_final_budget": budget - budget * 3 // 8 if budget is not None else None,
+                "python": platform.python_version(),
                 "code_sha256": code_digest(), "records": [],
                 "questions": [{"id": q["id"], "sha256": q["_sha256"], "split": q.get("split", "dev")} for q in questions]}
     manifest["dataset_sha256"] = digest(manifest["questions"])
@@ -86,9 +88,11 @@ def load_run(directory: Path) -> tuple[dict, list[dict]]:
 
 
 def evaluate_run(directory: Path, answers: dict, method: str, *, questions=None, client=None,
-                 grader_budget=4096, evaluation_name="evaluation") -> Path:
+                 grader_budget: int | None = None, evaluation_name="evaluation") -> Path:
     from .evaluation import grade_numeric, grade_rubric, summarize
 
+    if grader_budget is not None and (type(grader_budget) is not int or grader_budget < 512):
+        raise HarnessError("An optional grader output-token budget must be an integer of at least 512.")
     manifest, records = load_run(directory)
     if not valid_id(evaluation_name):
         raise HarnessError("Use a short alphanumeric evaluation name.")
@@ -127,6 +131,7 @@ def evaluate_run(directory: Path, answers: dict, method: str, *, questions=None,
         write_new(output / f"{record['mode']}--{record['id']}.json", grade)
         grades.append(grade)
     report = {"kind": manifest["kind"], "method": method, "solver_model": manifest["solver_model"],
+              "solver_output_token_budget": manifest.get("total_output_token_budget"),
               "grader_model": client.model if method == "rubric" else None,
               "grader_output_token_budget": grader_budget if method == "rubric" else None,
               "created_at": datetime.now(timezone.utc).isoformat(), "code_sha256": code_digest(),
@@ -146,8 +151,16 @@ def write_report_markdown(path: Path, report: dict) -> None:
     lines = ["# Local experiment comparison", ""]
     if report["kind"] == "synthetic_offline":
         lines += ["**SCRIPTED OFFLINE FIXTURE — these numbers are not model performance.**", ""]
+    if "solver_output_token_budget" not in report:
+        budget_note = "Output-token ceilings are recorded in the original run manifest."
+    elif report["solver_output_token_budget"] is None:
+        budget_note = "No application output-token cap was requested for the solver. Provider and model limits still apply."
+    elif {"baseline", "harness"} <= set(report["summary"]["modes"]):
+        budget_note = "Both modes have the same total output-token ceiling. Input tokens, calls and runtime differ."
+    else:
+        budget_note = f"Solver output-token ceiling: {report['solver_output_token_budget']}."
     lines += [f"Grading: {report['method']}. Solver: `{report['solver_model']}`.", "",
-              "Both modes have the same total output-token ceiling. Input tokens, calls and runtime differ.", "",
+              budget_note, "",
               "| Mode | Questions | Score (%) | Failures | Review flags | Input tokens | Output tokens | Seconds |",
               "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for mode, result in report["summary"]["modes"].items():
@@ -160,7 +173,7 @@ def write_report_markdown(path: Path, report: dict) -> None:
                   f"Wins / ties / losses: {paired['wins']} / {paired['ties']} / {paired['losses']}."]
     lines += ["", "Failures remain in the denominator with zero credit. Unknown token usage is shown as None.",
               "Numeric scores measure one final value and exact requested unit; rubric scores are provisional.",
-              "Inspect local grade files and manually audit both modes. Review flags are not calibrated confidence.",
+              "Inspect local grade files and manually audit each mode. Review flags are not calibrated confidence.",
               "See report.json for separate development/test results, point-weighted scores and grader usage.",
               "Use held-out questions and repeated runs before drawing conclusions. Never tune on test answers.",
               "Keep this report and all results private.", ""]

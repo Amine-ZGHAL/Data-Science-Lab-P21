@@ -198,7 +198,8 @@ def _validate_record(record, run_id: str) -> None:
             or not isinstance(record["created_at"], str) or not record["created_at"]
             or not isinstance(record["model"], str) or not record["model"].strip()
             or len(record["model"]) > 512
-            or type(record["budget"]) is not int or record["budget"] < 512
+            or (record["budget"] is not None and
+                (type(record["budget"]) is not int or record["budget"] < 512))
             or record["status"] not in ("running", "ok", "invalid_output", "truncated", "failed")
             or (record["error"] is not None and not isinstance(record["error"], str))
             or not isinstance(record["raw_response"], str)
@@ -408,9 +409,9 @@ class ExamStore:
             raise HarnessError("This saved exam run is missing, incomplete or damaged.") from None
         return record
 
-    def run_exam(self, exam_id: str, client, budget: int, progress=None) -> str:
-        if type(budget) is not int or budget < 512:
-            raise HarnessError("The output-token budget must be an integer of at least 512.")
+    def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None) -> str:
+        if budget is not None and (type(budget) is not int or budget < 512):
+            raise HarnessError("An optional output-token budget must be an integer of at least 512.")
         exam = self.exam(exam_id)
         if not exam["available"]:
             raise HarnessError("Restore the extracted exam output before starting a new run.")

@@ -7,6 +7,8 @@
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
     busy: false, demoOnly: true, loading: true, viewVersion: 0,
     job: null, timer: null, partSequence: 0, loadingModels: false, leaveResolve: null,
+    assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
+    assessmentVersion: 0, pendingMaterials: null,
   };
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -50,7 +52,7 @@
   }
   async function canLeave() {
     if (state.saving) return false;
-    if (!state.dirty) return true;
+    if (!state.dirty && !state.materialsDirty) return true;
     if (state.leaveResolve) return false;
     $("unsaved-dialog").showModal();
     return new Promise((resolve) => { state.leaveResolve = resolve; });
@@ -66,7 +68,7 @@
   }
   function syncControls() {
     $("run-button").disabled = state.loading || state.busy || state.saving || state.demoOnly || !state.exam || state.exam.available === false;
-    $("run-button").textContent = state.busy ? "Baseline running…" : "Run baseline ↗";
+    $("run-button").textContent = state.busy ? "Request in progress…" : "Run baseline ↗";
     $("load-models").disabled = state.demoOnly || state.busy || state.loadingModels;
     $("demo-button").disabled = state.busy || state.loading || state.saving;
     $("refresh-exams").disabled = state.loading;
@@ -75,7 +77,7 @@
     $("finalize-grading").disabled = !state.run || state.saving || !state.draft.length;
     $("connection-label").textContent = state.loading ? "Connecting locally…" : state.demoOnly ? "Local · Demo mode" : "Local · Swiss AI";
     $("demo-notice").hidden = !state.demoOnly || state.loading;
-    $("budget-button").textContent = `${Number($("token-budget").value).toLocaleString()} output tokens`;
+    syncAssessmentControls();
   }
   function renderExams() {
     const list = $("exam-list"); list.replaceChildren();
@@ -156,6 +158,217 @@
     const problem = item.problem ? `Problem ${item.problem}` : "Unlabelled problem";
     return item.subproblem ? `${problem} · ${item.subproblem}` : problem;
   }
+  function assessmentAllowed() {
+    return !!state.run && ["ok", "truncated"].includes(state.run.status) && !!state.run.answers?.length;
+  }
+  function syncAssessmentControls() {
+    const disabled = state.demoOnly || state.busy || state.saving || state.assessmentLoading || !assessmentAllowed();
+    $("assessment-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
+    $("assess-answers").disabled = disabled || !state.materials.some((item) => item.selected);
+    $("refresh-assessments").disabled = !state.run || state.assessmentLoading;
+    $("assessment-history").querySelectorAll("button[data-action]").forEach((node) => {
+      node.disabled = state.saving || state.busy || (node.dataset.action === "retry" && disabled);
+    });
+    $("assessment-availability").textContent = state.demoOnly ? "Live model assessments are disabled in synthetic demo mode. Manual grading remains available."
+      : !assessmentAllowed() ? "Choose a completed or truncated baseline run with structured answers to assess it."
+      : state.assessmentLoading ? "Loading saved assessment materials…"
+      : state.busy ? "Another model request is in progress."
+      : "Only the answers listed below are assessed. Check for omitted questions separately before finalizing your exam score.";
+    $("assessment-material-status").textContent = state.materialsDirty ? "Unsaved materials · saved when you start an assessment" : "Materials are saved when you start an assessment.";
+  }
+  function assessmentMode(item) {
+    return item.rubric.length ? "Rubric · proposed marks" : item.reference_solution.trim() ? "Solution · qualitative review" : "No reference · provisional assessment";
+  }
+  function materialChanged() {
+    state.materialsDirty = true; state.pendingMaterials = null; errorAt("assessment-error"); syncAssessmentControls();
+  }
+  function resetAssessments() {
+    state.assessmentVersion++; state.assessments = []; state.materials = []; state.materialsDirty = false; state.assessmentLoading = false; state.pendingMaterials = null;
+    errorAt("assessment-error"); $("assessment-panel").open = false;
+    $("assessment-warnings").textContent = ""; $("assessment-warnings").hidden = true;
+  }
+  function useMaterials(saved = []) {
+    const byId = new Map(saved.map((item) => [item.answer_id, item]));
+    state.materials = (state.run?.answers || []).map((answer) => {
+      const previous = byId.get(answer.id);
+      return {
+        answer_id: answer.id, selected: true,
+        question: previous?.question || "", reference_solution: previous?.reference_solution || "",
+        rubric: (previous?.rubric || []).map((criterion) => ({id: criterion.id, description: criterion.description, max_points: criterion.max_points})),
+      };
+    });
+    renderMaterials();
+  }
+  function materialText(labelText, value, placeholder, onChange) {
+    const label = element("label", "assessment-text-label", labelText);
+    const input = element("textarea"); input.rows = 3; input.value = value; input.placeholder = placeholder;
+    input.addEventListener("input", () => { onChange(input.value); materialChanged(); }); label.append(input);
+    return label;
+  }
+  function renderMaterials() {
+    const container = $("assessment-materials"); container.replaceChildren();
+    const answers = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
+    if (!state.materials.length) container.append(element("p", "field-hint", "No structured answers are available for model assessment."));
+    state.materials.forEach((item) => {
+      const answer = answers.get(item.answer_id) || {};
+      const card = element("div", "assessment-material");
+      const select = element("label", "check-label assessment-part-select");
+      const checkbox = element("input"); checkbox.type = "checkbox"; checkbox.checked = item.selected;
+      checkbox.addEventListener("change", () => { item.selected = checkbox.checked; syncAssessmentControls(); });
+      select.append(checkbox, element("strong", "", partLabel(answer))); card.append(select);
+      const details = element("details", "assessment-material-details");
+      const summary = element("summary", "", assessmentMode(item)); details.append(summary);
+      const body = element("div", "assessment-material-body");
+      body.append(materialText("Question and relevant context (optional)", item.question, "Leave blank to use the original exam text and this answer’s problem label.", (value) => { item.question = value; }));
+      body.append(element("p", "field-hint", "Include any shared instructions or data this answer needs. Diagrams must be available as text, or the assessment may require review."));
+      body.append(materialText("Reference solution (optional)", item.reference_solution, "An existing solution for this problem or subpart", (value) => { item.reference_solution = value; summary.textContent = assessmentMode(item); }));
+      const rubricHeading = element("div", "assessment-material-heading"); rubricHeading.append(element("h4", "", "Rubric (optional)"));
+      const add = element("button", "text-button", "＋ Add criterion"); add.type = "button"; rubricHeading.append(add); body.append(rubricHeading);
+      const criteria = element("div", "assessment-criteria"); body.append(criteria);
+      function renderCriteria() {
+        criteria.replaceChildren();
+        if (!item.rubric.length) criteria.append(element("p", "field-hint", "Add criteria with maximum marks to receive a points proposal. Without a rubric, the grader provides a qualitative assessment."));
+        item.rubric.forEach((criterion) => {
+          const row = element("div", "assessment-criterion");
+          const description = materialText("Criterion", criterion.description, "What earns these points?", (value) => { criterion.description = value; });
+          description.querySelector("textarea").rows = 2;
+          const points = inputField("Maximum points", criterion.max_points, "number", (value) => { criterion.max_points = value === "" ? null : Number(value); materialChanged(); });
+          points.input.min = "0.000001"; points.input.max = "1000"; points.input.step = "any";
+          const remove = element("button", "text-button", "Remove"); remove.type = "button";
+          remove.setAttribute("aria-label", `Remove rubric criterion ${criterion.id}`);
+          remove.addEventListener("click", () => {
+            item.rubric = item.rubric.filter((entry) => entry.id !== criterion.id); renderCriteria(); summary.textContent = assessmentMode(item); materialChanged();
+          });
+          row.append(description, points.label, remove); criteria.append(row);
+        });
+        syncAssessmentControls();
+      }
+      add.addEventListener("click", () => {
+        const used = new Set(item.rubric.map((criterion) => criterion.id)); let number = 1;
+        while (used.has(`criterion-${number}`)) number++;
+        item.rubric.push({id: `criterion-${number}`, description: "", max_points: 1});
+        renderCriteria(); summary.textContent = assessmentMode(item); materialChanged();
+        criteria.lastElementChild?.querySelector("textarea")?.focus();
+      });
+      renderCriteria(); details.append(body); card.append(details); container.append(card);
+    });
+    syncAssessmentControls();
+  }
+  function resultMode(mode) {
+    return {rubric: "Rubric assessment", solution: "Solution-based review", reference_free: "Provisional assessment", "reference-free": "Provisional assessment"}[mode] || "Model assessment";
+  }
+  function materialSnapshot(materials) {
+    return JSON.stringify(materials.map((item) => ({
+      answer_id: item.answer_id, question: item.question || "", reference_solution: item.reference_solution || "",
+      rubric: (item.rubric || []).map((criterion) => ({id: criterion.id, description: criterion.description, max_points: criterion.max_points})),
+    })).sort((a, b) => a.answer_id.localeCompare(b.answer_id)));
+  }
+  function canUseMarks(result) {
+    return result.mode === "rubric" && result.status !== "failed" && Number.isFinite(result.points) && Number.isFinite(result.max_points)
+      && result.max_points > 0 && result.max_points <= 10000 && result.points >= 0 && result.points <= result.max_points
+      && state.draft.some((item) => item.id === result.question_id);
+  }
+  function renderAssessmentHistory() {
+    const container = $("assessment-history"); container.replaceChildren();
+    const answers = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
+    if (!state.assessments.length) container.append(element("p", "empty-history", "No model assessments for this run yet. Your manual grades remain independent."));
+    state.assessments.forEach((assessment, index) => {
+      const entry = element("details", "assessment-record"); entry.open = index === 0;
+      const summary = element("summary");
+      const title = element("span", "assessment-record-title");
+      title.append(element("strong", "", assessment.model || "Configured grader"), element("small", "", `${datetime(assessment.created_at)}${assessment.parent_id ? " · retry of failed answers" : ""}`));
+      const status = {running: "Running", complete: "Complete", partial: "Partially complete", failed: "Failed"}[assessment.status] || "Saved";
+      summary.append(title, element("span", `tag${assessment.status === "failed" || assessment.status === "partial" ? " failed" : ""}`, status)); entry.append(summary);
+      const body = element("div", "assessment-record-body");
+      if (assessment.summary) body.append(element("p", "field-hint", `${assessment.summary.completed || 0} of ${assessment.summary.total || 0} answers assessed · ${assessment.summary.failed || 0} failed. These assessments do not finalize the exam score.`));
+      (assessment.results || []).forEach((result) => {
+        const answer = answers.get(result.question_id);
+        const card = element("section", "assessment-result");
+        const heading = element("div", "assessment-result-heading");
+        heading.append(element("h4", "", answer ? partLabel(answer) : result.question_id), element("span", "assessment-mode", resultMode(result.mode))); card.append(heading);
+        const failed = result.status === "failed";
+        const verdict = result.verdict ? String(result.verdict).replaceAll("_", " ") : failed ? "Assessment failed" : "Review required";
+        card.append(element("strong", failed ? "assessment-verdict failed" : "assessment-verdict", verdict));
+        if (result.reason) card.append(element("p", "assessment-reason", result.reason));
+        if (result.review_required || result.review_reason) card.append(element("p", "assessment-review-note", result.review_reason || "Review this assessment before accepting any proposed marks."));
+        if (result.mode === "rubric" && Number.isFinite(result.points) && Number.isFinite(result.max_points) && !failed) {
+          card.append(element("p", "assessment-score", `Proposed marks: ${quantity(result.points)} / ${quantity(result.max_points)}`));
+        }
+        if (result.scores?.length) {
+          const criteria = new Map((assessment.materials || []).find((item) => item.answer_id === result.question_id)?.rubric?.map((criterion) => [criterion.id, criterion]) || []);
+          const scores = element("ul", "assessment-score-list");
+          result.scores.forEach((score) => {
+            const criterion = criteria.get(score.criterion_id);
+            const line = element("li");
+            line.append(element("strong", "", `${criterion?.description || score.criterion_id}: ${quantity(score.points)}${criterion ? ` / ${quantity(criterion.max_points)}` : ""}`));
+            if (score.reason) line.append(element("p", "", score.reason)); scores.append(line);
+          }); card.append(scores);
+        }
+        if (typeof result.reference_solution === "string" && result.reference_solution) {
+          const reference = element("details", "assessment-reference");
+          const generated = ["reference_free", "reference-free"].includes(result.mode);
+          const referenceLabel = generated ? `Generated reference${result.reference_reused ? " · reused from the previous assessment" : ""} · provisional, may contain errors` : "Reference used for this assessment";
+          reference.append(element("summary", "", referenceLabel), element("pre", "markdown-source", result.reference_solution)); card.append(reference);
+        }
+        if (canUseMarks(result)) {
+          const use = element("button", "secondary-button", "Use proposed marks"); use.type = "button"; use.dataset.action = "copy";
+          use.title = "Replace this part’s marks in your manual draft. Notes are preserved; nothing is saved or finalized.";
+          use.addEventListener("click", () => {
+            if (state.saving || state.busy) return;
+            const item = state.draft.find((draft) => draft.id === result.question_id);
+            if (!item) return;
+            item.points = result.points; item.max_points = result.max_points; dirty(); renderAnswers();
+            $("save-status").textContent = "Proposed marks copied to your manual draft · review and save to apply";
+          }); card.append(use);
+        }
+        body.append(card);
+      });
+      if (assessment.status === "running" || (assessment.results || []).some((result) => result.status === "failed")) {
+        const retry = element("button", "secondary-button assessment-retry", assessment.status === "running" ? "Retry unfinished answers" : "Retry failed answers"); retry.type = "button"; retry.dataset.action = "retry";
+        retry.addEventListener("click", () => retryAssessment(assessment.id)); body.append(retry);
+        body.append(element("p", "field-hint", "Available when no request is running. Creates a new assessment with the same model and materials; completed results are reused and only failed or unfinished answers are requested again."));
+      }
+      entry.append(body); container.append(entry);
+    });
+    syncAssessmentControls();
+  }
+  async function loadAssessments(prefill = false) {
+    if (!state.run) return;
+    const runId = state.run.id; const version = ++state.assessmentVersion;
+    state.assessmentLoading = true; syncAssessmentControls();
+    try {
+      const data = await api(`/api/exam-assessments/${encodeURIComponent(runId)}`);
+      if (state.run?.id !== runId || version !== state.assessmentVersion) return;
+      state.assessments = data.assessments || [];
+      const pending = state.pendingMaterials;
+      if (pending && pending.run_id === runId && pending.editorSnapshot === JSON.stringify(state.materials)
+        && state.assessments.some((assessment) => !pending.knownIds.has(assessment.id) && assessment.run_id === runId
+          && assessment.budget === pending.budget && (!pending.model || assessment.model === pending.model)
+          && materialSnapshot(assessment.materials || []) === pending.savedSnapshot)) {
+        state.materialsDirty = false; state.pendingMaterials = null;
+      }
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+      $("assessment-warnings").textContent = warnings.join(" "); $("assessment-warnings").hidden = !warnings.length;
+      if (prefill && !state.materialsDirty) useMaterials(data.materials || []);
+      renderAssessmentHistory();
+    } catch (error) {
+      if (state.run?.id === runId && version === state.assessmentVersion) errorAt("assessment-error", error.message);
+    } finally {
+      if (state.run?.id === runId && version === state.assessmentVersion) { state.assessmentLoading = false; syncAssessmentControls(); }
+    }
+  }
+  async function retryAssessment(id) {
+    if (state.busy || state.demoOnly || state.saving || !assessmentAllowed()) return;
+    const runId = state.run.id; const examId = state.exam?.id;
+    state.busy = true; syncControls(); errorAt("assessment-error");
+    try {
+      const result = await api("/api/exam-assess-retry", {assessment_id: id});
+      state.job = {id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment"};
+      $("job-status").hidden = false; $("job-stage").textContent = "Retrying failed assessments…";
+      if (state.run?.id === runId) await loadAssessments();
+      pollJob();
+    } catch (error) { state.busy = false; errorAt("assessment-error", error.message); syncControls(); }
+  }
   function renderAnswers() {
     const list = $("answer-list"); list.replaceChildren();
     const answers = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
@@ -205,7 +418,9 @@
       card.append(grade); list.append(card);
     });
   }
-  function renderRun(run) {
+  function renderRun(run, resetMaterials = false) {
+    const newAssessmentView = resetMaterials || state.run?.id !== run.id;
+    if (newAssessmentView) resetAssessments();
     state.run = run; state.dirty = false;
     state.draft = (run.grading?.items || []).map((item) => ({id: item.id, problem: item.problem || "", subproblem: item.subproblem || "", points: item.points ?? null, max_points: item.max_points, notes: item.notes || ""}));
     $("run-detail").hidden = false;
@@ -240,7 +455,9 @@
       if (grading.summary) row.append(element("small", "", markLabel(grading.summary, grading.finalized)));
       $("grade-history").append(row);
     });
-    renderAnswers(); renderSummary(); renderHistory(); syncControls();
+    renderAnswers(); renderSummary(); renderHistory();
+    if (newAssessmentView) { useMaterials(); renderAssessmentHistory(); loadAssessments(true); }
+    syncControls();
   }
   async function refreshState() {
     const data = await api("/api/state");
@@ -262,7 +479,7 @@
     try {
       const exam = await api(`/api/exams/${encodeURIComponent(id)}`);
       if (version !== state.viewVersion) return;
-      state.exam = exam; state.run = null; state.draft = []; state.dirty = false;
+      state.exam = exam; state.run = null; state.draft = []; state.dirty = false; resetAssessments();
       $("run-detail").hidden = true; $("exam-preview").open = false;
       renderExam(); closeSidebar(); $("main-scroll").scrollTop = 0;
       if (exam.runs?.length) await selectRun(exam.runs[0].id, false);
@@ -274,14 +491,10 @@
     try {
       const run = await api(`/api/exam-runs/${encodeURIComponent(id)}`);
       if (version !== state.viewVersion) return;
-      renderRun(run);
+      renderRun(run, true);
     } catch (error) { if (version === state.viewVersion) errorAt("page-error", error.message); }
   }
   function settingsValid() {
-    const budget = Number($("token-budget").value);
-    if (!Number.isSafeInteger(budget) || budget < 512) {
-      errorAt("settings-error", "Enter a valid whole-number budget of at least 512 output tokens."); return false;
-    }
     if (!["", "low", "high", "max"].includes($("reasoning-effort").value)) {
       errorAt("settings-error", "Choose Provider default, Low, High, or Max reasoning effort."); return false;
     }
@@ -294,6 +507,7 @@
       $("job-status").hidden = false; $("job-stage").textContent = job.stage || "Running whole-exam baseline…";
       if (["complete", "completed", "done", "failed"].includes(job.status)) {
         const requestedExam = state.job.exam_id;
+        const assessmentJob = state.job.kind === "assessment" || job.kind === "assessment" || !!job.assessment_id;
         state.job = null; state.busy = false; $("job-status").hidden = true;
         await refreshState();
         if (job.error) errorAt("page-error", job.error);
@@ -301,7 +515,8 @@
           const examId = state.exam.id;
           const updated = await api(`/api/exams/${encodeURIComponent(examId)}`);
           if (state.exam?.id === examId) { state.exam = updated; renderExam(); }
-          if (job.run_id && !state.dirty && (!requestedExam || requestedExam === state.exam?.id) && state.exam?.runs?.some((run) => run.id === job.run_id)) await selectRun(job.run_id, false);
+          if (job.run_id && !assessmentJob && !state.dirty && !state.materialsDirty && (!requestedExam || requestedExam === state.exam?.id) && state.exam?.runs?.some((run) => run.id === job.run_id)) await selectRun(job.run_id, false);
+          else if (state.run?.id === job.run_id) await loadAssessments();
         } else if (state.demoOnly && state.exams.length) await selectExam(state.exams[0].id);
         syncControls(); return;
       }
@@ -319,12 +534,43 @@
     state.busy = true; syncControls(); errorAt("run-error"); errorAt("page-error");
     try {
       const examId = state.exam.id;
-      const result = await api("/api/exam-run", {exam_id: examId, model: $("solver-model").value.trim(), budget: Number($("token-budget").value), reasoning_effort: $("reasoning-effort").value || null});
-      if (version === state.viewVersion && previousRun) renderRun(previousRun);
+      const result = await api("/api/exam-run", {exam_id: examId, model: $("solver-model").value.trim(), reasoning_effort: $("reasoning-effort").value || null});
+      if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
       state.job = {id: result.job_id, exam_id: examId};
       $("job-status").hidden = false; $("job-stage").textContent = "Sending the whole exam to the baseline…"; pollJob();
     } catch (error) { state.busy = false; errorAt("run-error", error.message); syncControls(); }
   });
+  $("assessment-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!assessmentAllowed() || state.busy || state.demoOnly || state.saving || state.assessmentLoading) return;
+    errorAt("assessment-error");
+    const selected = state.materials.filter((item) => item.selected);
+    if (!selected.length) { errorAt("assessment-error", "Select at least one answer to assess."); return; }
+    for (const item of selected) {
+      if (item.rubric.some((criterion) => !criterion.description.trim() || !Number.isFinite(criterion.max_points) || criterion.max_points <= 0 || criterion.max_points > 1000)) {
+        errorAt("assessment-error", "Each rubric criterion needs a description and maximum points greater than zero and at most 1,000."); return;
+      }
+    }
+    const runId = state.run.id; const examId = state.exam?.id; const version = state.viewVersion;
+    const materials = selected.map((item) => ({answer_id: item.answer_id, question: item.question.trim(), reference_solution: item.reference_solution.trim(), rubric: item.rubric.map((criterion) => ({...criterion, description: criterion.description.trim()}))}));
+    const model = $("grader-model").value.trim();
+    const submitted = {run_id: runId, model, budget: null, editorSnapshot: JSON.stringify(state.materials), savedSnapshot: materialSnapshot(materials), knownIds: new Set(state.assessments.map((assessment) => assessment.id))};
+    state.busy = true; syncControls();
+    try {
+      const result = await api("/api/exam-assess", {run_id: runId, model, materials});
+      // Acceptance does not guarantee persistence. Clear the warning only after
+      // history confirms the submitted materials; unselected edits stay protected.
+      if (version === state.viewVersion && state.run?.id === runId && selected.length === state.materials.length) state.pendingMaterials = submitted;
+      state.job = {id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment"};
+      $("job-status").hidden = false; $("job-stage").textContent = "Assessing selected answers…";
+      if (state.run?.id === runId) await loadAssessments();
+      pollJob(); syncControls();
+    } catch (error) { state.busy = false; errorAt("assessment-error", error.message); syncControls(); }
+  });
+  $("assessment-select-all").addEventListener("click", () => {
+    state.materials.forEach((item) => { item.selected = true; }); renderMaterials();
+  });
+  $("refresh-assessments").addEventListener("click", () => { errorAt("assessment-error"); loadAssessments(); });
   $("grade-form").addEventListener("submit", async (event) => {
     event.preventDefault(); if (!state.run || state.saving) return;
     errorAt("grade-error");
@@ -391,12 +637,12 @@
     state.busy = true; syncControls(); errorAt("page-error");
     try {
       const result = await api("/api/exam-demo", {});
-      if (version === state.viewVersion && previousRun) renderRun(previousRun);
+      if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
       state.job = {id: result.job_id}; pollJob();
     }
     catch (error) { state.busy = false; errorAt("page-error", error.message); syncControls(); }
   });
-  ["settings-button", "budget-button"].forEach((id) => $(id).addEventListener("click", () => $("settings-dialog").showModal()));
+  $("settings-button").addEventListener("click", () => $("settings-dialog").showModal());
   $("close-settings").addEventListener("click", () => { if (settingsValid()) { $("settings-dialog").close(); syncControls(); } });
   $("save-settings").addEventListener("click", () => { if (settingsValid()) { $("settings-dialog").close(); syncControls(); } });
   $("settings-dialog").addEventListener("cancel", (event) => { if (!settingsValid()) event.preventDefault(); else syncControls(); });
@@ -405,6 +651,6 @@
   $("keep-editing").addEventListener("click", () => resolveLeave(false));
   $("discard-changes").addEventListener("click", () => resolveLeave(true));
   $("unsaved-dialog").addEventListener("cancel", (event) => { event.preventDefault(); resolveLeave(false); });
-  window.addEventListener("beforeunload", (event) => { if (state.dirty) { event.preventDefault(); event.returnValue = ""; } });
+  window.addEventListener("beforeunload", (event) => { if (state.dirty || state.materialsDirty) { event.preventDefault(); event.returnValue = ""; } });
   refreshState().catch((error) => { state.loading = false; $("exam-list").replaceChildren(element("p", "empty-small", "The local workspace is unavailable. Refresh to reconnect.")); errorAt("page-error", error.message); syncControls(); });
 })();

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 from datetime import datetime, timezone
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,7 +15,11 @@ import threading
 from urllib.parse import urlsplit
 
 from .client import ClientError, Completion
+from .assessment_store import AssessmentStore, validate_settings
 from .exams import ExamStore
+from .grading_adapters import build_cases
+from .grading_contracts import validate_materials
+from .grading_pipeline import GradingPipeline
 from .experiment import evaluate_run, load_run, run_experiment
 from .solver import HARNESS_PLACEHOLDER_MESSAGE
 from .storage import (HarnessError, confined, load_answers, load_questions, local_area,
@@ -85,6 +90,7 @@ class UIApp:
             self.exam_store = ExamStore(demo_root, output_dir=demo_output)
         else:
             self.exam_store = ExamStore(self.root, output_dir=exam_output)
+        self.assessment_store = AssessmentStore(self.exam_store.root)
 
     def _stage(self, job_id, stage):
         with self._lock:
@@ -155,20 +161,67 @@ class UIApp:
     def exam_run_detail(self, identifier):
         return self.exam_store.run(identifier)
 
+    def exam_assessments(self, identifier):
+        return self.assessment_store.for_run(self.exam_store.run(identifier))
+
+    def start_exam_assessment(self, payload):
+        if self.demo_only:
+            raise HarnessError("Live assessment is disabled in the synthetic demo.")
+        required = {"run_id", "model", "materials"}
+        if (not isinstance(payload, dict) or not required <= set(payload)
+                or set(payload) - required - {"budget"}):
+            raise HarnessError("Assessment requires a saved run, grader model and selected answer materials.")
+        model, budget = payload["model"], payload.get("budget")
+        validate_settings(model, budget, allow_default=True)
+        run = self.exam_store.run(payload["run_id"])
+        materials = validate_materials(payload["materials"])
+        build_cases(run, materials)  # Validate adapters before loading credentials.
+
+        def worker(job_id):
+            from .__main__ import make_client
+            self._stage(job_id, "Preparing the selected answers for assessment")
+            client = make_client(self.root, "grader", model=model.strip() or None)
+            pipeline = GradingPipeline(client, budget=budget)
+            self.assessment_store.assess(run, materials, pipeline,
+                                        progress=lambda stage: self._stage(job_id, stage))
+            return run["id"]
+
+        return self._start(worker)
+
+    def retry_exam_assessment(self, payload):
+        if self.demo_only:
+            raise HarnessError("Live assessment is disabled in the synthetic demo.")
+        if not isinstance(payload, dict) or set(payload) != {"assessment_id"}:
+            raise HarnessError("Select one saved assessment to retry.")
+        parent = self.assessment_store.retryable(payload["assessment_id"])
+        # Confirm its solver snapshot remains available for the results screen.
+        self.exam_store.run(parent["run_id"])
+
+        def worker(job_id):
+            from .__main__ import make_client
+            self._stage(job_id, "Preparing failed or unfinished answers for retry")
+            client = make_client(self.root, "grader", model=parent["model"])
+            pipeline = GradingPipeline(client)
+            self.assessment_store.retry(parent["id"], pipeline,
+                                       progress=lambda stage: self._stage(job_id, stage))
+            return parent["run_id"]
+
+        return self._start(worker)
+
     def start_exam_run(self, payload):
         if self.demo_only:
             raise HarnessError("Live runs are disabled in the synthetic demo. Use Run demo.")
-        required = {"exam_id", "model", "budget"}
+        required = {"exam_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
-                or set(payload) - required - {"reasoning_effort"}):
+                or set(payload) - required - {"reasoning_effort", "budget"}):
             raise HarnessError("An exam run accepts only the selected exam, model, output budget and reasoning effort.")
         if not valid_id(payload["exam_id"]):
             raise HarnessError("Select an available extracted exam.")
-        model, budget = payload["model"], payload["budget"]
+        model, budget = payload["model"], payload.get("budget")
         if not isinstance(model, str) or len(model) > 512:
             raise HarnessError("Select a valid model ID.")
-        if type(budget) is not int or budget < 512:
-            raise HarnessError("Output-token budget must be an integer of at least 512.")
+        if budget is not None and (type(budget) is not int or budget < 512):
+            raise HarnessError("An optional output-token budget must be an integer of at least 512.")
         effort = payload.get("reasoning_effort")
         if effort is not None and (not isinstance(effort, str) or effort not in ("low", "high", "max")):
             raise HarnessError("Choose provider default, low, high or max reasoning effort.")
@@ -192,7 +245,7 @@ class UIApp:
 
         def worker(job_id):
             self._stage(job_id, "Preparing scripted baseline answers — no model or network")
-            return self.exam_store.run_exam(identifier, ExamDemoClient(), 16384)
+            return self.exam_store.run_exam(identifier, ExamDemoClient())
 
         return self._start(worker)
 
@@ -310,18 +363,20 @@ class UIApp:
     def start_run(self, payload):
         if self.demo_only:
             raise HarnessError("Live inference is disabled in offline demo mode. Use the synthetic demo.")
-        allowed = {"question", "mode", "model", "budget", "vision", "images"}
-        if not isinstance(payload, dict) or set(payload) != allowed:
+        required = {"question", "mode", "model", "vision", "images"}
+        if (not isinstance(payload, dict) or not required <= set(payload)
+                or set(payload) - required - {"budget"}):
             raise HarnessError("Run requests may contain questions and settings only, never reference answers or rubrics.")
-        question, mode, model, budget = (payload[k] for k in ("question", "mode", "model", "budget"))
+        question, mode, model = (payload[k] for k in ("question", "mode", "model"))
+        budget = payload.get("budget")
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= 100000:
             raise HarnessError("Enter a question of up to 100,000 characters.")
         if mode != "baseline":
             raise HarnessError(HARNESS_PLACEHOLDER_MESSAGE)
         if not isinstance(model, str) or len(model) > 512:
             raise HarnessError("Select a valid model ID.")
-        if type(budget) is not int or budget < 512:
-            raise HarnessError("Output-token budget must be an integer of at least 512.")
+        if budget is not None and (type(budget) is not int or budget < 512):
+            raise HarnessError("An optional output-token budget must be an integer of at least 512.")
         if type(payload["vision"]) is not bool:
             raise HarnessError("Invalid vision setting.")
         images = self._images(payload["images"])
@@ -369,7 +424,7 @@ class UIApp:
             question = "An ideal cart of mass 12 kg accelerates at 3 m/s^2. What is the net force? Give the result in N and explain the governing equation."
             question_path, questions = self._prepare_input(identifier, question, [])
             run_experiment(self._progress_client(DemoClient(), job_id), questions, self._run_path(identifier),
-                           ["baseline"], 4096, "synthetic_offline")
+                           ["baseline"], None, "synthetic_offline")
             write_new(self._run_path(identifier) / "ui.json", {"question_file": question_path.relative_to(self.private).as_posix()})
             reference = {"chat-question": {"id": "chat-question", "numeric": {"value": 36, "unit": "N", "atol": 0.01, "rtol": 0}}}
             evaluate_run(self._run_path(identifier), reference, "numeric")
@@ -491,6 +546,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> Loc
                     self._send(200, app.exam_detail(path.removeprefix("/api/exams/")))
                 elif path.startswith("/api/exam-runs/"):
                     self._send(200, app.exam_run_detail(path.removeprefix("/api/exam-runs/")))
+                elif path.startswith("/api/exam-assessments/"):
+                    self._send(200, app.exam_assessments(path.removeprefix("/api/exam-assessments/")))
                 elif re.fullmatch(r"/api/jobs/[a-f0-9]{32}", path):
                     self._send(200, app.job(path.rsplit("/", 1)[1]))
                 elif path.startswith("/api/runs/"):
@@ -525,6 +582,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> Loc
                     result = app.start_exam_run(payload)
                 elif self.path == "/api/manual-grade":
                     result = app.manual_grade(payload)
+                elif self.path == "/api/exam-assess":
+                    result = app.start_exam_assessment(payload)
+                elif self.path == "/api/exam-assess-retry":
+                    result = app.retry_exam_assessment(payload)
                 elif self.path == "/api/exam-demo" and payload == {}:
                     result = app.start_exam_demo()
                 elif self.path == "/api/run":
@@ -551,7 +612,15 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> Loc
 def serve(root: Path, port=8765, demo_only=False, exam_output=None):
     if type(port) is not int or not 1024 <= port <= 65535:
         raise HarnessError("Choose a local port from 1024 to 65535.")
-    server = make_server(root, port, demo_only, exam_output=exam_output)
+    try:
+        server = make_server(root, port, demo_only, exam_output=exam_output)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        alternative = port + 1 if port < 65535 else port - 1
+        raise HarnessError(
+            f"Port {port} is already in use. Stop the existing server first, "
+            f"or start this UI with --port {alternative}.") from None
     print(f"Local exam UI: http://127.0.0.1:{server.server_port}", flush=True)
     print("Offline demo mode." if demo_only else "No API requests occur until you choose a live action in the UI.", flush=True)
     try:

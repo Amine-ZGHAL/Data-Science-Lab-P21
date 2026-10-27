@@ -339,7 +339,7 @@ class ExamStoreTests(unittest.TestCase):
 
     def test_budget_validation_before_request(self):
         client = FakeClient()
-        for budget in [True, False, 0, -1, 511, 4096.0, 512.5, "65536", None]:
+        for budget in [True, False, 0, -1, 511, 4096.0, 512.5, "65536"]:
             with self.assertRaises(HarnessError):
                 self.store.run_exam(self.exam_id, client, budget)
         self.assertFalse(client.calls)

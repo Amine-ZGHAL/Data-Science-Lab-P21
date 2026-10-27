@@ -1,0 +1,203 @@
+"""Assessment persistence tests use invented in-memory data and temporary files."""
+import copy
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from eth_harness.assessment_store import AssessmentStore
+from eth_harness.grading_adapters import build_cases
+from eth_harness.grading_contracts import grading_mode
+from eth_harness.storage import HarnessError
+
+
+def invented_run():
+    return {"id": "run_" + "a" * 32, "exam_id": "exam_" + "b" * 32,
+            "exam_sha256": "c" * 64, "exam_markdown": "Invented exam: 1. Two plus two? 2. Three plus three?",
+            "status": "ok", "answers": [
+                {"id": "1", "problem": "1", "subproblem": "", "answer": "Four.", "selected_option": None},
+                {"id": "2", "problem": "2", "subproblem": "", "answer": "Six.", "selected_option": "B"}],
+            "grading": {"revision": 7, "notes": "MANUAL_PRIVATE_SENTINEL"}}
+
+
+def materials():
+    return [{"answer_id": str(index), "question": "", "reference_solution": "",
+             "rubric": [{"id": "correct", "description": "Correct result", "max_points": index}]}
+            for index in (1, 2)]
+
+
+class FakePipeline:
+    class Client:
+        model = "invented-grader"
+
+    client = Client()
+    budget = 4096
+
+    def __init__(self, failed=(), callback=None):
+        self.failed = failed
+        self.calls = []
+        self.callback = callback
+
+    def grade(self, case):
+        self.calls.append(copy.deepcopy(case))
+        if self.callback:
+            self.callback(case)
+        if case["question_id"] in self.failed:
+            raise RuntimeError("PRIVATE_PROVIDER_EXCEPTION")
+        rubric = case["rubric"]
+        return {"question_id": case["question_id"], "mode": grading_mode(case), "status": "graded",
+                "points": sum(item["max_points"] for item in rubric) if rubric else None,
+                "max_points": sum(item["max_points"] for item in rubric) if rubric else None,
+                "scores": [{"criterion_id": item["id"], "points": item["max_points"], "reason": "Correct arithmetic."}
+                           for item in rubric], "verdict": "correct", "reason": "Correct arithmetic.",
+                "review_required": True, "review_reason": "Human review required.",
+                "reference_solution": case["reference_solution"], "usage": {"input_tokens": 30, "output_tokens": 20},
+                "reference_reused": False,
+                "api_calls": 1, "latency_seconds": 0.1}
+
+
+class AssessmentStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.store = AssessmentStore(self.root)
+        self.run = invented_run()
+
+    def test_constructor_and_empty_history_do_not_create_or_load_files(self):
+        self.assertFalse(self.store.area.exists())
+        with patch("eth_harness.storage.load_env", side_effect=AssertionError("key access")):
+            self.assertEqual(self.store.for_run(self.run), {"assessments": [], "materials": [], "warnings": []})
+        self.assertFalse(self.store.area.exists())
+
+    def test_saved_input_checkpoint_reload_and_separate_manual_data(self):
+        original = copy.deepcopy(self.run)
+        checks = []
+
+        def checkpoint(case):
+            record = self.store.for_run(self.run)["assessments"][0]
+            checks.append((record["status"], len(record["results"])))
+            self.assertEqual(record["cases"], build_cases(self.run, materials()))
+
+        pipeline = FakePipeline(callback=checkpoint)
+        record = self.store.assess(self.run, materials(), pipeline)
+        self.assertEqual(checks, [("running", 0), ("running", 1)])
+        self.assertEqual(record["status"], "complete")
+        self.assertEqual(record["summary"], {"completed": 2, "failed": 0, "total": 2,
+                                            "scored_count": 2, "points": 3, "max_points": 3})
+        self.assertEqual(AssessmentStore(self.root).get(record["id"]), record)
+        self.assertEqual(self.run, original)
+        self.assertNotIn("MANUAL_PRIVATE_SENTINEL", json.dumps(record))
+        self.assertEqual(os.stat(self.store._path(record["id"])).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.store.area).st_mode & 0o777, 0o700)
+
+    def test_failed_parts_are_not_zero_and_retry_preserves_parent(self):
+        first = self.store.assess(self.run, materials(), FakePipeline(failed={"2"}))
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(first["summary"]["failed"], 1)
+        self.assertEqual(first["summary"]["max_points"], 1)
+        self.assertIsNone(first["results"][1]["points"])
+        self.assertNotIn("PRIVATE_PROVIDER_EXCEPTION", json.dumps(first))
+        retry = FakePipeline()
+        second = self.store.retry(first["id"], retry)
+        self.assertEqual([case["question_id"] for case in retry.calls], ["2"])
+        self.assertEqual(second["parent_id"], first["id"])
+        self.assertEqual(second["results"][0], first["results"][0])
+        self.assertEqual(second["status"], "complete")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(self.store.get(first["id"]), first)
+
+    def test_all_failures_have_no_score(self):
+        result = self.store.assess(self.run, materials(), FakePipeline(failed={"1", "2"}))
+        self.assertEqual(result["status"], "failed")
+        self.assertIsNone(result["summary"]["points"])
+        self.assertIsNone(result["summary"]["max_points"])
+
+    def test_interrupted_run_retries_only_missing_parts(self):
+        class Interrupted(FakePipeline):
+            def grade(self, case):
+                if case["question_id"] == "2":
+                    raise KeyboardInterrupt
+                return super().grade(case)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.store.assess(self.run, materials(), Interrupted())
+        parent = self.store.for_run(self.run)["assessments"][0]
+        self.assertEqual(parent["status"], "running")
+        pipeline = FakePipeline()
+        retried = self.store.retry(parent["id"], pipeline)
+        self.assertEqual([case["question_id"] for case in pipeline.calls], ["2"])
+        self.assertEqual(retried["status"], "complete")
+
+    def test_retry_rejects_completed_or_changed_configuration(self):
+        complete = self.store.assess(self.run, materials(), FakePipeline())
+        with self.assertRaises(HarnessError):
+            self.store.retry(complete["id"], FakePipeline())
+        failed = self.store.assess(self.run, materials(), FakePipeline(failed={"1", "2"}))
+        changed = FakePipeline()
+        changed.budget = 512
+        with self.assertRaises(HarnessError):
+            self.store.retry(failed["id"], changed)
+        self.assertFalse(changed.calls)
+        with patch("eth_harness.assessment_store.PROMPT_VERSION", "changed-version"):
+            with self.assertRaises(HarnessError):
+                self.store.retry(failed["id"], FakePipeline())
+
+    def test_material_reuse_requires_same_exam_hash_and_known_answer_ids(self):
+        self.store.assess(self.run, materials(), FakePipeline())
+        another = copy.deepcopy(self.run)
+        another["id"] = "run_" + "d" * 32
+        another["answers"] = another["answers"][:1]
+        detail = self.store.for_run(another)
+        self.assertEqual(detail["assessments"], [])
+        self.assertEqual(detail["materials"], materials()[:1])
+        another["exam_sha256"] = "e" * 64
+        self.assertEqual(self.store.for_run(another)["materials"], [])
+
+    def test_unknown_or_duplicate_materials_rejected_before_pipeline(self):
+        for items in ([{**materials()[0], "answer_id": "missing"}], materials()[:1] * 2):
+            pipeline = FakePipeline()
+            with self.assertRaises(HarnessError):
+                self.store.assess(self.run, items, pipeline)
+            self.assertFalse(pipeline.calls)
+        self.assertFalse(self.store.area.exists())
+
+    def test_corrupt_record_preserved_but_never_retried(self):
+        record = self.store.assess(self.run, materials(), FakePipeline())
+        corrupt = copy.deepcopy(record)
+        corrupt["cases"][0]["answer"]["text"] = "tampered"
+        path = self.store._path(record["id"])
+        path.write_text(json.dumps(corrupt))
+        with self.assertRaises(HarnessError):
+            self.store.get(record["id"])
+        detail = self.store.for_run(self.run)
+        self.assertEqual(detail["assessments"], [])
+        self.assertTrue(detail["warnings"])
+        self.assertEqual(json.loads(path.read_text()), corrupt)
+
+    def test_path_traversal_and_symlink_rejected(self):
+        for identifier in ("../other", "assessment_" + "a" * 32 + "/../other", None):
+            with self.assertRaises(HarnessError):
+                self.store.get(identifier)
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.store.area.parent.mkdir()
+        self.store.area.symlink_to(outside, target_is_directory=True)
+        pipeline = FakePipeline()
+        with self.assertRaises(HarnessError):
+            self.store.assess(self.run, materials(), pipeline)
+        self.assertFalse(pipeline.calls)
+        self.assertFalse(list(outside.iterdir()))
+
+    def test_oversized_snapshot_rejected_before_calls(self):
+        pipeline = FakePipeline()
+        with patch("eth_harness.assessment_store.MAX_RECORD_BYTES", 1):
+            with self.assertRaises(HarnessError):
+                self.store.assess(self.run, materials(), pipeline)
+        self.assertFalse(pipeline.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
