@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from eth_harness.client import BASE_URL, SwissClient
+from eth_harness.client import BASE_URL, Completion, SwissClient
 from eth_harness.ui_server import UIApp
 
 
@@ -21,6 +21,11 @@ EXAM = "# Invented arithmetic exam\n## Problem 1\nWhat is two plus two?"
 SOLVER_RESPONSE = {"answers": [{"id": "1", "problem": "1", "subproblem": "",
                                 "answer": "SYNTHETIC-CANDIDATE: Two plus two is four.",
                                 "selected_option": None}]}
+STRUCTURING_RESPONSE = {"context": "# Invented arithmetic exam", "warnings": [], "questions": [
+    {"question_id": "1", "problem": "1", "subproblem": "", "question": "What is two plus two?",
+     "context": "", "choices": [], "source_pages": [], "max_points": None},
+]}
+QUESTION_RESPONSE = {"answer": SOLVER_RESPONSE["answers"][0]["answer"], "selected_option": None}
 RUBRIC_RESPONSE = {"scores": [{"criterion_id": "sum", "points": 2,
                                "reason": "The invented addition is correct."}],
                    "review_required": False, "review_reason": ""}
@@ -47,6 +52,12 @@ class RecordingTransport:
         return {"choices": [{"message": {"role": "assistant", "content": json.dumps(content)},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 25, "completion_tokens": 15}}
+
+    def stream(self, path, payload, *, validate):
+        response = self("POST", path, payload)
+        content = response["choices"][0]["message"]["content"]
+        validate(json.loads(content))
+        return Completion(content, 25, 15, "stop")
 
 
 class UncappedUIRequestsTests(unittest.TestCase):
@@ -82,7 +93,8 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def run_action(self, action, responses):
         transport = RecordingTransport(responses)
         with patch("eth_harness.__main__.make_client", return_value=self.client), \
-                patch.object(SwissClient, "_request", side_effect=transport):
+                patch.object(SwissClient, "_request", side_effect=transport), \
+                patch.object(SwissClient, "_stream_request", side_effect=transport.stream):
             job = self.finish(action())
         self.assertFalse(transport.responses, "Not all expected synthetic responses were consumed")
         return job, transport.payloads
@@ -90,7 +102,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def solve(self):
         job, payloads = self.run_action(lambda: self.app.start_exam_run({
             "exam_id": self.exam_id, "model": MODEL,
-        }), [SOLVER_RESPONSE])
+        }), [STRUCTURING_RESPONSE, QUESTION_RESPONSE])
         run = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(run["status"], "ok")
         return run, payloads
@@ -108,10 +120,14 @@ class UncappedUIRequestsTests(unittest.TestCase):
             self.assertNotIn("max_completion_tokens", payload)
             self.assertEqual(payload["model"], MODEL)
 
-    def test_default_whole_exam_request_omits_token_fields_and_reloads_null_budget(self):
+    def test_default_structuring_and_question_requests_omit_token_fields_and_reload_null_budget(self):
         run, payloads = self.solve()
-        self.assert_uncapped(payloads, 1)
-        self.assertEqual(payloads[0]["messages"][1]["content"], EXAM)
+        self.assert_uncapped(payloads, 2)
+        self.assertIn(EXAM, payloads[0]["messages"][1]["content"])
+        question = json.loads(payloads[1]["messages"][1]["content"])
+        self.assertEqual(question["question_id"], "1")
+        self.assertEqual(question["question"], "What is two plus two?")
+        self.assertTrue(all(payload["stream"] is False for payload in payloads))
         self.assertIsNone(run["budget"])
         reopened = UIApp(self.root, exam_output=self.source)
         self.assertEqual(reopened.exam_run_detail(run["id"]), run)
@@ -128,6 +144,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
                 }), responses)
                 self.assertEqual(job["run_id"], run["id"])
                 self.assert_uncapped(payloads, len(responses))
+                self.assertTrue(all(payload["stream"] is True for payload in payloads))
                 saved = self.app.exam_assessments(run["id"])["assessments"][0]
                 self.assertEqual(saved["status"], "complete")
                 self.assertIsNone(saved["budget"])

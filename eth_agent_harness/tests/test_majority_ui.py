@@ -110,17 +110,20 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_test_materials_never_replace_normal_defaults_or_cross_run_materials(self):
         run_id = self.run_exam()
+        initial_materials = self.app.exam_assessments(run_id)["materials"]
         regular, _ = self.start_assessment(run_id, [judgment("correct")] * 3)
+        normal_materials = self.app.exam_assessments(run_id)["materials"]
         changed = self.mcq_material()
         changed["question"] = "SYNTHETIC-TEST-QUESTION-ONLY: choose A or B."
         tested, _ = self.start_assessment(run_id, [judgment("incorrect")] * 3,
                                           materials=[changed], test_answers=[self.wrong_answer()])
         history = self.app.exam_assessments(run_id)
         self.assertEqual([record["kind"] for record in history["assessments"]], ["test", "grading"])
-        self.assertEqual(history["materials"], regular["materials"])
+        self.assertEqual(history["materials"], normal_materials)
+        self.assertIn(regular["materials"][0], normal_materials)
         self.assertEqual(tested["materials"], [changed])
         second_run = self.run_exam()
-        self.assertEqual(self.app.exam_assessments(second_run)["materials"], regular["materials"])
+        self.assertEqual(self.app.exam_assessments(second_run)["materials"], initial_materials)
 
     def test_custom_answer_payload_requires_exact_ids_text_and_choice_before_client(self):
         run_id = self.run_exam()
@@ -149,6 +152,7 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
     def test_retry_of_failed_test_keeps_frozen_wrong_answer_and_test_kind(self):
         run_id = self.run_exam()
         original = self.app.exam_run_detail(run_id)
+        original_materials = self.app.exam_assessments(run_id)["materials"]
         parent, _ = self.start_assessment(run_id, [ClientError("Synthetic failure")] * 3,
                                           test_answers=[self.wrong_answer()])
         self.assertEqual(parent["status"], "failed")
@@ -165,7 +169,7 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(len(client.calls), 3)
         self.assertEqual(self.app.assessment_store.get(parent["id"]), parent)
         self.assertEqual(self.app.exam_run_detail(run_id), original)
-        self.assertEqual(self.app.exam_assessments(run_id)["materials"], [])
+        self.assertEqual(self.app.exam_assessments(run_id)["materials"], original_materials)
 
     def test_disagreement_and_failed_ballots_do_not_become_incorrect_majorities(self):
         run_id = self.run_exam()

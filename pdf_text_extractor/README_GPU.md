@@ -4,7 +4,7 @@ Convert one selected exam PDF to Markdown locally with
 [`extract_paddle_gpu.py`](extract_paddle_gpu.py). This entry point uses an NVIDIA
 CUDA GPU and reuses [`extract_paddle.py`](extract_paddle.py) for PDF processing
 and Markdown export. It transcribes text, formulas, and tables; it does not
-solve or grade questions. Figures become placeholders. An optional Swiss AI
+solve or grade questions. Available figure crops are saved as local PNGs. An optional Swiss AI
 poststep can organize the extracted text into a structured exam bundle.
 
 ## Requirements
@@ -93,6 +93,7 @@ FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-defau
 | --- | --- |
 | `pdf` | One explicitly selected local PDF. |
 | `-o`, `--output` | New Markdown destination. Existing files are never overwritten. |
+| `--omit-images` | Text-only extraction; replace figures with placeholders. |
 | `--structure` | After local OCR, explicitly send selected text to Swiss AI for structuring. |
 | `--exam-id` | Stable identifier required with `--structure`, such as `mechanics_2025`. |
 | `--solutions-pdf` | Optional, explicitly selected solution PDF. |
@@ -138,8 +139,13 @@ The fresh bundle contains `questions.json` and `manifest.json`, plus
 `rubric.json` only when supplied reference documents contain actual criteria
 with points. It extracts supplied references rather than generating missing
 solutions or rubrics. Printed total marks alone do not create a rubric.
-Structured documents are provisional; their review flags are informational and
-do not block grading. Omitted figures remain flagged. Existing bundle directories
+Structured questions can link diagram crops through `images: ["assets/page_0001_figure_0001.png"]`.
+Only linked primary-exam crops are copied into the bundle; solution/rubric-only
+images are excluded. Shared diagrams can be linked by several questions. For
+combined question-and-solution PDFs, the model uses marker placement and context
+to exclude solution figures and warns about ambiguous associations. No whole-page
+fallback is used. Structured documents are provisional; their review flags are informational and
+do not block grading. Missing crops remain flagged. Existing bundle directories
 and symlink paths are rejected, and permissions are owner-only (`0700`/`0600`).
 
 Existing Markdown can be structured without rerunning OCR. To keep the shared
@@ -188,9 +194,11 @@ Package version `3.6.0` and model version `1.6` describe different components.
    `markdown_ignore_labels=[]` preserves numbering and footnotes. Chart
    interpretation, seal recognition, image-block OCR, orientation correction,
    and document unwarping are disabled.
-5. Replace image references with figure placeholders, check that every source
+5. Retain Paddle's actual figure crops, captions, and source-page markers; mark
+   missing crops with placeholders. Check that every source
    page has exactly one result, and put pages in source order.
-6. Write UTF-8 Markdown using exclusive creation to prevent overwrites.
+6. Write PNG crops and their hash-bound inventory, followed by UTF-8 Markdown,
+   using exclusive creation to prevent overwrites.
    Missing or duplicate pages and entirely empty transcriptions cause failure.
 
 OCR inference runs locally without a hosted inference endpoint. Initial model
@@ -204,11 +212,14 @@ for upstream model and pipeline documentation.
 ## Output and progress
 
 The terminal reports recognized pages, the final destination, page count,
-omitted figure count, elapsed time, and empty-page warnings. Markdown includes:
+retained crop count, elapsed time, and empty-page warnings. Markdown includes:
 
 - `<!-- PDF page N -->` before each source page.
+- Local image links with stable figure IDs. For `your-exam.paddle.md`, crops
+  are in `your-exam.paddle.assets/`; `your-exam.paddle.images.json` records their
+  paths, source pages, and the matching Markdown hash. Keep all three together.
 - `[FIGURE OMITTED: consult the original PDF if this question depends on it.]`
-  instead of exported images.
+  when a crop is unavailable or `--omit-images` was requested.
 - `[NO TEXT EXTRACTED ON THIS PAGE: check the original PDF.]` on an empty page.
 
 An empty page can produce a warning while other pages succeed. An entirely
@@ -245,8 +256,9 @@ uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_te
 
 Review equations, symbols, tables, handwriting, and reading order against the
 original PDF. Page coverage checks do not establish recognition accuracy.
-Figures are omitted, and text misclassified as a figure may be omitted too.
-Questions depending on diagrams still need the original diagrams. Printed
+Figure pixels and labels are retained without resizing, but layout detection
+may crop them incorrectly. Missing figures remain explicit placeholders; old
+text-only exports need fresh extraction to recover their diagrams. Printed
 answers remain in the default Markdown transcription. Optional `--structure`
 separates question/reference records into provisional JSON documents, with
 optional human review. Keep reference text out of the Markdown sent to the solver.

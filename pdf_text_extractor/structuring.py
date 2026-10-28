@@ -14,7 +14,7 @@ import re
 import time
 
 
-PROMPT_VERSION = "structuring-v1"
+PROMPT_VERSION = "structuring-v2-images"
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
@@ -49,11 +49,23 @@ unique labels and no inferred correct choice; otherwise use an empty list.
 Use PDF page numbers only from <!-- PDF page N --> markers; if no page markers
 exist use source_pages: []. Flag omissions, ambiguity, unreadable or missing
 figures, empty OCR pages, and possible reference material in warnings.
+When exam_images is supplied, it is the complete allowed inventory of local
+figure crops from the primary exam transcription. Link a question's diagrams
+using images: ["assets/page_0001_figure_0001.png"], copying paths exactly.
+Use at most eight linked crops per question.
+Use the figure markers and surrounding question text to associate each crop.
+A shared problem diagram may appear in several subproblems' images lists.
+Include the diagram's page in source_pages. Never invent paths or whole-page
+images. Never attach figures from worked solutions, answer keys, marking guides,
+or solution sections, even when they share a PDF or page with questions. If the
+association is ambiguous, leave that image out and add a warning; do not infer
+an answer from a solution diagram. Without an allowed crop use images: [] or
+omit images. Do not put image data or reference-only diagrams into question text.
 Return only one JSON object with exactly these keys, without Markdown fences:
 {"context":"exam-wide instructions","questions":[{"question_id":"1a",
 "problem":"1","subproblem":"a","question":"question text",
 "context":"shared problem data, or empty","choices":[{"label":"A","text":"option text"}],
-"source_pages":[1],"max_points":null}],"warnings":[]}.
+"source_pages":[1],"max_points":null,"images":[]}],"warnings":[]}.
 Include between 1 and 500 questions. Use empty subproblem for a problem without
 subparts. Do not add solutions, review flags, metadata, or other fields.
 """
@@ -197,9 +209,12 @@ def _warnings(items):
     return list(dict.fromkeys(items))
 
 
-def _source_warnings(markdown, name):
+def _source_warnings(markdown, name, available_images=()):
     warnings = []
-    if re.search(r"\[FIGURE OMITTED|Figures are omitted|!\[|<img\b", markdown, re.I):
+    unavailable = markdown
+    for path in available_images:
+        unavailable = re.sub(r"!\[[^\]]*\]\(" + re.escape(path) + r"\)", "", unavailable)
+    if re.search(r"\[FIGURE OMITTED|Figures are omitted|!\[|<img\b", unavailable, re.I):
         warnings.append(name + " transcription contains omitted or unavailable figures; review the original PDF.")
     empty_page = bool(re.search(r"NO TEXT EXTRACTED", markdown, re.I))
     markers = list(PAGE_MARKER.finditer(markdown))
@@ -224,7 +239,7 @@ def _pages(value, markdown):
     return sorted(value)
 
 
-def _questions(response, markdown):
+def _questions(response, markdown, image_inventory=None):
     if set(response) != {"context", "questions", "warnings"} or not _text(response["context"], empty=True):
         raise StructuringError("Question response does not match the required schema.")
     items = response["questions"]
@@ -233,7 +248,7 @@ def _questions(response, markdown):
     questions, seen = [], set()
     fields = {"question_id", "problem", "subproblem", "question", "context", "choices", "source_pages", "max_points"}
     for item in items:
-        if (not isinstance(item, dict) or set(item) != fields
+        if (not isinstance(item, dict) or not fields <= set(item) or set(item) - fields - {"images"}
                 or not isinstance(item["question_id"], str) or not QUESTION_ID.fullmatch(item["question_id"])
                 or item["question_id"] in seen or not _text(item["problem"], 80, label=True)
                 or not _text(item["subproblem"], 80, empty=True, label=True)
@@ -250,7 +265,15 @@ def _questions(response, markdown):
             labels.add(choice["label"].strip())
             choices.append({"label": choice["label"].strip(), "text": choice["text"]})
         seen.add(item["question_id"])
-        questions.append({**item, "choices": choices, "source_pages": _pages(item["source_pages"], markdown)})
+        pages = _pages(item["source_pages"], markdown)
+        if "images" in item:
+            images = item["images"]
+            allowed = image_inventory or {}
+            if (not isinstance(images, list) or len(images) > 8 or any(not isinstance(path, str) for path in images)
+                    or len(set(images)) != len(images) or any(path not in allowed for path in images)
+                    or any(allowed[path]["source_page"] not in pages for path in images)):
+                raise StructuringError("A question references an unknown, duplicate, or incorrectly placed diagram.")
+        questions.append({**item, "choices": choices, "source_pages": pages})
     return response["context"], questions, _warnings(response["warnings"])
 
 
@@ -305,7 +328,8 @@ def _references(response, questions, solutions_markdown, rubric_markdown):
 
 def structure_documents(client, exam_markdown: str, *, exam_id: str,
                         solutions_markdown: str | None = None,
-                        rubric_markdown: str | None = None) -> dict:
+                        rubric_markdown: str | None = None,
+                        exam_images: list[dict] | None = None) -> dict:
     """Transcribe one exam and optional reference sources into separate JSON docs.
 
     The first request receives only exam Markdown. Optional reference extraction
@@ -318,16 +342,38 @@ def structure_documents(client, exam_markdown: str, *, exam_id: str,
         sources["solutions"] = _document(solutions_markdown)
     if rubric_markdown is not None:
         sources["rubric"] = _document(rubric_markdown)
+    images = {}
+    if exam_images is not None:
+        if not isinstance(exam_images, list) or len(exam_images) > 2000:
+            raise StructuringError("The allowed diagram inventory must be a list.")
+        source_pages = {int(match.group(1)) for match in PAGE_MARKER.finditer(exam_markdown)}
+        for image in exam_images:
+            if (not isinstance(image, dict) or set(image) != {"id", "path", "source_page"}
+                    or not isinstance(image["id"], str)
+                    or not re.fullmatch(r"page_[0-9]{4,6}_figure_[0-9]{4,6}", image["id"])
+                    or image["path"] != "assets/" + image["id"] + ".png"
+                    or image["path"] in images or type(image["source_page"]) is not int
+                    or image["source_page"] not in source_pages
+                    or image["source_page"] != int(image["id"].split("_")[1])
+                    or f"]({image['path']})" not in exam_markdown):
+                raise StructuringError("An allowed diagram entry is invalid or missing from the exam transcription.")
+            images[image["path"]] = dict(image)
     model = getattr(client, "model", None)
     if not _text(model, 512, label=True):
         raise StructuringError("The structuring client requires a valid model ID.")
     started = time.monotonic()
     requests = _Requests(client)
-    response = requests.complete(QUESTION_SYSTEM, {"exam_markdown": exam_markdown})
-    context, questions, warnings = _questions(response, exam_markdown)
+    payload = {"exam_markdown": exam_markdown}
+    if images:
+        payload["exam_images"] = list(images.values())
+    response = requests.complete(QUESTION_SYSTEM, payload)
+    context, questions, warnings = _questions(response, exam_markdown, images)
+    linked = {path for question in questions for path in question.get("images", [])}
+    if set(images) - linked:
+        warnings.append("Unlinked figures were excluded from the question bundle; review their placement and any solution sections.")
     base = {"schema_version": 1, "exam_id": exam_id, "review_required": True}
     question_doc = {**base, "context": context, "questions": questions,
-                    "warnings": list(dict.fromkeys(warnings + _source_warnings(exam_markdown, "Exam")))}
+                    "warnings": list(dict.fromkeys(warnings + _source_warnings(exam_markdown, "Exam", images)))}
     solutions_doc = rubric_doc = None
     reference_warnings = []
     if solutions_markdown is not None or rubric_markdown is not None:

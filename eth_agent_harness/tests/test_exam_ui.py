@@ -5,19 +5,31 @@ from unittest.mock import patch
 
 from eth_harness.__main__ import dispatch, parser
 from eth_harness.storage import HarnessError
-from eth_harness.ui_server import DEMO_EXAM, ExamDemoClient, UIApp, make_server
+from eth_harness.ui_server import DEMO_EXAM, UIApp, make_server
+from test_exams import FakeClient
 import test_ui as fixtures
 
 
-class RecordingExamClient(ExamDemoClient):
+class RecordingExamClient(FakeClient):
     model = "invented-exam-model"
 
     def __init__(self):
-        self.calls = []
-
-    def complete(self, messages, max_tokens):
-        self.calls.append((deepcopy(messages), max_tokens))
-        return super().complete(messages, max_tokens)
+        answers = json.dumps({"answers": [
+            {"id": "1a", "problem": "1", "subproblem": "a", "answer": "Force = 36 N.", "selected_option": None},
+            {"id": "1b", "problem": "1", "subproblem": "b", "answer": "Kinetic energy = 24 J.", "selected_option": None},
+            {"id": "2", "problem": "2", "subproblem": "", "answer": "B, newton.", "selected_option": "B"},
+        ]})
+        questions = {"context": "Invented mechanics demo.", "warnings": [], "questions": [
+            {"question_id": "1a", "problem": "1", "subproblem": "a", "question": "Calculate the force.",
+             "context": "A cart has mass 12 kg and acceleration 3 m/s².", "choices": [], "source_pages": [1], "max_points": None},
+            {"question_id": "1b", "problem": "1", "subproblem": "b", "question": "Calculate kinetic energy at 2 m/s.",
+             "context": "A cart has mass 12 kg.", "choices": [], "source_pages": [1], "max_points": None},
+            {"question_id": "2", "problem": "2", "subproblem": "", "question": "Select the SI unit of force.",
+             "context": "", "choices": [{"label": label, "text": text} for label, text in
+                                           (("A", "kg"), ("B", "N"), ("C", "J"), ("D", "W"))],
+             "source_pages": [1], "max_points": None},
+        ]}
+        super().__init__(content=answers, model=self.model, questions=questions)
 
 
 class ExamUIWorkflowTests(fixtures.UITestCase):
@@ -44,7 +56,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         with patch.object(self.app.exam_store, "catalog", side_effect=AssertionError("No catalog access")):
             self.assertEqual(self.app.status(), {"demo_only": False, "busy": False, "active_job": None})
 
-    def test_whole_exam_one_call_and_saved_manual_marks_never_enter_rerun(self):
+    def test_separate_question_calls_and_saved_manual_marks_never_enter_rerun(self):
         client = RecordingExamClient()
         identifier = self.run_exam(client)
         record = self.app.exam_run_detail(identifier)
@@ -55,10 +67,16 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             saved = self.app.manual_grade({"run_id": identifier, "revision": 0, "finalized": True, "items": items})
         self.assertEqual(saved["grading"]["summary"]["percent"], 100)
         self.run_exam(client)
-        self.assertEqual(len(client.calls), 2)
-        for messages, budget in client.calls:
+        self.assertEqual(len(client.calls), 8)
+        for index, (messages, budget) in enumerate(client.calls):
             self.assertEqual([m["role"] for m in messages], ["system", "user"])
-            self.assertIn(DEMO_EXAM, messages[1]["content"])
+            if index % 4 == 0:
+                self.assertIn(DEMO_EXAM, messages[1]["content"])
+                self.assertTrue(messages[0]["content"].startswith("Structure an exam transcription"))
+            else:
+                question = json.loads(messages[1]["content"])
+                self.assertEqual(question["question_id"], ("1a", "1b", "2")[index % 4 - 1])
+                self.assertNotIn(DEMO_EXAM, messages[1]["content"])
             self.assertNotIn("SYNTHETIC-PRIVATE-MANUAL-FEEDBACK", json.dumps(messages))
             self.assertEqual(budget, 16384)
         self.assertEqual(len(self.app.exam_detail(self.exam_id)["runs"]), 2)
@@ -90,14 +108,14 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 self.app.start_exam_run(self.exam_payload(**changes))
         self.assertFalse(self.app.status()["busy"])
 
-    def test_large_output_budgets_reach_single_exam_request_and_reopened_ui(self):
+    def test_large_output_budgets_reach_every_question_request_and_reopened_ui(self):
         for budget in (65536, 1_000_001):
             with self.subTest(budget=budget):
                 client = RecordingExamClient()
                 with patch("eth_harness.__main__.make_client", return_value=client):
                     job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(budget=budget)))
-                self.assertEqual(len(client.calls), 1)
-                self.assertEqual(client.calls[0][1], budget)
+                self.assertEqual(len(client.calls), 4)
+                self.assertTrue(all(call[1] == budget for call in client.calls))
                 reopened = UIApp(self.root, exam_output=self.output)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["budget"], budget)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["status"], "ok")
@@ -111,7 +129,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 model=client.model, reasoning_effort="low")))
         make.assert_called_once_with(self.root, "solver", model=client.model, reasoning_effort="low")
         self.assertEqual(self.app.exam_run_detail(job["run_id"])["reasoning_effort"], "low")
-        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(len(client.calls), 4)
 
     def test_missing_source_keeps_history_but_cannot_start_new_run(self):
         identifier = self.run_exam()

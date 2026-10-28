@@ -21,17 +21,38 @@ MARKDOWN = "<!-- PDF page 1 -->\n# Invented arithmetic\n1a: Calculate 2+2.\n2: C
 
 
 class FakeClient:
-    def __init__(self, content=None, finish_reason="stop", error=None, model="synthetic-model"):
+    def __init__(self, content=None, finish_reason="stop", error=None, model="synthetic-model", questions=None):
         self.model = model
         self.content = json.dumps({"answers": ANSWERS}) if content is None else content
         self.finish_reason = finish_reason
         self.error = error
         self.calls = []
+        self.questions = questions or {"context": "# Invented arithmetic", "warnings": [], "questions": [
+            {"question_id": "1a", "problem": "1", "subproblem": "a", "question": "Calculate 2+2.",
+             "context": "", "choices": [], "source_pages": [1], "max_points": None},
+            {"question_id": "2", "problem": "2", "subproblem": "", "question": "Choose the value of two plus two.",
+             "context": "", "choices": [{"label": "A", "text": "3"}, {"label": "B", "text": "4"}],
+             "source_pages": [1], "max_points": None},
+        ]}
 
     def complete(self, messages, max_tokens):
         self.calls.append((copy.deepcopy(messages), max_tokens))
         if self.error:
             raise self.error
+        system = messages[0]["content"]
+        if system.startswith("Structure an exam transcription; do not solve or grade it."):
+            return Completion(json.dumps(self.questions), 123, 45, "stop")
+        if system.startswith("Solve only the supplied question or subproblem."):
+            question = json.loads(messages[1]["content"])
+            try:
+                answers = json.loads(self.content)["answers"]
+            except (ValueError, KeyError, TypeError):
+                return Completion(self.content, 123, 45, self.finish_reason)
+            matching = [answer for answer in answers if answer["id"] == question["question_id"] or (
+                answer["problem"], answer["subproblem"]) == (question["problem"], question["subproblem"])]
+            answer = matching[0] if matching else {"answer": "", "selected_option": None}
+            return Completion(json.dumps({"answer": answer["answer"], "selected_option": answer["selected_option"]}),
+                              123, 45, self.finish_reason)
         return Completion(self.content, 123, 45, self.finish_reason)
 
 

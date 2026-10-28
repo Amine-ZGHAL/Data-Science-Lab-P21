@@ -7,7 +7,7 @@ import time
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, bounded_text, grading_mode,
                                 validate_case, validate_result)
 from .grading_strategies import (REFERENCE_SYSTEM, ReferenceFreeStrategy, RubricStrategy,
-                                 SolutionStrategy, _complete_json)
+                                 SolutionStrategy, _complete_json, _reference)
 from .grading_votes import aggregate_votes
 from .storage import HarnessError
 
@@ -23,11 +23,19 @@ class _TrackedClient:
         self.client = client
         self.api_calls = 0
         self.usage = {"input_tokens": 0, "output_tokens": 0}
+        if callable(getattr(client, "complete_json", None)):
+            self.complete_json = self._complete_json
 
     def complete(self, messages, max_tokens):
+        return self._request(self.client.complete, messages, max_tokens)
+
+    def _complete_json(self, messages, max_tokens=None, *, validate):
+        return self._request(self.client.complete_json, messages, max_tokens, validate=validate)
+
+    def _request(self, complete, messages, max_tokens, **kwargs):
         self.api_calls += 1
         try:
-            completion = self.client.complete(messages, max_tokens=max_tokens)
+            completion = complete(messages, max_tokens=max_tokens, **kwargs)
             counts = {key: getattr(completion, key, None) for key in self.usage}
             if any(value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1)
                    for value in counts.values()):
@@ -97,11 +105,19 @@ class _BallotClient:
 
     def __init__(self, client, index: int):
         self.client, self.index = client, index
+        if callable(getattr(client, "complete_json", None)):
+            self.complete_json = self._complete_json
 
-    def complete(self, messages, max_tokens):
+    def _messages(self, messages):
         messages = [dict(message) for message in messages]
         messages[0]["content"] += "\n" + self.DIRECTIONS[self.index]
-        return self.client.complete(messages, max_tokens=max_tokens)
+        return messages
+
+    def complete(self, messages, max_tokens):
+        return self.client.complete(self._messages(messages), max_tokens=max_tokens)
+
+    def _complete_json(self, messages, max_tokens=None, *, validate):
+        return self.client.complete_json(self._messages(messages), max_tokens=max_tokens, validate=validate)
 
 
 class MajorityGradingPipeline:
@@ -136,12 +152,7 @@ class MajorityGradingPipeline:
             try:
                 response = _complete_json(tracked, REFERENCE_SYSTEM, {
                     "question": case["question"], "context": case["context"],
-                }, self.budget)
-                if (set(response) != {"reference_solution", "assessable", "reason"}
-                        or type(response["assessable"]) is not bool
-                        or not bounded_text(response["reference_solution"], empty=not response["assessable"])
-                        or not bounded_text(response["reason"], 10_000)):
-                    raise HarnessError("Grader response does not match the required schema.")
+                }, self.budget, validate=_reference, images=case.get("images"))
                 reference = response["reference_solution"]
                 metadata.update(status="generated" if response["assessable"] else "unassessable",
                                 reason=response["reason"])

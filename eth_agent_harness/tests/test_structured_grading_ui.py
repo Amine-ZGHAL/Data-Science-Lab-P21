@@ -95,11 +95,14 @@ class StructuredGradingUITests(fixtures.UITestCase):
     def write_document(self, filename, document):
         (self.bundle / filename).write_text(json.dumps(document))
 
-    def solve(self, answers=None):
+    def solve(self, answers=None, *, legacy=False):
         client = solver_fixtures.FakeClient(content=json.dumps({"answers": ANSWERS if answers is None else answers}))
         exam_id = self.app.state()["exams"][0]["id"]
-        with patch("eth_harness.__main__.make_client", return_value=client):
-            run_id = self.finish(self.app, self.app.start_exam_run({"exam_id": exam_id, "model": client.model}))["run_id"]
+        if legacy:
+            run_id = self.app.exam_store.run_exam(exam_id, client)
+        else:
+            with patch("eth_harness.__main__.make_client", return_value=client):
+                run_id = self.finish(self.app, self.app.start_exam_run({"exam_id": exam_id, "model": client.model}))["run_id"]
         return run_id, client
 
     def assess(self, run_id, responses, **extra):
@@ -127,11 +130,15 @@ class StructuredGradingUITests(fixtures.UITestCase):
             self.assertEqual(detail["structured_questions"], question_document())
             run_id, solver = self.solve()
             saved = self.app.exam_run_detail(run_id)
-        self.assertEqual(len(solver.calls), 1)
-        self.assertIsNone(solver.calls[0][1])
+        self.assertEqual(len(solver.calls), 2)
+        self.assertTrue(all(call[1] is None for call in solver.calls))
         sent = json.dumps(solver.calls)
-        self.assertIn("Question ID: q1", sent)
-        self.assertIn("B. 6", sent)
+        requests = [json.loads(messages[1]["content"]) for messages, _ in solver.calls]
+        self.assertEqual([request["question_id"] for request in requests], ["q1", "q2"])
+        self.assertEqual(requests[1]["choices"], [{"label": "A", "text": "5"}, {"label": "B", "text": "6"}])
+        self.assertNotIn(question_document()["questions"][1]["question"], json.dumps(solver.calls[0]))
+        self.assertNotIn(question_document()["questions"][0]["question"], json.dumps(solver.calls[1]))
+        self.assertTrue(all("max_points" not in request for request in requests))
         for sentinel in ("SYNTHETIC-OFFICIAL", "SYNTHETIC-CRITERION"):
             self.assertNotIn(sentinel, sent)
             self.assertNotIn(sentinel, json.dumps(saved))
@@ -144,7 +151,7 @@ class StructuredGradingUITests(fixtures.UITestCase):
         self.assertEqual(status, 200)
         initial = json.loads(body)
         self.assertTrue(initial["structured"]["available"])
-        self.assertEqual([item["answer_id"] for item in initial["materials"]], ["legacy-one", "legacy-two"])
+        self.assertEqual([item["answer_id"] for item in initial["materials"]], ["q1", "q2"])
         self.assertIn("SYNTHETIC-OFFICIAL-ONE", initial["materials"][0]["reference_solution"])
         self.assertEqual(initial["materials"][0]["rubric"][0]["max_points"], 2)
         grader = ScriptedGrader([rubric_response(1), verdict()])
@@ -187,8 +194,8 @@ class StructuredGradingUITests(fixtures.UITestCase):
                 self.assertEqual(len(grader.calls), 6 if references else 8)
                 self.assertTrue(all(item["review_required"] for item in assessment["results"]))
 
-    def test_missing_canonical_question_is_zero_with_full_denominator_without_extra_call(self):
-        run_id, _ = self.solve(ANSWERS[:1])
+    def test_legacy_missing_canonical_question_is_zero_with_full_denominator_without_extra_call(self):
+        run_id, _ = self.solve(ANSWERS[:1], legacy=True)
         assessment, grader = self.assess(run_id, [rubric_response(2)])
         score = assessment["exam_score"]
         self.assertEqual(score["percent"], 25)
@@ -198,6 +205,21 @@ class StructuredGradingUITests(fixtures.UITestCase):
         self.assertEqual(len(grader.calls), 3)
         self.assertEqual(score["items"][1]["basis"], "missing_answer")
         self.assertIsNone(score["items"][1]["answer_id"])
+
+    def test_failed_question_solve_stays_unknown_instead_of_counting_as_wrong(self):
+        run_id, solver = self.solve(ANSWERS[:1])
+        record = self.app.exam_run_detail(run_id)
+        self.assertEqual(len(solver.calls), 2)
+        self.assertEqual(record["question_results"][1]["status"], "invalid_output")
+        assessment, grader = self.assess(run_id, [rubric_response(2)])
+        score = assessment["exam_score"]
+        self.assertEqual(score["status"], "incomplete")
+        self.assertEqual(score["failed_count"], 1)
+        self.assertEqual(score["missing_count"], 0)
+        self.assertEqual(score["points"], 2)
+        self.assertIsNone(score["percent"])
+        self.assertIsNone(score["items"][1]["points"])
+        self.assertEqual(len(grader.calls), 3)
 
     def test_failed_and_unassessable_grades_do_not_become_zero_or_final_exam_percent(self):
         (self.bundle / "rubric.json").unlink()
@@ -286,8 +308,8 @@ class StructuredGradingUITests(fixtures.UITestCase):
         original = self.app.exam_run_detail(run_id)
         materials = self.app.exam_assessments(run_id)["materials"]
         replacements = [
-            {"answer_id": "legacy-one", "text": "SYNTHETIC-WRONG: two plus two is five.", "selected_option": None},
-            {"answer_id": "legacy-two", "text": "SYNTHETIC-WRONG: three plus three is five, option A.", "selected_option": "A"},
+            {"answer_id": "q1", "text": "SYNTHETIC-WRONG: two plus two is five.", "selected_option": None},
+            {"answer_id": "q2", "text": "SYNTHETIC-WRONG: three plus three is five, option A.", "selected_option": "A"},
         ]
         tested, grader = self.assess(run_id, [rubric_response(0), verdict("incorrect")],
                                       test_answers=replacements)
@@ -319,7 +341,7 @@ class StructuredGradingUITests(fixtures.UITestCase):
             (self.bundle / filename).unlink()
         source = self.output / "legacy.paddle.md"
         source.write_text("# Invented legacy exam\n1. Two plus two?\n2. Choose 3+3: A. 5 B. 6\n")
-        run_id, solver = self.solve()
+        run_id, solver = self.solve(legacy=True)
         original = self.app.exam_run_detail(run_id)
         self.assertIsNone(original.get("structured_questions"))
         self.write_document("questions.json", question_document())

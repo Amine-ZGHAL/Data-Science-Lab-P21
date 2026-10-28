@@ -1,8 +1,8 @@
 # ETH exam baseline evaluation
 
 Current scope: measure a model's accuracy on D-MAVT exams using a direct baseline.
-No model training is needed. In the browser, the complete extracted exam is sent
-in one model request, with no tools and no app-set output-token ceiling.
+No model training is needed. In the browser, each question is solved in a separate
+model request with its text and linked diagrams, no tools and no app-set output-token ceiling.
 Answers are displayed by problem/subpart. Structured exams get a provisional
 model score, with optional human review kept separate.
 
@@ -51,17 +51,26 @@ For a real exam:
 1. Select a structured exam or a Markdown extraction. Structured inputs contain
    the question inventory, shared context and MCQ choices. Default Markdown
    retains printed answers, so ensure it contains only solver-allowed material.
-   Figures are omitted; extraction errors and missing diagrams can affect results.
-2. Select a model and start the baseline. The **whole exam is sent once**, with
-   instructions to label each problem and subpart. Structured inputs include
-   canonical question IDs, and only the question document is read for solving.
-   Previous answers, manual grades and notes are never added to the solver
-   request. Each new run starts independently and preserves earlier runs.
+   New extractions retain diagram crops; older outputs need re-extraction to
+   recover omitted figures. Extraction or diagram-association errors can affect results.
+2. Select a model and start the baseline. **Each question or separately labelled
+   subpart gets its own request**, with its MCQ choices, relevant shared
+   instructions/data and linked images. Select a vision-capable model for exams
+   with diagrams. Structured inputs use their existing question inventory;
+   Markdown inputs first receive a separate question-structuring model request.
+   Canonical IDs and labels are assigned locally to each answer. Solver requests
+   exclude other questions, previous answers, reference solutions, rubrics and
+   grading feedback. Each request starts a fresh conversation. Dependent subparts
+   retain their shared problem statement, but do not receive earlier model answers.
 3. Open a saved run to see its model, settings, answer parts, status, runtime and
-   token usage. Previous outcomes and grades are grouped under their exam.
+   token usage and diagrams. Per-question progress and outcomes are saved after each request;
+   one failure does not discard other answers. Previous outcomes and grades are
+   grouped under their exam. Historical whole-exam runs remain readable.
 4. Choose a grader model and press **Grade exam**. Available solutions and rubrics
    are loaded for grading, and the latest provisional exam score appears first.
-   Inspect each question's assessment and reasoning below it. Markdown runs
+   Use a vision-capable grader: every vote and blind reference-generation request
+   receives the same question diagrams as the solver.
+   Inspect each question's assessment and reasoning below it. Older Markdown runs
    without a matching structured inventory offer **Assess answers** instead.
 5. Optionally open **Human review**. An untouched draft can start from the model
    score, including zero marks for unanswered questions. Edit marks or notes and
@@ -82,6 +91,22 @@ exam text is sent to Swiss AI only for those explicit solve/assessment actions.
 Assessment requests also include the selected answer and its supplied reference
 materials. Solver requests never include those materials or grading feedback.
 Answers, assessments, manual grades and notes stay in ignored local results.
+
+Diagram links are optional `images` lists in `questions.json`, for example
+`"images": ["assets/page_0001_figure_0001.png"]`. Paths are relative to the
+bundle; shared diagrams can appear on multiple subparts. Only those explicit
+PNG/JPEG files are read. Markdown-only extractions instead use the extractor's
+hash-matched `<stem>.images.json` sidecar to link crops in the preparation pass.
+Keep the Markdown, sidecar and adjacent asset folder together. Missing or damaged
+linked images fail explicitly; no request silently removes them. No remote image
+URLs are fetched. The UI previews diagrams by question. Model vision support is
+chosen by the user; the app does not guess it from a model name.
+
+Runs freeze the linked pixels, paths and SHA-256 hashes; grading and retries use
+those snapshots without reopening source images. Historical text-only runs stay
+text-only and are labelled accordingly. Reference/solution-only images are not
+attached to solver requests. For combined question-and-solution PDFs, verify the
+question links locally because automatic diagram association can be imperfect.
 
 ## Model assessment
 
@@ -118,6 +143,20 @@ and problem/subpart labels. Structured question matching uses a canonical ID
 only when labels agree, otherwise an unambiguous label match; conflicting or
 ambiguous matches are rejected.
 
+Grading uses streaming inference, including independent reference generation.
+Each stream closes as soon as its final-answer channel contains one complete JSON
+object passing the full response schema. Rubric results must include every
+criterion with valid points and reasons; a verdict alone cannot end a request.
+Reasoning-channel text is ignored, and partial or invalid JSON never becomes a
+grade. All three votes still run separately. No output-token cap is introduced.
+
+Closing the connection requests cancellation on a best-effort basis; stopping
+upstream generation or billing depends on the provider. Streaming cannot skip
+reasoning before the final answer appears. Early closure often precedes final
+usage metadata, so unavailable token counts stay unknown. Unsupported or failed
+streams fail the attempt without an automatic nonstreaming retry. Solver and PDF
+structuring requests keep their existing nonstreaming behavior.
+
 ### Model exam score
 
 The score uses the complete structured question inventory, including unanswered
@@ -128,7 +167,9 @@ provided point allocations determine its weight. If any allocation is missing,
 - Rubric grades contribute their earned fraction of the criterion total.
 - Without a rubric, verdicts become estimated fractions: correct = 1,
   partially correct = 0.5, incorrect = 0. These are estimates, not official marks.
-- Missing solver answers contribute zero and remain in the denominator.
+- Historical missing solver answers contribute zero and remain in the denominator.
+- Recorded per-question solver failures or unfinished requests remain unscored;
+  they never turn into an apparently completed exam score.
 - Failed, unassessable or unfinished assessments leave the exam percentage
   unavailable. Assessing a subset does not produce a whole-exam score.
 - Conflicting printed maxima and rubric totals also make the score unavailable.
@@ -170,6 +211,8 @@ Code boundaries are deliberately small:
   into a common case; replace adapters when either input format changes.
 - `structured_exams.py`: validates question/reference documents, renders solver
   inputs, and matches questions to answers for grading.
+- `question_solver.py`: prepares question-only inventories from Markdown and
+  makes isolated solver requests without owning storage or credentials.
 - `exams.py`: discovers exams, freezes question snapshots, and links compatible
   saved Markdown runs to structured inventories.
 - `exam_scoring.py`: combines per-answer assessments over the full inventory.
@@ -183,7 +226,7 @@ Code boundaries are deliberately small:
 - `ui_server.py` and `web/`: local actions and display. The offline demo disables
   live assessment; tests use invented cases and fake model responses.
 
-Whole-exam requests wait up to 3600 seconds (one hour) of socket inactivity for
+Model requests wait up to 3600 seconds (one hour) of socket inactivity for
 a response by default. Connection establishment and model listing have separate
 30-second limits. An existing `SWISSAI_TIMEOUT_SECONDS` setting in `.env` overrides
 the default; set it to `3600` locally for one hour, then restart the UI server.

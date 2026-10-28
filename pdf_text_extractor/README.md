@@ -3,7 +3,7 @@
 Convert one explicitly selected exam PDF into LLM-readable Markdown using
 PaddleOCR-VL 1.6 locally, with LaTeX for recognized equations and tables that
 may use HTML. This program transcribes documents; it does not answer or grade
-questions. Figures are replaced with placeholders. An optional Swiss AI step
+questions. Available Paddle figure crops are retained as local PNG images. An optional Swiss AI step
 can organize the transcription and explicitly supplied reference documents
 into separate JSON files that the exam UI imports for solving and grading.
 
@@ -43,7 +43,8 @@ uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_te
    may use HTML). Keep numbering and footnotes by setting
    `markdown_ignore_labels=[]`. Chart interpretation, seal recognition, image
    block OCR, orientation correction, and document unwarping are disabled.
-5. Replace exported picture references with figure placeholders. Require one
+5. Keep actual Paddle image crops, their captions, and stable figure/page IDs.
+   Missing crops become explicit placeholders; whole-page images are never a fallback. Require one
    result per source page, sort by page index, mark empty pages, and reject a
    missing/duplicate page or an entirely empty transcription before writing.
 
@@ -80,6 +81,7 @@ and [pipeline reference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_
 | `pdf` | One existing local PDF file. |
 | `-o`, `--output` | New `.md` destination; relative paths use the shell's working directory. |
 | `--device` | `cpu` (default), or `gpu:0` with a separate CUDA setup. |
+| `--omit-images` | Opt into text-only extraction with figure placeholders. |
 | `--structure` | After extraction, send the selected text to Swiss AI to create a structured exam bundle. |
 | `--exam-id` | Stable exam identifier, required with `--structure`, such as `mechanics_2025`. |
 | `--solutions-pdf` | Optional, explicitly selected solution PDF for the structuring step. |
@@ -92,16 +94,26 @@ The default destination is `output/<PDF filename stem>.paddle.md` beside the
 script, regardless of the shell's working directory. The output uses:
 
 - `<!-- PDF page N -->` to identify source pages;
+- local PNG image links and `<!-- FIGURE page_0001_figure_0001; PDF page 1 -->`
+  markers for retained crops;
 - `[FIGURE OMITTED: consult the original PDF if this question depends on it.]`
-  where a figure is omitted;
+  where Paddle supplied no usable crop, or `--omit-images` was selected;
 - `[NO TEXT EXTRACTED ON THIS PAGE: check the original PDF.]` for empty pages.
 
 The script writes UTF-8 Markdown with exclusive creation to prevent accidental
 overwrites, including an output created while inference was running. The
-terminal reports the output path, page count, omitted figures, elapsed time,
+terminal reports the output path, page count, retained crops, elapsed time,
 and empty-page warnings. Exit codes are `0` after writing output, `1` for
 handled extraction/write failures, and `2` for invalid command-line syntax.
 Empty-page warnings alone do not make a run fail.
+
+For `your-exam.paddle.md`, retained crops live in
+`your-exam.paddle.assets/page_0001_figure_0001.png`. The adjacent
+`your-exam.paddle.images.json` records `schema_version: 1`, the Markdown's
+`markdown_sha256`, and an `images` list containing each `id`, relative `path`,
+and `source_page`. These files are written before structuring starts. Text-only
+exports have no image sidecar. Keep the Markdown, sidecar, and asset folder
+together; editing the Markdown invalidates its inventory hash.
 
 ## Optional structured exam bundle
 
@@ -155,7 +167,8 @@ The fresh bundle contains:
 
 | File | Contents |
 | --- | --- |
-| `questions.json` | Required question inventory: exam/shared context, labelled questions and subparts, MCQ choices, source pages, and any printed maximum marks. |
+| `questions.json` | Required question inventory: exam/shared context, labelled questions and subparts, MCQ choices, source pages, optional linked images, and printed maximum marks. |
+| `assets/*.png` | Only primary-exam crops explicitly linked to questions; a shared diagram is copied once. |
 | `solutions.json` | Only nonempty solutions extracted from an explicitly supplied solution document, aligned to question IDs. |
 | `rubric.json` | Only actual grading criteria with points found in the supplied solution or rubric document. A total mark allocation alone is not a rubric. |
 | `manifest.json` | Source hashes, model, token usage, prompt version, and extraction/review metadata. |
@@ -163,7 +176,10 @@ The fresh bundle contains:
 Question documents contain `schema_version`, `exam_id`, `context`, `questions`,
 `review_required`, and `warnings`. Each question has `question_id`, `problem`,
 `subproblem`, `question`, `context`, `choices` (`label`/`text` pairs),
-`source_pages`, and `max_points`. Solution records contain `question_id`,
+`source_pages`, and `max_points`. Optional `images` lists bundle-relative paths,
+for example `["assets/page_0001_figure_0001.png"]`; older text-only questions
+remain valid. A question may link up to eight crops totalling 20 MiB, with each
+crop at most 8 MiB and the unique exam crops at most 32 MiB. Solution records contain `question_id`,
 `solution`, `selected_option`, and `source_pages`. Rubric records contain
 `question_id`, `criteria` (`id`, `description`, `max_points`), `source`
 (`solutions` or `rubric`), and `source_pages`.
@@ -172,12 +188,18 @@ The step extracts supplied references rather than generating missing solutions
 or rubrics. Labels must align strictly. All structured documents have
 `review_required: true`; this is informational and does not block import or
 grading. Question coverage, equations and reference alignment can still contain
-errors. Omitted figures are flagged; structuring does not recover diagrams or
-establish correctness.
+errors. The question pass uses only the primary exam's explicit crop inventory.
+Solution/rubric-only assets are never loaded into that inventory. For a combined
+question-and-solution PDF, marker placement and context guide the model to omit
+solution figures. Ambiguous or unlinked crops are excluded with warnings; this
+association can still be wrong and should be checked locally. No whole-page
+fallback is used, since it could include printed solutions. Missing crops remain
+flagged. These warnings do not add an approval gate.
 
 All model results are validated before a fresh destination directory is
-created. Each JSON file is flushed and synced; `manifest.json` is written last
-as the completion marker. A directory without it is incomplete. Handled
+created. Linked crops, reference documents and `manifest.json` are written and
+synced first. `questions.json` is published atomically last, so the UI cannot
+discover a partly written export. Handled
 failures remove newly created bundle files. Existing destinations and symlink
 paths are rejected. Bundle directories use owner-only `0700` permissions and
 files use `0600`; keep custom destinations private and Git-ignored too. Source
@@ -187,7 +209,7 @@ text and reference material must not enter public repos or cloud tools.
 
 The UI discovers `output/<bundle>/questions.json` alongside flat Markdown files.
 Refresh the exam list after structuring. The baseline reads only the question
-document; **Grade exam** loads optional solutions and rubrics and produces a
+document and its linked diagrams; **Grade exam** loads optional solutions and rubrics and produces a
 provisional model score over the question inventory. **Human review** is optional.
 Browsing or importing files makes no model request.
 
@@ -206,7 +228,10 @@ Misclassified text can be omitted with a figure. Questions requiring a diagram
 still need that diagram; the extractor does not invent figure descriptions.
 Default Markdown retains instructions and any printed answers. Optional
 structuring creates separate, provisional question/reference records; human
-review is available. No images or grades are exported by the extractor.
+review is available. Crops preserve the pixels Paddle supplied, including labels;
+OCR layout errors can still crop a diagram incorrectly. No grades are exported.
+Older exports that contain only figure placeholders need a fresh extraction to
+recover diagrams.
 
 ## Tests
 
@@ -228,7 +253,7 @@ For the complete GPU guide, see [README_GPU.md](README_GPU.md), including
 model details, installation, conversion examples, and troubleshooting.
 
 `extract_paddle_gpu.py` uses the same PaddleOCR-VL 1.6 model, native backend,
-page validation, figure placeholders, and overwrite protection as
+page validation, retained diagram crops, optional figure placeholders, and overwrite protection as
 `extract_paddle.py`. It explicitly selects `gpu:0` and checks CUDA availability
 before opening the selected PDF. It fails if GPU support is missing.
 

@@ -12,6 +12,7 @@ import json
 import math
 import time
 
+from .grading_contracts import bounded_text
 from .solver import parse_object
 from .storage import HarnessError, finite_number, valid_id
 
@@ -80,6 +81,31 @@ def _rubric_reference(reference: dict) -> list[dict]:
     return criteria
 
 
+def _rubric_response(response: dict, criteria: list[dict]) -> dict:
+    """Validate the complete scoring object before a stream may be closed."""
+    if (not isinstance(response, dict)
+            or set(response) != {"scores", "review_required", "review_reason"}
+            or type(response["review_required"]) is not bool
+            or not bounded_text(response["review_reason"], 10_000, empty=True)
+            or not isinstance(response["scores"], list)
+            or (response["review_required"] and not response["review_reason"].strip())):
+        raise HarnessError("Grader response does not match the required scoring schema.")
+    limits = {criterion["id"]: criterion["max_points"] for criterion in criteria}
+    scored = {}
+    for item in response["scores"]:
+        if (not isinstance(item, dict) or set(item) != {"criterion_id", "points", "reason"}
+                or not isinstance(item["criterion_id"], str)
+                or item["criterion_id"] not in limits or item["criterion_id"] in scored
+                or not finite_number(item["points"])
+                or not 0 <= item["points"] <= limits[item["criterion_id"]]
+                or not bounded_text(item["reason"], 10_000)):
+            raise HarnessError("Grader response does not match the required scoring schema.")
+        scored[item["criterion_id"]] = item
+    if set(scored) != set(limits):
+        raise HarnessError("Grader response does not match the required scoring schema.")
+    return scored
+
+
 def grade_rubric(client, question: dict, prediction: dict | None,
                  reference: dict, max_tokens: int | None = None) -> dict:
     """Grade through the caller's SwissClient; model grades are provisional.
@@ -119,33 +145,17 @@ def grade_rubric(client, question: dict, prediction: dict | None,
         raise HarnessError("Invalid rubric grading input.") from None
     started = time.monotonic()
     try:
-        completion = client.complete(messages, max_tokens=max_tokens)
+        stream = getattr(client, "complete_json", None)
+        completion = (stream(messages, max_tokens=max_tokens,
+                             validate=lambda response: _rubric_response(response, criteria))
+                      if callable(stream) else client.complete(messages, max_tokens=max_tokens))
     except Exception:
         raise HarnessError("Grader request failed; provider details suppressed.") from None
     if getattr(completion, "finish_reason", None) != "stop":
         raise HarnessError("Grader response was truncated or did not finish normally.")
     try:
         response = parse_object(completion.content)
-        if (set(response) != {"scores", "review_required", "review_reason"}
-                or type(response["review_required"]) is not bool
-                or not isinstance(response["review_reason"], str)
-                or not isinstance(response["scores"], list)):
-            raise ValueError
-        if response["review_required"] and not response["review_reason"].strip():
-            raise ValueError
-        limits = {criterion["id"]: criterion["max_points"] for criterion in criteria}
-        scored = {}
-        for item in response["scores"]:
-            if (not isinstance(item, dict) or set(item) != {"criterion_id", "points", "reason"}
-                    or not isinstance(item["criterion_id"], str)
-                    or item["criterion_id"] not in limits or item["criterion_id"] in scored
-                    or not finite_number(item["points"])
-                    or not 0 <= item["points"] <= limits[item["criterion_id"]]
-                    or not isinstance(item["reason"], str) or not item["reason"].strip()):
-                raise ValueError
-            scored[item["criterion_id"]] = item
-        if set(scored) != set(limits):
-            raise ValueError
+        scored = _rubric_response(response, criteria)
         usage = {"input_tokens": completion.input_tokens, "output_tokens": completion.output_tokens}
         if any(value is not None and (type(value) is not int or value < 0) for value in usage.values()):
             raise ValueError

@@ -1,4 +1,4 @@
-"""Local extracted-exam catalog, one-call baseline runs, and manual marks.
+"""Local exam catalog, isolated question runs, legacy whole-exam runs and marks.
 
 This module imports neither the PDF extractor nor credential loading. Only the
 running local application reads exam Markdown; development uses invented data.
@@ -21,10 +21,15 @@ import uuid
 from .storage import HarnessError, finite_number, strict_json
 from .client import ClientError, EmptyAnswerError
 from .structured_exams import render_questions, validate_documents, validate_questions
+from .question_solver import (PREPARATION_FIELDS, QUESTION_RESULT_FIELDS, prepare_questions,
+                              request_totals, solve_question, structured_preparation,
+                              validate_request_record)
+from .image_assets import (load_markdown_images, load_question_images, link_question_images,
+                           validate_image_snapshots)
 
 
 MAX_EXAM_BYTES = 4 * 1024 * 1024
-MAX_RUN_BYTES = 24 * 1024 * 1024
+MAX_RUN_BYTES = 128 * 1024 * 1024
 MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
 MAX_ANSWERS = 500
 EXAM_ID = re.compile(r"exam_[0-9a-f]{32}\Z")
@@ -188,6 +193,105 @@ def _validate_grading(grading, answers: list[dict]) -> None:
         raise HarnessError("Invalid saved grading totals.")
 
 
+def _validate_linked_inventory(original: dict, linked: dict) -> None:
+    """A later reference bundle must retain every attempted or missing question."""
+    labels = lambda question: (question["problem"].strip(), question["subproblem"].strip())
+    targets = {question["question_id"]: question for question in linked["questions"]}
+    by_label = {}
+    for question in linked["questions"]:
+        by_label.setdefault(labels(question), []).append(question)
+    used = set()
+    for question in original["questions"]:
+        target = targets.get(question["question_id"])
+        if target is not None:
+            candidates = [target] if labels(target) == labels(question) else []
+        else:
+            candidates = by_label.get(labels(question), [])
+        if len(candidates) != 1 or candidates[0]["question_id"] in used:
+            raise HarnessError("The matching bundle must preserve every saved question with compatible IDs and unambiguous problem/subpart labels.")
+        used.add(candidates[0]["question_id"])
+    if len(used) != len(linked["questions"]):
+        raise HarnessError("The matching bundle has a different question inventory. Preserve every saved question before grading this run.")
+
+
+def _validate_question_execution(record: dict) -> None:
+    if record.get("execution_mode") != "per_question":
+        raise HarnessError("Invalid saved exam execution mode.")
+    questions = record.get("structured_questions")
+    prepared = record.get("solver_questions")
+    if prepared is not None:
+        prepared = validate_questions(prepared)
+        if questions is not None or prepared["exam_id"] != record["exam_id"]:
+            raise HarnessError("Invalid prepared question inventory.")
+        questions = prepared
+    if questions is not None:
+        questions = validate_questions(questions)
+    preparation = record.get("question_preparation")
+    results = record.get("question_results")
+    if not isinstance(results, list) or len(results) > MAX_ANSWERS:
+        raise HarnessError("Invalid saved question results.")
+    if preparation is not None:
+        validate_request_record(preparation, fields=PREPARATION_FIELDS)
+        if preparation["source"] == "structured":
+            if record.get("structured_questions") is None or preparation != structured_preparation():
+                raise HarnessError("Invalid structured question preparation.")
+        elif preparation["source"] == "model":
+            if (record.get("structured_questions") is not None or preparation["api_calls"] != 1
+                    or (preparation["status"] == "ok") != (prepared is not None)):
+                raise HarnessError("Invalid model question preparation.")
+        else:
+            raise HarnessError("Invalid question preparation source.")
+    elif record["status"] != "running" or results:
+        raise HarnessError("Missing question preparation record.")
+    inventory = questions["questions"] if questions is not None else []
+    if any(question.get("images") for question in inventory) and "question_images" not in record:
+        raise HarnessError("This image-bearing run is missing its diagram snapshots.")
+    if "question_images" in record:
+        mapping = record["question_images"]
+        by_id = {question["question_id"]: question for question in inventory}
+        if not isinstance(mapping, dict) or set(mapping) - set(by_id):
+            raise HarnessError("Saved diagrams do not match the question inventory.")
+        for identifier, images in mapping.items():
+            images = validate_image_snapshots(images)
+            if [image["path"] for image in images] != by_id[identifier].get("images", []):
+                raise HarnessError("Saved question diagrams have different linked paths.")
+        if any(question.get("images", []) != [image["path"] for image in mapping.get(question["question_id"], [])]
+               for question in inventory):
+            raise HarnessError("A saved question is missing its diagram snapshots.")
+    if len(results) > len(inventory) or (results and preparation is None):
+        raise HarnessError("Question results do not match the saved inventory.")
+    answers = []
+    for item, question in zip(results, inventory):
+        validate_request_record(item, fields=QUESTION_RESULT_FIELDS)
+        if (item["api_calls"] != 1 or any(item[key] != question[key]
+                for key in ("question_id", "problem", "subproblem"))):
+            raise HarnessError("A question result has different IDs or labels.")
+        answer = item["answer"]
+        if answer is not None:
+            _validate_answers([answer])
+            if (item["status"] not in ("ok", "truncated") or answer["id"] != question["question_id"]
+                    or any(answer[key] != question[key] for key in ("problem", "subproblem"))):
+                raise HarnessError("A saved question answer has mismatched identity or status.")
+            answers.append(answer)
+        elif item["status"] == "ok":
+            raise HarnessError("A completed question needs an answer.")
+        if item["status"] == "ok" and item["finish_reason"] != "stop":
+            raise HarnessError("A completed question must finish normally.")
+    if answers != record["answers"] or record["raw_response"] != "":
+        raise HarnessError("Combined answers do not match the saved question results.")
+    totals = request_totals(preparation, results)
+    if (type(record.get("api_calls")) is not int or record["api_calls"] != totals["api_calls"]
+            or record["usage"] != totals["usage"]):
+        raise HarnessError("Question request totals do not match the saved run.")
+    if record["status"] != "running":
+        if questions is not None and len(results) != len(inventory):
+            raise HarnessError("The per-question run stopped before every question was attempted.")
+        expected = ("ok" if results and all(item["status"] == "ok" for item in results)
+                    else "truncated" if answers else "failed")
+        if record["status"] != expected:
+            raise HarnessError("The saved exam status does not match its question results.")
+
+
 def _validate_record(record, run_id: str) -> None:
     required = {"id", "exam_id", "exam_title", "exam_filename", "exam_sha256",
                 "exam_markdown", "created_at", "model", "budget", "status", "error",
@@ -237,6 +341,10 @@ def _validate_record(record, run_id: str) -> None:
                 or (diagnostic["reasoning_tokens"] is not None and
                     (type(diagnostic["reasoning_tokens"]) is not int or diagnostic["reasoning_tokens"] < 0))):
             raise HarnessError("Invalid saved response diagnostics.")
+    if "execution_mode" in record:
+        _validate_question_execution(record)
+    elif any(key in record for key in ("solver_questions", "question_results", "question_preparation")):
+        raise HarnessError("Question results require a per-question execution mode.")
     _validate_grading(record["grading"], record["answers"])
     history = record["grade_history"]
     if not isinstance(history, list) or len(history) != record["grading"]["revision"]:
@@ -257,6 +365,9 @@ def _run_summary(record: dict) -> dict:
             "model": record["model"], "status": record["status"],
             "reasoning_effort": record.get("reasoning_effort"),
             "answer_count": len(record["answers"]), "budget": record["budget"],
+            "execution_mode": record.get("execution_mode", "whole_exam"),
+            "question_count": len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", [])) or None,
+            "completed_count": len(record.get("question_results", [])),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
                         "summary": grading["summary"]}}
@@ -402,6 +513,7 @@ class ExamStore:
         path = sources.get(exam_id)
         available = path is not None
         structured_questions = structured_bundle = None
+        question_images, image_inventory, image_error = {}, [], None
         if path is None:
             if not history:
                 raise HarnessError("This exam is not available in the local catalog.")
@@ -410,13 +522,22 @@ class ExamStore:
             filename, title = latest["exam_filename"], latest["exam_title"]
             structured_questions = latest.get("structured_questions")
             structured_bundle = latest.get("structured_bundle")
+            question_images = latest.get("question_images", {})
         else:
             if path.name == "questions.json":
                 structured_questions = validate_questions(strict_json(_read_text(path, MAX_STRUCTURED_BYTES)))
                 structured_bundle = path.parent.name
                 markdown = render_questions(structured_questions)
+                try:
+                    question_images = load_question_images(path.parent, structured_questions)
+                except HarnessError as exc:
+                    image_error = str(exc)
             else:
                 markdown = _read_text(path, MAX_EXAM_BYTES)
+                try:
+                    image_inventory = load_markdown_images(path, markdown)
+                except HarnessError as exc:
+                    image_error = str(exc)
             if not markdown.strip():
                 raise HarnessError("The extracted exam is empty.")
             if len(markdown.encode("utf-8")) > MAX_EXAM_BYTES:
@@ -426,6 +547,8 @@ class ExamStore:
         pages = {int(value) for value in PAGE_MARKER.findall(markdown)}
         omitted = markdown.count("[FIGURE OMITTED:")
         warnings = list(self.history_warnings)
+        if image_error:
+            warnings.append(image_error + " Saved runs remain available; restore the extraction before starting a new run.")
         if structured_questions is not None:
             warnings.extend(structured_questions.get("warnings", []))
         if omitted or "Figures are omitted." in markdown:
@@ -438,6 +561,7 @@ class ExamStore:
                 "markdown": markdown, "sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
                 "page_count": len(pages) or None, "figures_omitted": omitted,
                 "structured_questions": structured_questions, "structured_bundle": structured_bundle,
+                "question_images": question_images, "image_inventory": image_inventory, "image_error": image_error,
                 "warnings": warnings, "runs": [_run_summary(record) for record in history]}
 
     def structured_bundle_for_run(self, run: dict) -> dict | None:
@@ -461,11 +585,13 @@ class ExamStore:
                 except (HarnessError, AttributeError, TypeError):
                     continue
             if not matches:
-                return None
+                return validate_documents(run["solver_questions"]) if run.get("solver_questions") is not None else None
             if len(matches) != 1:
                 raise HarnessError("More than one structured bundle matches this run. Keep one matching bundle in the catalog.")
             current_questions = matches[0]
             questions = validate_questions(strict_json(_read_text(current_questions, MAX_STRUCTURED_BYTES)))
+            if run.get("solver_questions") is not None:
+                _validate_linked_inventory(validate_questions(run["solver_questions"]), questions)
             directory = current_questions.parent
         else:
             questions = validate_questions(questions)
@@ -492,12 +618,17 @@ class ExamStore:
             raise HarnessError("This saved exam run is missing, incomplete or damaged.") from None
         return record
 
-    def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None) -> str:
+    def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
+                 *, per_question: bool = False) -> str:
+        if type(per_question) is not bool:
+            raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional output-token budget must be an integer of at least 512.")
         exam = self.exam(exam_id)
         if not exam["available"]:
             raise HarnessError("Restore the extracted exam output before starting a new run.")
+        if exam.get("image_error"):
+            raise HarnessError(exam["image_error"])
         model = getattr(client, "model", None)
         if not isinstance(model, str) or not model.strip() or len(model) > 512:
             raise HarnessError("Select a valid model for the exam run.")
@@ -514,6 +645,11 @@ class ExamStore:
         if exam.get("structured_questions") is not None:
             record["structured_questions"] = exam["structured_questions"]
             record["structured_bundle"] = exam["structured_bundle"]
+        if per_question:
+            record["question_images"] = exam["question_images"]
+            return self._run_questions(record, client, budget, progress, image_inventory=exam["image_inventory"])
+        if exam["question_images"] or exam["image_inventory"]:
+            raise HarnessError("Exams with diagrams require the per-question solver. Choose the exam interface.")
         # Save the exact input before making the only request, including if the
         # process later stops or the provider returns no usable answer.
         self._write(record)
@@ -568,6 +704,58 @@ class ExamStore:
         if progress:
             progress("Exam response saved; ready for manual grading")
         return run_id
+
+    def _run_questions(self, record: dict, client, budget, progress, *, image_inventory=None) -> str:
+        started = time.monotonic()
+        record.update(execution_mode="per_question", question_results=[], question_preparation=None,
+                      api_calls=0, usage={"input_tokens": 0, "output_tokens": 0})
+        self._write(record)
+        questions = record.get("structured_questions")
+        if questions is None:
+            if progress:
+                progress("Preparing questions from the extracted exam")
+            questions, preparation = prepare_questions(client, record["exam_markdown"],
+                                                       exam_id=record["exam_id"], budget=budget,
+                                                       image_inventory=image_inventory)
+            record["question_preparation"] = preparation
+            if questions is not None:
+                record["solver_questions"] = questions
+                record["question_images"] = link_question_images(questions, image_inventory or [])
+        else:
+            record["question_preparation"] = structured_preparation()
+        record.update(request_totals(record["question_preparation"], []))
+        record["latency_seconds"] = round(time.monotonic() - started, 4)
+        if questions is None:
+            record.update(status="failed", error=record["question_preparation"]["error"])
+            self._write(record)
+            if progress:
+                progress("Question preparation failed; no solving requests were sent")
+            return record["id"]
+        self._write(record)
+        for index, question in enumerate(questions["questions"], 1):
+            if progress:
+                progress(f"Solving question {index} of {len(questions['questions'])}")
+            result = solve_question(client, question, shared_context=questions["context"], budget=budget,
+                                    images=record["question_images"].get(question["question_id"], []))
+            record["question_results"].append(result)
+            if result["answer"] is not None:
+                record["answers"].append(result["answer"])
+            items = [{"id": answer["id"], "problem": answer["problem"],
+                      "subproblem": answer["subproblem"], "points": None,
+                      "max_points": 1, "notes": ""} for answer in record["answers"]]
+            record["grading"].update(items=items, summary=_summary(items, False))
+            record.update(request_totals(record["question_preparation"], record["question_results"]))
+            record["latency_seconds"] = round(time.monotonic() - started, 4)
+            self._write(record)
+        failures = sum(result["status"] != "ok" for result in record["question_results"])
+        record["status"] = "ok" if not failures else "truncated" if record["answers"] else "failed"
+        record["error"] = (f"{failures} of {len(questions['questions'])} question requests did not finish successfully. See their saved diagnostics."
+                           if failures else None)
+        record["latency_seconds"] = round(time.monotonic() - started, 4)
+        self._write(record)
+        if progress:
+            progress("Question answers saved; ready for grading")
+        return record["id"]
 
     @contextmanager
     def _grading_lock(self):

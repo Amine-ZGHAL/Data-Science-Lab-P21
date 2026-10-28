@@ -49,7 +49,10 @@
   function summaryOf(run) { return run?.grading?.summary || run?.summary || run?.latest_score || {}; }
   function isFinal(run) { return run?.grading?.finalized === true || run?.finalized === true; }
   function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
+  function executionLabel(run) { return run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
+  function solverQuestions(run) { return run?.solver_questions || run?.structured_questions; }
   function runStatus(run) {
+    if (run?.execution_mode === "per_question" && run.status === "truncated") return "Partially solved";
     return {ok: "Baseline", failed: "Failed", truncated: "Truncated", invalid_output: "Review response", running: "Running"}[run?.status] || "Baseline";
   }
   async function canLeave() {
@@ -106,10 +109,14 @@
     if (exam.page_count) metadata.push(`${exam.page_count} ${exam.page_count === 1 ? "page" : "pages"}`);
     metadata.push(exam.structured_questions ? "Structured exam · automatic grading" : "Markdown extraction");
     $("exam-meta").textContent = metadata.filter(Boolean).join(" · ");
+    $("question-preparation-note").textContent = exam.structured_questions
+      ? "Each question or subpart is solved separately, using its text, relevant shared context, and linked images. Choose a vision-capable model for diagrams."
+      : "One preparation request first separates the Markdown exam into questions. Each question or subpart is then solved in a fresh request with its relevant context and linked images. Choose a vision-capable model for diagrams.";
     $("exam-markdown").textContent = exam.markdown || "The current extraction is unavailable. Previous runs retain their original exam text.";
+    renderExamImages(exam);
     const warnings = Array.isArray(exam.warnings) ? exam.warnings.slice() : [];
     if (exam.available === false) warnings.push("This extraction is no longer available. You can still review saved runs.");
-    if (exam.figures_omitted) warnings.push("This extraction contains figures. Image content is not included in this text-only baseline.");
+    if (exam.figures_omitted) warnings.push("This extraction reports omitted figures. Only linked diagram images can be sent with the questions.");
     $("exam-warnings").textContent = warnings.join(" "); $("exam-warnings").hidden = !warnings.length;
     renderHistory(); renderExams(); syncControls();
   }
@@ -121,7 +128,7 @@
     runs.forEach((run) => {
       const row = element("button", `run-history-item${state.run?.id === run.id ? " active" : ""}`);
       row.type = "button"; row.setAttribute("aria-pressed", String(state.run?.id === run.id));
-      const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", `${datetime(run.created_at)} · ${reasoningLabel(run)}`));
+      const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", `${datetime(run.created_at)} · ${executionLabel(run)} · ${reasoningLabel(run)}`));
       const score = element("span", "history-grade");
       const summary = summaryOf(run); const finalized = isFinal(run);
       score.append(element("strong", finalized ? "final-mark" : "", markLabel(summary, finalized)), element("small", "", run.status !== "ok" ? `${runStatus(run)} · review output` : finalized ? "Finalized" : "Manual grading"));
@@ -160,8 +167,37 @@
     const problem = item.problem ? `Problem ${item.problem}` : "Unlabelled problem";
     return item.subproblem ? `${problem} · ${item.subproblem}` : problem;
   }
+  function previewableImages(images) {
+    return (Array.isArray(images) ? images : []).filter((item) => item && ["image/png", "image/jpeg"].includes(item.mime_type)
+      && typeof item.data_url === "string" && item.data_url.startsWith(`data:${item.mime_type};base64,`)
+      && /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(item.data_url));
+  }
+  function imageGallery(images, title = "Saved question diagrams") {
+    const valid = previewableImages(images); if (!valid.length) return null;
+    const gallery = element("details", "question-image-gallery");
+    gallery.append(element("summary", "", `${title} · ${valid.length} ${valid.length === 1 ? "image" : "images"}`));
+    const grid = element("div", "question-image-grid");
+    valid.forEach((item, index) => {
+      const figure = element("figure", "question-image");
+      const label = typeof item.path === "string" && item.path ? item.path : `Diagram ${index + 1}`;
+      const picture = element("img"); picture.src = item.data_url; picture.alt = label; picture.loading = "lazy"; picture.decoding = "async";
+      picture.addEventListener("error", () => { picture.hidden = true; figure.append(element("p", "field-hint", "This saved image could not be displayed.")); }, {once: true});
+      figure.append(picture, element("figcaption", "", label)); grid.append(figure);
+    });
+    gallery.append(grid); return gallery;
+  }
+  function renderExamImages(exam) {
+    const container = $("exam-image-preview"); container.replaceChildren();
+    const byId = new Map((exam.structured_questions?.questions || []).map((question) => [question.question_id, question]));
+    Object.entries(exam.question_images || {}).forEach(([id, images]) => {
+      const question = byId.get(id);
+      const gallery = imageGallery(images, question ? `${partLabel(question)} · diagrams` : `Question ${id} · diagrams`);
+      if (gallery) container.append(gallery);
+    });
+    container.hidden = !container.children.length;
+  }
   function hasStructuredRun() {
-    return Array.isArray(state.run?.structured_questions?.questions) || state.structured?.available === true;
+    return Array.isArray(solverQuestions(state.run)?.questions) || state.structured?.available === true;
   }
   function isTestAssessment(assessment) { return assessment?.kind === "test"; }
   function latestGrading() { return state.assessments.find((assessment) => !isTestAssessment(assessment)); }
@@ -182,7 +218,7 @@
     primary.append(element("strong", `model-score-value${complete ? " complete" : ""}`, value));
     if (complete) primary.append(element("small", "", `${quantity(score.points)} / ${quantity(score.max_points)} points · ${score.total} questions`));
     else if (score) primary.append(element("small", "", `${score.graded_count || 0} / ${score.total || 0} questions assessed`));
-    else if (structured) primary.append(element("small", "", `${state.structured?.question_count ?? state.run.structured_questions?.questions?.length ?? 0} questions in the exam`));
+    else if (structured) primary.append(element("small", "", `${state.structured?.question_count ?? solverQuestions(state.run)?.questions?.length ?? 0} questions in the exam`));
     else primary.append(element("small", "", "No full exam inventory available"));
     const explanation = element("div", "model-score-explanation");
     if (!structured) {
@@ -439,6 +475,7 @@
       const status = {running: "Running", complete: "Complete", partial: "Partially complete", failed: "Failed"}[assessment.status] || "Saved";
       summary.append(title, element("span", `tag${assessment.status === "failed" || assessment.status === "partial" ? " failed" : ""}`, status)); entry.append(summary);
       const body = element("div", "assessment-record-body");
+      const cases = new Map((assessment.cases || []).map((item) => [item.question_id, item]));
       if (!isTest && assessment.exam_score) {
         const examScore = assessment.exam_score;
         body.append(element("p", "assessment-score", examScore.status === "complete" && Number.isFinite(examScore.percent)
@@ -451,13 +488,16 @@
         const label = assessment.answer_labels?.[item.question_id] || answers.get(item.question_id);
         candidate.append(element("summary", "", `Submitted custom answer · ${label ? partLabel(label) : item.question_id}`));
         if (item.answer?.selected_option) candidate.append(element("p", "custom-snapshot-option", `Chosen option: ${item.answer.selected_option}`));
-        candidate.append(element("pre", "markdown-source", item.answer?.text || "(Blank answer)")); body.append(candidate);
+        candidate.append(element("pre", "markdown-source", item.answer?.text || "(Blank answer)"));
+        const diagrams = imageGallery(item.images, "Diagrams saved for this test"); if (diagrams) candidate.append(diagrams);
+        body.append(candidate);
       });
       (assessment.results || []).forEach((result) => {
         const answer = assessment.answer_labels?.[result.question_id] || answers.get(result.question_id);
         const card = element("section", "assessment-result");
         const heading = element("div", "assessment-result-heading");
         heading.append(element("h4", "", answer ? partLabel(answer) : result.question_id), element("span", "assessment-mode", resultMode(result.mode))); card.append(heading);
+        const diagrams = imageGallery(cases.get(result.question_id)?.images, "Diagrams saved for this assessment"); if (diagrams) card.append(diagrams);
         const failed = result.status === "failed";
         const verdict = result.verdict ? String(result.verdict).replaceAll("_", " ") : failed ? "Assessment failed" : "Review required";
         card.append(element("strong", failed ? "assessment-verdict failed" : "assessment-verdict", verdict));
@@ -601,6 +641,49 @@
       card.append(grade); list.append(card);
     });
   }
+  function renderQuestionResults(run, reset = false) {
+    const savedResults = Array.isArray(run.question_results) ? run.question_results : [];
+    const panel = $("question-results-panel"); const container = $("question-results"); container.replaceChildren();
+    panel.hidden = run.execution_mode !== "per_question" && !savedResults.length;
+    if (reset) panel.open = false;
+    if (panel.hidden) return;
+    const inventory = solverQuestions(run)?.questions || [];
+    const byId = new Map(inventory.map((question) => [question.question_id, question]));
+    const savedById = new Map(savedResults.map((item) => [item.question_id, item]));
+    const results = inventory.map((question) => savedById.get(question.question_id) || {
+      question_id: question.question_id, problem: question.problem, subproblem: question.subproblem, status: "pending",
+    }).concat(savedResults.filter((item) => !byId.has(item.question_id)));
+    const total = results.length;
+    const answered = results.filter((item) => item.status === "ok").length;
+    const failed = results.filter((item) => ["failed", "invalid_output", "truncated"].includes(item.status)).length;
+    const remaining = Math.max(0, total - answered - failed);
+    $("question-results-summary").textContent = total
+      ? `${answered} / ${total} questions answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${remaining ? ` · ${remaining} unfinished` : ""}. Each question uses a separate request.${run.question_preparation?.source === "model" ? " Questions were first prepared from Markdown." : ""}`
+      : "No question responses were saved. Check the run’s error above for a preparation or connection failure.";
+    results.forEach((item) => {
+      const question = byId.get(item.question_id);
+      const record = element("details", "question-response");
+      const summary = element("summary");
+      const title = element("span", "question-response-title", partLabel(item.problem ? item : question || item));
+      const status = {ok: "Answered", truncated: "Incomplete", failed: "Failed", invalid_output: "Review response", running: "Running", pending: "Not started"}[item.status] || "Unfinished";
+      summary.append(title, element("span", `tag${["failed", "invalid_output", "truncated"].includes(item.status) ? " failed" : ""}`, status)); record.append(summary);
+      const body = element("div", "question-response-body");
+      const usage = item.usage || {}; const outputTokens = usage.output_tokens ?? usage.completion_tokens;
+      const metadata = [Number.isFinite(item.latency_seconds) ? `${quantity(item.latency_seconds)} s` : null,
+        Number.isFinite(outputTokens) ? `${quantity(outputTokens, 0)} output tokens` : null,
+        item.finish_reason ? `Finish: ${item.finish_reason}` : null].filter(Boolean);
+      if (metadata.length) body.append(element("p", "field-hint question-response-meta", metadata.join(" · ")));
+      const diagrams = imageGallery(run.question_images?.[item.question_id]); if (diagrams) body.append(diagrams);
+      if (item.error) body.append(element("p", "inline-error", item.error));
+      if (item.answer && typeof item.answer.answer === "string") {
+        if (item.answer.selected_option) body.append(element("p", "question-selected-option", `Selected option: ${item.answer.selected_option}`));
+        body.append(element("p", "answer-text question-answer-text", item.answer.answer));
+      }
+      const raw = element("details", "assessment-reference");
+      raw.append(element("summary", "", "Original response"), element("pre", "markdown-source", item.raw_response || "No response was saved for this question."));
+      body.append(raw); record.append(body); container.append(record);
+    });
+  }
   function renderRun(run, resetMaterials = false) {
     const newAssessmentView = resetMaterials || state.run?.id !== run.id;
     if (newAssessmentView) resetAssessments();
@@ -612,7 +695,7 @@
     const tokens = usage.output_tokens ?? usage.completion_tokens;
     const diagnostics = run.response_diagnostics || {};
     $("run-meta").textContent = [
-      datetime(run.created_at), `${quantity(run.latency_seconds)} s`,
+      datetime(run.created_at), executionLabel(run), `${quantity(run.latency_seconds)} s`,
       tokens !== undefined ? `${quantity(tokens, 0)} output tokens` : null,
       reasoningLabel(run), run.finish_reason ? `Finish: ${run.finish_reason}` : null,
       typeof diagnostics.reasoning_tokens === "number" ? `${quantity(diagnostics.reasoning_tokens, 0)} reasoning tokens` : diagnostics.reasoning_present ? "Reasoning reported" : null,
@@ -625,7 +708,17 @@
     $("snapshot-notice").hidden = !snapshotChanged;
     $("snapshot-panel").hidden = !snapshotChanged;
     $("snapshot-markdown").textContent = run.exam_markdown || "";
+    const savedImages = Object.values(run.question_images || {}).some((images) => previewableImages(images).length);
+    const legacyTextOnly = !!run.exam_id && !Object.prototype.hasOwnProperty.call(run, "question_images");
+    $("run-image-notice").textContent = legacyTextOnly
+      ? "This saved exam run used text only. Diagram images were not sent to the solver."
+      : savedImages ? "Question diagrams are saved with this run and remain available for grading if the extraction files change." : "";
+    $("run-image-notice").hidden = !legacyTextOnly && !savedImages;
     $("raw-response").textContent = run.raw_response || "No model response was saved.";
+    $("raw-response-panel").hidden = run.execution_mode === "per_question" && !run.raw_response;
+    $("raw-response-title").textContent = run.execution_mode === "per_question" ? "Combined model responses" : "Full model response";
+    $("raw-response-note").textContent = run.execution_mode === "per_question" ? "Saved question outputs" : "Original output";
+    renderQuestionResults(run, newAssessmentView);
     $("finalize-grading").checked = !!run.grading?.finalized;
     $("save-status").textContent = run.grading?.revision ? `Saved grading · revision ${run.grading.revision}` : "Manual grades stay local. No model request.";
     $("reload-run").hidden = true; errorAt("grade-error");
@@ -687,7 +780,7 @@
     if (!state.job?.id) return;
     try {
       const job = await api(`/api/jobs/${encodeURIComponent(state.job.id)}`);
-      $("job-status").hidden = false; $("job-stage").textContent = job.stage || "Running whole-exam baseline…";
+      $("job-status").hidden = false; $("job-stage").textContent = job.stage || (state.job.kind === "assessment" || job.kind === "assessment" ? "Assessing answers…" : "Solving questions separately…");
       if (["complete", "completed", "done", "failed"].includes(job.status)) {
         const requestedExam = state.job.exam_id;
         const assessmentJob = state.job.kind === "assessment" || job.kind === "assessment" || !!job.assessment_id;
@@ -720,7 +813,7 @@
       const result = await api("/api/exam-run", {exam_id: examId, model: $("solver-model").value.trim(), reasoning_effort: $("reasoning-effort").value || null});
       if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
       state.job = {id: result.job_id, exam_id: examId};
-      $("job-status").hidden = false; $("job-stage").textContent = "Sending the whole exam to the baseline…"; pollJob();
+      $("job-status").hidden = false; $("job-stage").textContent = state.exam?.structured_questions ? "Starting separate question requests…" : "Preparing questions from the Markdown exam…"; pollJob();
     } catch (error) { state.busy = false; errorAt("run-error", error.message); syncControls(); }
   });
   async function startAssessment(allAnswers = false, customTest = false) {

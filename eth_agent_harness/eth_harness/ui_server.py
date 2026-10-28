@@ -267,13 +267,17 @@ class UIApp:
         exam = self.exam_store.exam(payload["exam_id"])
         if not exam.get("available", True):
             raise HarnessError("This extracted exam is no longer available for a new run.")
+        if exam.get("image_error"):
+            raise HarnessError(exam["image_error"])
 
         def worker(job_id):
             from .__main__ import make_client
-            self._stage(job_id, "Sending the whole exam to the baseline model")
+            self._stage(job_id, "Preparing questions for separate baseline requests")
             options = {"reasoning_effort": effort} if effort is not None else {}
             client = make_client(self.root, "solver", model=model.strip() or None, **options)
-            return self.exam_store.run_exam(payload["exam_id"], client, budget)
+            return self.exam_store.run_exam(payload["exam_id"], client, budget,
+                                           progress=lambda stage: self._stage(job_id, stage),
+                                           per_question=True)
 
         return self._start(worker)
 
@@ -454,7 +458,14 @@ class UIApp:
                 app._stage(job_id, stage)
                 return client.complete(messages, max_tokens=max_tokens)
 
-        return ProgressClient()
+        progress = ProgressClient()
+        stream = getattr(client, "complete_json", None)
+        if callable(stream):
+            def complete_json(messages, max_tokens=None, *, validate):
+                app._stage(job_id, "Grading answers against the rubric")
+                return stream(messages, max_tokens=max_tokens, validate=validate)
+            progress.complete_json = complete_json
+        return progress
 
     def start_demo(self):
         def worker(job_id):

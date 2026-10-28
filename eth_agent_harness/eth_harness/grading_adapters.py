@@ -21,7 +21,7 @@ class AnswerAdapter(Protocol):
 
 class QuestionAdapter(Protocol):
     def adapt(self, source: object, answer: dict, material: dict) -> dict:
-        """Return {question, context} for one labelled answer."""
+        """Return {question, context, images?} for one labelled answer."""
         ...
 
 
@@ -98,10 +98,10 @@ def build_cases(run: object, materials: object, *, answer_adapter: AnswerAdapter
         if answer is None:
             raise HarnessError("Grading material refers to an unknown answer.")
         question = adapter.adapt(run, answer, material)
-        if not isinstance(question, dict) or set(question) != {"question", "context"}:
+        if (not isinstance(question, dict) or not {"question", "context"} <= set(question)
+                or set(question) - {"question", "context", "images"}):
             raise HarnessError("Question adapter returned an invalid question.")
-        cases.append(validate_case({"question_id": answer["question_id"],
-                                    "question": question["question"], "context": question["context"],
+        cases.append(validate_case({"question_id": answer["question_id"], **question,
                                     "answer": answer["answer"], "rubric": material["rubric"],
                                     "reference_solution": material["reference_solution"]}))
     return cases

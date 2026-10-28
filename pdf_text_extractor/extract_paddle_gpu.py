@@ -32,6 +32,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pdf", type=Path, help="One explicitly selected local PDF")
     parser.add_argument("-o", "--output", type=Path, help="New .md destination")
+    parser.add_argument("--omit-images", action="store_true", help="Write text-only Markdown without figure crops")
     extractor.structure_exam.add_structuring_arguments(parser)
     args = parser.parse_args(argv)
     try:
@@ -49,6 +50,8 @@ def main(argv=None) -> int:
     forwarded = [str(args.pdf), "--device", "gpu:0"]
     if args.output is not None:
         forwarded.extend(["--output", str(args.output)])
+    if args.omit_images:
+        forwarded.append("--omit-images")
     if args.structure:
         forwarded.append("--structure")
         for flag, value in (("--exam-id", args.exam_id), ("--solutions-pdf", args.solutions_pdf),

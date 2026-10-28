@@ -81,7 +81,8 @@ def validate_case(case: object) -> dict:
     An answer is deliberately restricted to its worked text and selected option;
     solver identity, previous grades, and reviewer notes have no representation.
     """
-    if (not isinstance(case, dict) or set(case) != CASE_FIELDS
+    if (not isinstance(case, dict) or not CASE_FIELDS <= set(case)
+            or set(case) - CASE_FIELDS - {"images"}
             or not valid_question_id(case["question_id"])
             or not bounded_text(case["question"])
             or not bounded_text(case["context"], MAX_CONTEXT_BYTES, empty=True)
@@ -94,10 +95,14 @@ def validate_case(case: object) -> dict:
             or (answer["selected_option"] is not None
                 and not bounded_text(answer["selected_option"], 100))):
         raise HarnessError("Invalid normalized candidate answer.")
-    return {"question_id": case["question_id"], "question": case["question"],
-            "context": case["context"], "answer": dict(answer),
-            "rubric": validate_rubric(case["rubric"]),
-            "reference_solution": case["reference_solution"]}
+    normalized = {"question_id": case["question_id"], "question": case["question"],
+                  "context": case["context"], "answer": dict(answer),
+                  "rubric": validate_rubric(case["rubric"]),
+                  "reference_solution": case["reference_solution"]}
+    if "images" in case:
+        from .image_assets import validate_image_snapshots
+        normalized["images"] = validate_image_snapshots(case["images"])
+    return normalized
 
 
 def grading_mode(case: dict) -> str:

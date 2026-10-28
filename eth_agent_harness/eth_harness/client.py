@@ -9,6 +9,7 @@ redirects, external image URLs, and alternative API hosts are not supported.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import http.client
 import json
@@ -17,6 +18,7 @@ import os
 import socket
 import ssl
 import sys
+from typing import Callable
 from urllib.parse import urlsplit
 
 
@@ -109,6 +111,74 @@ def _reject_constant(_: str) -> None:
     raise ValueError("Non-finite JSON number")
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+class _JSONObjectFrame:
+    """Frame one JSON object from final content without storing reasoning deltas."""
+
+    def __init__(self) -> None:
+        self.prefix = ""
+        self.fenced = False
+        self.started = False
+        self.stack: list[str] = []
+        self.quoted = False
+        self.escaped = False
+        self.parts: list[str] = []
+
+    def feed(self, content: str) -> str | None:
+        for char in content:
+            if not self.started:
+                if self.prefix:
+                    self.prefix += char
+                    stripped = self.prefix.strip()
+                    if char == "\n" and stripped in ("```", "```json"):
+                        self.fenced = True
+                        self.prefix = ""
+                    elif not any(mark.startswith(stripped) for mark in ("```", "```json")):
+                        raise ClientError("Model returned invalid grading JSON. No retry was attempted.")
+                    continue
+                if char.isspace():
+                    continue
+                if char == "`" and not self.fenced:
+                    self.prefix = char
+                    continue
+                if char != "{":
+                    raise ClientError("Model returned invalid grading JSON. No retry was attempted.")
+                self.started = True
+            self.parts.append(char)
+            if self.quoted:
+                if self.escaped:
+                    self.escaped = False
+                elif char == "\\":
+                    self.escaped = True
+                elif char == '"':
+                    self.quoted = False
+            elif char == '"':
+                self.quoted = True
+            elif char in "{[":
+                self.stack.append(char)
+            elif char in "}]":
+                if not self.stack or self.stack.pop() != ("{" if char == "}" else "["):
+                    raise ClientError("Model returned invalid grading JSON. No retry was attempted.")
+                if not self.stack:
+                    return "".join(self.parts)
+        return None
+
+
 class SwissClient:
     """Authenticated inference client; credentials are intentionally absent from repr."""
 
@@ -183,7 +253,10 @@ class SwissClient:
     def __repr__(self) -> str:
         return "<SwissClient: direct Swiss AI connection; credentials hidden>"
 
-    def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
+    @contextmanager
+    def _response(self, method: str, path: str, payload: dict | None = None,
+                  *, accept: str = "application/json"):
+        """Share fixed-host TLS, timeout handling, and cleanup for both transports."""
         body = None
         if payload is not None:
             try:
@@ -214,7 +287,7 @@ class SwissClient:
                 headers={
                     "Authorization": "Bearer " + self._api_key,
                     "Content-Type": "application/json",
-                    "Accept": "application/json",
+                    "Accept": accept,
                     "Accept-Encoding": "identity",
                 },
             )
@@ -233,9 +306,7 @@ class SwissClient:
                     raise ClientError("API returned invalid response headers.") from None
                 if not 0 <= length <= MAX_RESPONSE_BYTES:
                     raise ClientError("API response exceeds the size limit.")
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise ClientError("API response exceeds the size limit.")
+            yield response
         except ClientError:
             raise
         except ssl.SSLCertVerificationError:
@@ -259,6 +330,11 @@ class SwissClient:
                         resource.close()
                     except (OSError, http.client.HTTPException):
                         pass
+    def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        with self._response(method, path, payload) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ClientError("API response exceeds the size limit.")
         try:
             data = json.loads(raw, parse_constant=_reject_constant)
         except (ValueError, UnicodeError, RecursionError):
@@ -287,8 +363,8 @@ class SwissClient:
             names.append(name)
         return sorted(set(names))
 
-    def complete(self, messages: list[dict], max_tokens: int | None = None) -> Completion:
-        """One request; None omits the app cap and uses the service's defaults."""
+    def _completion_payload(self, messages: list[dict], max_tokens: int | None,
+                            *, stream: bool) -> dict:
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
             raise ClientError("max_tokens must be a positive integer or omitted.")
         if not isinstance(messages, list) or not messages:
@@ -323,7 +399,7 @@ class SwissClient:
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
-            "stream": False,
+            "stream": stream,
             "n": 1,
         }
         if max_tokens is not None:
@@ -332,6 +408,11 @@ class SwissClient:
         # their existing request shape and the provider controls any default.
         if self.reasoning_effort is not None:
             payload["reasoning_effort"] = self.reasoning_effort
+        return payload
+
+    def complete(self, messages: list[dict], max_tokens: int | None = None) -> Completion:
+        """One request; None omits the app cap and uses the service's defaults."""
+        payload = self._completion_payload(messages, max_tokens, stream=False)
         data = self._request("POST", "chat/completions", payload)
         choices = data.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
@@ -380,3 +461,136 @@ class SwissClient:
             output_tokens=output_tokens,
             finish_reason=finish_reason,
         )
+
+    def complete_json(self, messages: list[dict], max_tokens: int | None = None,
+                      *, validate: Callable[[dict], object]) -> Completion:
+        """Stream once, closing immediately after a full object passes validation.
+
+        Only final content is examined. Closing the connection requests
+        cancellation; the service controls whether generation stops immediately.
+        Token usage is unknown unless it arrived before the accepted object.
+        """
+        if not callable(validate):
+            raise ClientError("A grading JSON validator is required.")
+        payload = self._completion_payload(messages, max_tokens, stream=True)
+        return self._stream_request("chat/completions", payload, validate=validate)
+
+    def _stream_request(self, path: str, payload: dict, *, validate: Callable[[dict], object]) -> Completion:
+        frame = _JSONObjectFrame()
+        input_tokens = None
+        output_tokens = None
+        with self._response("POST", path, payload, accept="text/event-stream") as response:
+            content_type = response.getheader("Content-Type")
+            if (not isinstance(content_type, str)
+                    or content_type.split(";", 1)[0].strip().lower() != "text/event-stream"):
+                raise ClientError("API did not return an event stream. No retry was attempted.")
+            for event in self._stream_events(response):
+                if event == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(event, parse_constant=_reject_constant,
+                                       parse_float=_json_float, object_pairs_hook=_unique_object)
+                except (ValueError, UnicodeError, RecursionError):
+                    raise ClientError("API returned invalid streaming JSON. No retry was attempted.") from None
+                if not isinstance(chunk, dict):
+                    raise ClientError("API returned an invalid streaming response. No retry was attempted.")
+                if "error" in chunk:
+                    raise ClientError("API returned a streaming error; details were suppressed. No retry was attempted.")
+                if "object" in chunk and chunk["object"] != "chat.completion.chunk":
+                    raise ClientError("API returned an invalid streaming response. No retry was attempted.")
+                usage = chunk.get("usage")
+                if usage is not None:
+                    if not isinstance(usage, dict):
+                        raise ClientError("API returned invalid token usage.")
+                    _count(usage.get("total_tokens"))
+                    prompt_count = _count(usage.get("prompt_tokens"))
+                    completion_count = _count(usage.get("completion_tokens"))
+                    details = usage.get("completion_tokens_details")
+                    if details is not None:
+                        if not isinstance(details, dict):
+                            raise ClientError("API returned invalid token usage details.")
+                        _count(details.get("reasoning_tokens"))
+                    if prompt_count is not None:
+                        input_tokens = prompt_count
+                    if completion_count is not None:
+                        output_tokens = completion_count
+                choices = chunk.get("choices")
+                if choices == [] and isinstance(usage, dict):
+                    continue
+                if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+                    raise ClientError("API returned invalid streaming choices. No retry was attempted.")
+                choice = choices[0]
+                if type(choice.get("index")) is not int or choice["index"] != 0:
+                    raise ClientError("API returned an invalid streaming choice index. No retry was attempted.")
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    raise ClientError("API returned an invalid streaming delta. No retry was attempted.")
+                finish_reason = choice.get("finish_reason")
+                if delta.get("refusal") or finish_reason == "content_filter":
+                    raise ClientError("Model refused the request or content was filtered. No retry was attempted.")
+                if finish_reason == "length":
+                    raise ClientError("Model reached an output limit before grading completed. No retry was attempted.")
+                if finish_reason not in (None, "stop"):
+                    raise ClientError("API returned an unsupported streaming finish reason. No retry was attempted.")
+                if any(delta.get(field) is not None for field in ("tool_calls", "function_call")):
+                    raise ClientError("Streaming tool calls are unsupported. No retry was attempted.")
+                if "role" in delta and delta["role"] != "assistant":
+                    raise ClientError("API returned an invalid streaming role. No retry was attempted.")
+                for field in ("content", "reasoning", "reasoning_content", "refusal"):
+                    if delta.get(field) is not None and not isinstance(delta[field], str):
+                        raise ClientError("API returned invalid streaming content. No retry was attempted.")
+                # Reasoning fields are deliberately neither appended nor retained.
+                content = delta.get("content")
+                if content:
+                    candidate = frame.feed(content)
+                    if candidate is not None:
+                        try:
+                            parsed = json.loads(candidate, parse_constant=_reject_constant, parse_float=_json_float,
+                                                object_pairs_hook=_unique_object)
+                            if not isinstance(parsed, dict):
+                                raise ValueError("Expected object")
+                        except (ValueError, UnicodeError, RecursionError):
+                            raise ClientError("Model returned invalid grading JSON. No retry was attempted.") from None
+                        try:
+                            validate(parsed)
+                        except Exception:
+                            raise ClientError("Model returned invalid grading fields. No retry was attempted.") from None
+                        return Completion(candidate, input_tokens, output_tokens, "stop")
+                if finish_reason == "stop":
+                    break
+        raise ClientError("Stream ended without a complete valid grading answer. No retry was attempted.")
+
+    @staticmethod
+    def _stream_events(response):
+        """Read bounded UTF-8 SSE events, including comments and multiline data."""
+        total = 0
+        data: list[str] = []
+        event_type = ""
+        while True:
+            line = response.readline(MAX_RESPONSE_BYTES - total + 1)
+            total += len(line)
+            if total > MAX_RESPONSE_BYTES:
+                raise ClientError("API response exceeds the size limit.")
+            if not line:
+                return
+            try:
+                text = line.decode("utf-8").removesuffix("\n").removesuffix("\r")
+            except UnicodeError:
+                raise ClientError("API returned invalid streaming text. No retry was attempted.") from None
+            if not text:
+                if event_type not in ("", "message"):
+                    raise ClientError("API returned a streaming event error; details were suppressed. No retry was attempted.")
+                if data:
+                    yield "\n".join(data)
+                data = []
+                event_type = ""
+                continue
+            if text.startswith(":"):
+                continue
+            field, separator, value = text.partition(":")
+            if separator and value.startswith(" "):
+                value = value[1:]
+            if field == "data":
+                data.append(value)
+            elif field == "event":
+                event_type = value

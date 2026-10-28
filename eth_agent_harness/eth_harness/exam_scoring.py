@@ -17,7 +17,7 @@ def validate_inventory(inventory: object) -> list[dict]:
         raise HarnessError("Exam scoring requires a nonempty question inventory.")
     detached, questions, answers = [], set(), set()
     for item in inventory:
-        if (not isinstance(item, dict) or set(item) != INVENTORY_FIELDS
+        if (not isinstance(item, dict) or set(item) not in (INVENTORY_FIELDS, INVENTORY_FIELDS | {"solver_status"})
                 or not valid_question_id(item["question_id"]) or item["question_id"] in questions
                 or not bounded_text(item["problem"])
                 or not bounded_text(item["subproblem"], empty=True)
@@ -26,6 +26,9 @@ def validate_inventory(inventory: object) -> list[dict]:
                 or any(value is not None and (not finite_number(value) or value <= 0)
                        for value in (item["max_points"], item["rubric_max_points"]))):
             raise HarnessError("Invalid or duplicate exam scoring inventory item.")
+        if "solver_status" in item and (not isinstance(item["solver_status"], str)
+                or item["solver_status"] not in {"pending", "running", "ok", "failed", "truncated", "invalid_output"}):
+            raise HarnessError("Invalid solver completion status in exam inventory.")
         questions.add(item["question_id"])
         if item["answer_id"] is not None:
             answers.add(item["answer_id"])
@@ -54,6 +57,8 @@ def _results_by_answer(results, inventory):
         if result["status"] == "failed" or result["mode"] != "rubric":
             if points is not None or maximum is not None:
                 raise HarnessError("Failed or qualitative assessments must not contain numeric marks.")
+        elif result["verdict"] == "unassessable" and points is None and maximum is None:
+            pass
         elif (not finite_number(points) or not finite_number(maximum)
               or maximum <= 0 or not 0 <= points <= maximum):
             raise HarnessError("Invalid rubric points in exam scoring.")
@@ -94,7 +99,14 @@ def build_exam_score(inventory: list, results: list) -> dict:
         item = {key: expected[key] for key in ("question_id", "answer_id", "problem", "subproblem")}
         item.update(points=None, max_points=weight, basis="unscored",
                     verdict=result["verdict"] if result else None, status="pending")
-        if expected["answer_id"] is None:
+        solver_status = expected.get("solver_status", "ok")
+        if solver_status in {"pending", "running"}:
+            counts["pending_count"] += 1
+            item["status"] = "solver_pending"
+        elif solver_status != "ok":
+            counts["failed_count"] += 1
+            item["status"] = "solver_failed"
+        elif expected["answer_id"] is None:
             counts["missing_count"] += 1
             item.update(points=0.0, basis="missing_answer", verdict="incorrect", status="missing_answer")
         elif result is None:

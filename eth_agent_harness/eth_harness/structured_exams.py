@@ -8,6 +8,7 @@ from .grading_adapters import StructuredAnswerAdapter, build_cases
 from .grading_contracts import (MAX_CONTEXT_BYTES, MAX_ITEMS, bounded_text,
                                 valid_question_id, validate_materials, validate_rubric)
 from .storage import HarnessError, finite_number
+from .image_assets import image_paths, validate_image_snapshots
 
 
 EXAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
@@ -61,7 +62,7 @@ def validate_questions(document: object) -> dict:
         raise HarnessError("A structured exam needs shared context and 1 to 500 questions.")
     questions, seen = [], set()
     for item in items:
-        if (not isinstance(item, dict) or set(item) != QUESTION_FIELDS
+        if (not isinstance(item, dict) or not QUESTION_FIELDS <= set(item) or set(item) - QUESTION_FIELDS - {"images"}
                 or not valid_question_id(item["question_id"]) or item["question_id"] in seen
                 or not _label(item["problem"]) or not _label(item["subproblem"], empty=True)
                 or not bounded_text(item["question"]) or not bounded_text(item["context"], empty=True)
@@ -78,6 +79,8 @@ def validate_questions(document: object) -> dict:
             labels.add(choice["label"].strip())
             choices.append({"label": choice["label"].strip(), "text": choice["text"]})
         normalized = {**item, "choices": choices, "source_pages": _pages(item["source_pages"])}
+        if "images" in item:
+            normalized["images"] = image_paths(item["images"])
         _question_text(normalized)
         seen.add(item["question_id"])
         questions.append(normalized)
@@ -161,6 +164,8 @@ def render_questions(document: object) -> str:
         if question["context"].strip():
             parts.append(question["context"])
         parts.append(_question_text(question))
+        if question.get("images"):
+            parts.append("Question diagrams:\n" + "\n".join(question["images"]))
     rendered = "\n\n".join(parts) + "\n"
     if len(rendered.encode("utf-8")) > MAX_CONTEXT_BYTES:
         raise HarnessError("Rendered structured exam exceeds the exam input size limit.")
@@ -207,7 +212,13 @@ class StructuredQuestionAdapter:
         question = self.mapping[answer["question_id"]]
         text = material["question"] if material["question"].strip() else _question_text(question)
         context = "\n\n".join(part for part in (self.questions["context"], question["context"]) if part.strip())
-        return {"question": text, "context": context}
+        result = {"question": text, "context": context}
+        images = source.get("question_images", {}).get(answer["question_id"], [])
+        if question.get("images") and not images:
+            raise HarnessError("This run has no saved pixels for a linked question diagram. Start a new baseline run before grading it with this bundle.")
+        if images:
+            result["images"] = validate_image_snapshots(images)
+        return result
 
 
 def build_structured_cases(run: dict, materials: list[dict], questions: dict) -> list[dict]:
@@ -228,6 +239,8 @@ def prepare_grading(run: dict, bundle: dict) -> dict:
     solutions = {item["question_id"]: item for item in (bundle["solutions"] or {}).get("solutions", [])}
     rubrics = {item["question_id"]: item for item in (bundle["rubric"] or {}).get("rubrics", [])}
     materials, inventory, warnings = [], [], []
+    solver_results = ({item["question_id"]: item for item in run.get("question_results", [])}
+                      if run.get("execution_mode") == "per_question" else None)
     for document in bundle.values():
         if document is not None:
             warnings.extend(document["warnings"])
@@ -239,6 +252,14 @@ def prepare_grading(run: dict, bundle: dict) -> dict:
                           "problem": question["problem"], "subproblem": question["subproblem"],
                           "max_points": question["max_points"],
                           "rubric_max_points": sum(item["max_points"] for item in criteria) if criteria else None})
+        if solver_results is not None:
+            solved = solver_results.get(answer_id or identifier)
+            if solved is not None and _labels(solved) != _labels(question):
+                solved = None
+            if solved is None:
+                candidates = [item for item in solver_results.values() if _labels(item) == _labels(question)]
+                solved = candidates[0] if len(candidates) == 1 else None
+            inventory[-1]["solver_status"] = solved["status"] if solved else "pending"
         if answer_id is not None:
             materials.append({"answer_id": answer_id, "question": _question_text(question),
                               "rubric": criteria,

@@ -50,8 +50,10 @@ class AssessmentFixtures:
         self.app = UIApp(self.root, exam_output=self.output)
         self.exam_id = self.app.state()["exams"][0]["id"]
 
-    def run_exam(self, client=None):
+    def run_exam(self, client=None, *, legacy=False):
         client = client or exam_fixtures.FakeClient()
+        if legacy:
+            return self.app.exam_store.run_exam(self.exam_id, client, 4096)
         with patch("eth_harness.__main__.make_client", return_value=client):
             return self.finish(self.app, self.app.start_exam_run({
                 "exam_id": self.exam_id, "model": client.model, "budget": 4096,
@@ -99,7 +101,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         make.assert_called_once_with(self.root, "grader", model=grader.model)
         self.assertEqual(job["run_id"], run_id)
         self.assertEqual(self.app.exam_run_detail(run_id), manual)
-        self.assertEqual(len(solver.calls), 1)
+        self.assertEqual(len(solver.calls), 3)
         self.assertEqual(len(grader.calls), 6)
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.calls))
         self.assertIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(grader.calls))
@@ -178,7 +180,9 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(len(grader.calls), 3)
         self.assertIn("# Invented arithmetic", json.dumps(grader.calls))
         assessment = self.app.exam_assessments(run_id)["assessments"][0]
-        self.assertEqual(assessment["cases"][0]["context"], exam_fixtures.MARKDOWN)
+        self.assertIn("# Invented arithmetic", assessment["cases"][0]["context"])
+        self.assertNotIn("Choose A:3 or B:4", assessment["cases"][0]["context"])
+        self.assertNotIn(exam_fixtures.MARKDOWN, json.dumps(grader.calls))
         self.assertEqual(assessment["model"], grader.model)
 
     def test_solution_only_mode_returns_verdict_without_invented_numeric_marks(self):
@@ -217,25 +221,25 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertNotIn(candidate, json.dumps(grader.calls[0]))
         self.assertIn(candidate, json.dumps(grader.calls[1]))
 
-    def test_material_reuse_matches_exam_snapshot_without_inheriting_assessments(self):
-        first = self.run_exam()
+    def test_legacy_material_reuse_matches_exam_snapshot_without_inheriting_assessments(self):
+        first = self.run_exam(legacy=True)
         self.assess(first)
-        second = self.run_exam()
+        second = self.run_exam(legacy=True)
         reused = self.app.exam_assessments(second)
         self.assertEqual(reused["assessments"], [])
         self.assertEqual(reused["materials"], self.materials())
         (self.output / "invented.paddle.md").write_text(exam_fixtures.MARKDOWN + "\nNew synthetic version.")
-        third = self.run_exam()
+        third = self.run_exam(legacy=True)
         self.assertEqual(self.app.exam_assessments(third)["materials"], [])
 
-    def test_material_reuse_requires_matching_problem_and_subproblem_labels(self):
-        first = self.run_exam()
+    def test_legacy_material_reuse_requires_matching_problem_and_subproblem_labels(self):
+        first = self.run_exam(legacy=True)
         self.assess(first, materials=self.materials(("1a",)))
         for changes in ({"problem": "2"}, {"subproblem": "b"}):
             answers = deepcopy(exam_fixtures.ANSWERS)
             answers[0].update(changes)
             with self.subTest(changes=changes):
-                second = self.run_exam(exam_fixtures.FakeClient(content=json.dumps({"answers": answers})))
+                second = self.run_exam(exam_fixtures.FakeClient(content=json.dumps({"answers": answers})), legacy=True)
                 history = self.app.exam_assessments(second)
                 self.assertEqual(history["assessments"], [])
                 self.assertEqual(history["materials"], [])

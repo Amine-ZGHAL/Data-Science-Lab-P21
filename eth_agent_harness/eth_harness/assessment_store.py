@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import uuid
 
-from .exams import EXAM_ID, RUN_ID, _no_symlinks, _read_text
+from .exams import EXAM_ID, RUN_ID, MAX_RUN_BYTES, _no_symlinks, _read_text
 from .grading_adapters import build_cases
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, grading_mode,
                                 validate_case, validate_materials, validate_result)
@@ -23,7 +23,7 @@ from .exam_scoring import build_exam_score, validate_inventory
 from .storage import HarnessError, strict_json
 
 ASSESSMENT_ID = re.compile(r"assessment_[0-9a-f]{32}\Z")
-MAX_RECORD_BYTES = 64 * 1024 * 1024
+MAX_RECORD_BYTES = MAX_RUN_BYTES
 
 
 def validate_settings(model, budget, *, allow_default=False):

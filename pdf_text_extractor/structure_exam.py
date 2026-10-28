@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import stat
 import sys
 
 from structuring import StructuringError, structure_documents, validate_exam_id
+from diagram_assets import DiagramError, bundle_markdown, load_inventory, validate_figures
 
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_EXPORT_BYTES = 32 * 1024 * 1024
@@ -109,7 +111,15 @@ def _default_client(model):
         raise StructuringError(str(exc)) from None
 
 
-def _publish_bundle(destination: Path, bundle: dict, exam_id: str) -> None:
+def _publish_bundle(destination: Path, bundle: dict, exam_id: str, *, figures=()) -> None:
+    available = validate_figures(figures)
+    linked = {path for question in bundle["questions"]["questions"] for path in question.get("images", [])}
+    if not linked <= set(available):
+        raise StructuringError("A question diagram was not present in the primary exam crop inventory.")
+    for question in bundle["questions"]["questions"]:
+        paths = question.get("images", [])
+        if len(paths) > 8 or sum(len(available[path].png) for path in paths) > 20 * 1024 * 1024:
+            raise StructuringError("One question's diagram crops exceed the app limit of eight images or 20 MiB.")
     files = {"questions.json": bundle["questions"]}
     if bundle["solutions"] is not None:
         files["solutions.json"] = bundle["solutions"]
@@ -118,21 +128,27 @@ def _publish_bundle(destination: Path, bundle: dict, exam_id: str) -> None:
     files["manifest.json"] = {"schema_version": 1, "exam_id": exam_id,
                               "status": "needs_review", "files": list(files),
                               "structuring": bundle["metadata"]}
+    if linked:
+        files["manifest.json"]["images"] = [{"id": available[path].id, "path": path,
+                                             "source_page": available[path].source_page} for path in sorted(linked)]
     try:
         encoded = {name: (json.dumps(value, ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
                    for name, value in files.items()}
     except (TypeError, ValueError, UnicodeError):
         raise StructuringError("The validated structure could not be serialized.") from None
+    # The exact referenced crops are written before any question document.
+    encoded = {**{path: available[path].png for path in sorted(linked)}, **encoded}
     if sum(map(len, encoded.values())) > MAX_EXPORT_BYTES:
         raise StructuringError("The structured export exceeds the local storage limit.")
     # Reserve the directory exclusively only after all model results validate.
-    # The manifest is written last as a completion marker; consumers must require
-    # it before treating a bundle as complete. Failed writes remove owned files.
+    # questions.json is the UI discovery barrier: publish it atomically last,
+    # after assets, references and the manifest are completely written.
     validate_destination(destination)
     owned = []
     created = False
     complete = False
     directory_identity = None
+    asset_directory_identity = None
     try:
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _no_symlinks(destination)
@@ -140,9 +156,16 @@ def _publish_bundle(destination: Path, bundle: dict, exam_id: str) -> None:
         created = True
         directory_info = destination.stat(follow_symlinks=False)
         directory_identity = (directory_info.st_dev, directory_info.st_ino)
-        for name, raw in encoded.items():
+        if linked:
+            assets = destination / "assets"
+            assets.mkdir(mode=0o700)
+            info = assets.stat(follow_symlinks=False)
+            asset_directory_identity = (info.st_dev, info.st_ino)
+        question_bytes = encoded.pop("questions.json")
+        for name, raw in [*encoded.items(), (".questions.tmp", question_bytes)]:
             _no_symlinks(destination)
             target = destination / name
+            _no_symlinks(target)
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             info = os.fstat(fd)
             owned.append((target, (info.st_dev, info.st_ino)))
@@ -150,6 +173,16 @@ def _publish_bundle(destination: Path, bundle: dict, exam_id: str) -> None:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
+        temporary = destination / ".questions.tmp"
+        questions_path = destination / "questions.json"
+        _no_symlinks(destination)
+        # Creating a hard link is atomic and exclusive; unlike replace(), it
+        # cannot overwrite a questions file created by another writer.
+        os.link(temporary, questions_path, follow_symlinks=False)
+        info = questions_path.stat(follow_symlinks=False)
+        owned.append((questions_path, (info.st_dev, info.st_ino)))
+        _no_symlinks(destination)
+        temporary.unlink()
         complete = True
     except OSError:
         raise StructuringError("Cannot publish the structured bundle; existing files were preserved.") from None
@@ -168,6 +201,11 @@ def _publish_bundle(destination: Path, bundle: dict, exam_id: str) -> None:
                                 target.unlink()
                         except OSError:
                             pass
+                    if asset_directory_identity is not None:
+                        assets = destination / "assets"
+                        info = assets.stat(follow_symlinks=False)
+                        if not assets.is_symlink() and (info.st_dev, info.st_ino) == asset_directory_identity:
+                            assets.rmdir()
                     destination.rmdir()
             except OSError:
                 pass
@@ -175,7 +213,8 @@ def _publish_bundle(destination: Path, bundle: dict, exam_id: str) -> None:
 
 def structure_texts(exam_markdown: str, output_dir: Path, *, exam_id: str,
                     solutions_markdown: str | None = None, rubric_markdown: str | None = None,
-                    model: str | None = None, client_factory=None) -> dict:
+                    model: str | None = None, client_factory=None,
+                    exam_images=(), exam_markdown_path: Path | None = None) -> dict:
     validate_exam_id(exam_id)
     _validate_model(model)
     destination = validate_destination(output_dir)
@@ -184,16 +223,27 @@ def structure_texts(exam_markdown: str, output_dir: Path, *, exam_id: str,
             _validate_text(text)
     if exam_markdown is None:
         raise StructuringError("An exam transcription is required.")
+    original_hash = hashlib.sha256(exam_markdown.encode()).hexdigest()
     try:
+        available = validate_figures(exam_images)
+        if available and exam_markdown_path is not None:
+            exam_markdown = bundle_markdown(exam_markdown, tuple(available.values()), exam_markdown_path)
+        options = {}
+        if available:
+            options["exam_images"] = [{"id": figure.id, "path": path, "source_page": figure.source_page}
+                                      for path, figure in available.items()]
         client = (client_factory or _default_client)(model)
         bundle = structure_documents(client, exam_markdown, exam_id=exam_id,
                                      solutions_markdown=solutions_markdown,
-                                     rubric_markdown=rubric_markdown)
+                                     rubric_markdown=rubric_markdown, **options)
+        bundle["metadata"]["source_sha256"]["exam"] = original_hash
+    except DiagramError as exc:
+        raise StructuringError(str(exc)) from None
     except StructuringError:
         raise
     except Exception:
         raise StructuringError("Structuring failed; model and provider details were suppressed. No retry was attempted.") from None
-    _publish_bundle(destination, bundle, exam_id)
+    _publish_bundle(destination, bundle, exam_id, figures=exam_images)
     return bundle
 
 
@@ -210,9 +260,14 @@ def run_structuring(exam_markdown: Path, output_dir: Path, *, exam_id: str,
     if rubric_markdown is not None:
         sources["rubric"] = _validate_markdown(rubric_markdown)
     texts = {key: _read_markdown(path) for key, path in sources.items()}
+    try:
+        images = load_inventory(sources["exam"], texts["exam"])
+    except DiagramError as exc:
+        raise StructuringError(str(exc)) from None
     return structure_texts(texts["exam"], destination, exam_id=exam_id,
                            solutions_markdown=texts.get("solutions"), rubric_markdown=texts.get("rubric"),
-                           model=model, client_factory=client_factory)
+                           model=model, client_factory=client_factory, exam_images=images,
+                           exam_markdown_path=sources["exam"])
 
 
 def add_structuring_arguments(parser) -> None:
