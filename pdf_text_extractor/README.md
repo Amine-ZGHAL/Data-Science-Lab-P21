@@ -30,6 +30,42 @@ passed to it; it never scans `exams/`. Existing outputs are never overwritten.
 uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_text_extractor/exams/your-exam.pdf --output pdf_text_extractor/output/revised.paddle.md
 ```
 
+## Direct LLM extraction from PNG pages
+
+`llm_extractor.py` is an alternative to local Paddle OCR. It sends all explicitly
+selected PNG pages together in one Swiss AI request and saves Markdown with
+textual descriptions of figures at their positions in the exam. No PDF rendering,
+diagram crops, or image inventory are created by this command.
+
+Configure `SWISSAI_EXTRACTOR_MODEL` in `eth_agent_harness/.env` with a
+vision-capable model ID, alongside the existing `SWISSAI_API_KEY`. This uses the
+existing local credential loader, endpoint restrictions, and timeout setting.
+From the repository root:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/llm_extractor.py \
+  path/to/page_001.png path/to/page_002.png path/to/page_003.png \
+  --output pdf_text_extractor/output/my_exam.llm.md
+```
+
+List every page in reading order: the command preserves argument order and does
+not scan folders or sort filenames. It labels pages starting at 1 and requires
+the response to include matching `<!-- PDF page N -->` markers with nonempty
+page sections. Blank or unreadable pages must be explicitly marked by the model.
+Each PNG must be at most 8 MiB; the combined JSON request, including Base64 image
+data, must fit the client's 32 MiB limit. The selected model may impose additional
+image-count and context limits. Pages are never split into separate requests,
+and failed requests are not retried automatically. No output-token cap is added;
+truncated responses are rejected. The Markdown destination must be new.
+
+This is a live API operation that sends full page images, including anything
+printed on them. Imports and `--help` do not read credentials or make requests.
+Review transcription and figure descriptions locally; page-marker validation
+does not establish accuracy or completeness. Descriptions replace the diagrams
+in this export: subsequent solving uses those descriptions rather than the
+original pixels. Use the Paddle pipeline when you want retained diagram crops.
+The resulting Markdown can also be passed to `structure_exam.py` below.
+
 ## How extraction works
 
 1. Validate the explicitly selected PDF and destination, then count source pages

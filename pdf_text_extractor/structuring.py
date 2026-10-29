@@ -40,6 +40,14 @@ digit, then only letters, digits, underscores, periods, parentheses, colons or
 hyphens). Disambiguate repeated labels using their source section.
 Put exam-wide instructions in context. Put shared problem statements, data and
 instructions needed by a subproblem in its context. Do not drop shared context.
+If the Markdown contains a figure description (for example, a block labelled
+'Figure description'), preserve it without summarizing in the associated
+question text or context, even when no image file is supplied. Repeat shared
+descriptions for every subproblem that needs them. Keep labels, symbols, values,
+units, spatial relationships, arrow directions, and uncertainty or unreadable
+notices. If a description belongs to a multiple-choice option, keep it in that
+option's text. Do not invent missing details or image paths, or include
+descriptions from worked solutions or answer keys in solver questions.
 Transcribe question wording; never invent missing text, diagrams, values,
 choices, answers, rubrics, or point allocations. max_points is null unless a
 positive maximum is explicitly printed for that question. An exam total is not

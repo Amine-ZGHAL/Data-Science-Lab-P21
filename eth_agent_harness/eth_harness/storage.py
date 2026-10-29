@@ -177,7 +177,7 @@ def read_record(path: Path):
 def load_env(root: Path) -> dict[str, str]:
     # No shell expansion, execution, external dotenv dependency or credential logging.
     allowed = {"SWISSAI_API_KEY", "SWISSAI_BASE_URL", "SWISSAI_SOLVER_MODEL",
-               "SWISSAI_GRADER_MODEL", "SWISSAI_TIMEOUT_SECONDS"}
+               "SWISSAI_GRADER_MODEL", "SWISSAI_EXTRACTOR_MODEL", "SWISSAI_TIMEOUT_SECONDS"}
     values = {}
     path = root / ".env"
     if path.is_symlink():

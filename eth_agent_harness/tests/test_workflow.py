@@ -38,6 +38,17 @@ class ClientConfigurationTests(unittest.TestCase):
         self.assertEqual(client.connect_timeout, 30)
         self.assertEqual(client.model, "selected-model")
 
+    def test_extractor_role_uses_its_own_model(self):
+        self.config["SWISSAI_EXTRACTOR_MODEL"] = "invented-vision-model"
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            client = make_client(Path("/synthetic-config-root"), "extractor")
+        self.assertEqual(client.model, "invented-vision-model")
+
+    def test_extractor_requires_its_model_without_solver_fallback(self):
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            with self.assertRaises(HarnessError):
+                make_client(Path("/synthetic-config-root"), "extractor")
+
     def test_supplied_env_template_is_accepted_by_loader(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             root = Path(directory)
