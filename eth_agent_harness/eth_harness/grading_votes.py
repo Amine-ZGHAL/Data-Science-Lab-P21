@@ -7,6 +7,7 @@ from copy import deepcopy
 
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, RESULT_FIELDS,
                                 bounded_text, grading_mode)
+from .grading_diagnostics import error_diagnostic, validate_diagnostic
 from .storage import HarnessError, finite_number
 
 
@@ -50,6 +51,13 @@ def aggregate_votes(case: dict, ballots: list[dict], reference_generation: dict,
     if reference_generation["status"] == "failed" or (ballots and all(
             ballot["status"] == "failed" for ballot in ballots)):
         result.update(status="failed", reason=FAILURE_REASON, review_reason=FAILURE_REVIEW_REASON)
+        if reference_generation["status"] == "failed":
+            if "error" in reference_generation:
+                result["error"] = validate_diagnostic(reference_generation["error"])
+        elif any("error" in ballot for ballot in ballots):
+            errors = [ballot.get("error") for ballot in ballots]
+            result["error"] = (validate_diagnostic(errors[0]) if all(error == errors[0] for error in errors)
+                               else error_diagnostic())
     elif reference_generation["status"] == "unassessable":
         result.update(reason="No reliable independent reference could be generated; no votes were requested.")
     elif winner:
@@ -85,10 +93,16 @@ def validate_voting_result(result: dict, case: dict) -> dict:
     """Recompute saved aggregates from full, individually validated ballots."""
     from .grading_contracts import validate_result
 
-    if set(result) != RESULT_FIELDS | {"voting"}:
+    if (not RESULT_FIELDS | {"voting"} <= set(result)
+            or set(result) - RESULT_FIELDS - {"voting", "error"}):
         raise HarnessError("Invalid majority grading result.")
+    if "error" in result:
+        if result["status"] != "failed":
+            raise HarnessError("Only failed assessments may contain an error diagnostic.")
+        validate_diagnostic(result["error"])
     voting = result["voting"]
-    if (not isinstance(voting, dict) or set(voting) != VOTING_FIELDS
+    if (not isinstance(voting, dict) or not VOTING_FIELDS <= set(voting)
+            or set(voting) - VOTING_FIELDS - {"concurrency"}
             or voting["policy"] != VOTING_POLICY or type(voting["total"]) is not int
             or voting["total"] != 3 or type(voting["agreement_count"]) is not int
             or not 0 <= voting["agreement_count"] <= 3
@@ -99,8 +113,12 @@ def validate_voting_result(result: dict, case: dict) -> dict:
             or not bounded_text(result["reference_solution"], empty=True)
             or type(result["reference_reused"]) is not bool):
         raise HarnessError("Invalid majority voting metadata.")
+    if "concurrency" in voting and (type(voting["concurrency"]) is not int
+            or not 1 <= voting["concurrency"] <= 3 or len(voting["ballots"]) != 3):
+        raise HarnessError("Invalid saved vote concurrency.")
     reference = voting["reference_generation"]
-    if (not isinstance(reference, dict) or set(reference) != REFERENCE_FIELDS
+    if (not isinstance(reference, dict) or not REFERENCE_FIELDS <= set(reference)
+            or set(reference) - REFERENCE_FIELDS - {"error"}
             or not isinstance(reference["status"], str)
             or reference["status"] not in {"not_needed", "generated", "reused", "unassessable", "failed"}
             or not bounded_text(reference["reason"], 10_000)
@@ -111,6 +129,11 @@ def validate_voting_result(result: dict, case: dict) -> dict:
             or any(value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1)
                    for value in reference["usage"].values())):
         raise HarnessError("Invalid reference generation metadata.")
+    reference = {**reference, "usage": dict(reference["usage"])}
+    if "error" in reference:
+        if reference["status"] != "failed":
+            raise HarnessError("Only failed reference generation may contain an error diagnostic.")
+        reference["error"] = validate_diagnostic(reference["error"])
     mode = grading_mode(case)
     if mode != "reference_free":
         if (reference["status"] != "not_needed" or result["reference_reused"]
@@ -147,6 +170,8 @@ def validate_voting_result(result: dict, case: dict) -> dict:
                 raise HarnessError("Rubric ballot verdict does not match its marks.")
         ballots.append(ballot)
     expected = aggregate_votes(case, ballots, reference, result["reference_solution"], result["reference_reused"])
+    if "concurrency" in voting:
+        expected["voting"]["concurrency"] = voting["concurrency"]
     if (type(result["api_calls"]) is not int or result["review_required"] is not True
             or not finite_number(result["latency_seconds"])
             or any(value is not None and not finite_number(value)

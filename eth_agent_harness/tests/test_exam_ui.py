@@ -54,7 +54,13 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertNotIn("runs", self.app.state())
         self.assertEqual(self.app.state()["exams"][0]["run_count"], 0)
         with patch.object(self.app.exam_store, "catalog", side_effect=AssertionError("No catalog access")):
-            self.assertEqual(self.app.status(), {"demo_only": False, "busy": False, "active_job": None})
+            status = self.app.status()
+            self.assertFalse(status["demo_only"])
+            self.assertFalse(status["busy"])
+            self.assertIsNone(status["active_job"])
+            self.assertEqual(status["active_jobs"], [])
+            self.assertEqual(status["max_active_jobs"], 4)
+            self.assertEqual(status["rate_limit"]["requests_per_minute"], 10)
 
     def test_separate_question_calls_and_saved_manual_marks_never_enter_rerun(self):
         client = RecordingExamClient()
@@ -157,7 +163,8 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
     def test_extractor_output_flag_is_forwarded_without_reading_it(self):
         with patch("eth_harness.ui_server.serve") as server:
             dispatch(parser().parse_args(["ui", "--extractor-output", str(self.output)]), self.root)
-        server.assert_called_once_with(self.root, port=8765, demo_only=False, exam_output=self.output)
+        server.assert_called_once_with(self.root, port=8765, demo_only=False, exam_output=self.output,
+                                       pdf_folder=self.root.parent / "exams")
 
 
 class ExamHTTPTests(fixtures.UITestCase):
@@ -202,4 +209,5 @@ class ExamHTTPTests(fixtures.UITestCase):
         with patch.object(self.app.exam_store, "catalog", side_effect=AssertionError("No catalog access")):
             status, _, body = self.request("/api/status")
         self.assertEqual(status, 200)
-        self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job"})
+        self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job", "active_jobs",
+                                                "max_active_jobs", "rate_limit"})

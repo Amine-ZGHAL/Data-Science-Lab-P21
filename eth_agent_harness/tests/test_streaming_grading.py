@@ -85,6 +85,12 @@ class LegacyClient:
         return Completion(json.dumps(self.payloads.pop(0)), 20, 10, "stop")
 
 
+def scripted_majority(client, budget=None):
+    # These fixtures assign replies by call order to check grading policy.
+    # test_parallel_votes exercises the production default with keyed workers.
+    return MajorityGradingPipeline(client, budget, vote_concurrency=1)
+
+
 class StreamingGradingTests(unittest.TestCase):
     def test_every_majority_mode_streams_all_votes_without_caps(self):
         for mode in ("solution", "rubric", "reference_free"):
@@ -94,7 +100,7 @@ class StreamingGradingTests(unittest.TestCase):
                 responses.insert(0, stream_response(reference()))
             client = StreamingClient(*responses)
             with self.subTest(mode=mode):
-                result = MajorityGradingPipeline(client).grade(case(mode))
+                result = scripted_majority(client).grade(case(mode))
                 self.assertEqual(result["verdict"], "incorrect")
                 self.assertEqual(result["voting"]["agreement_count"], 3)
                 self.assertEqual(result["api_calls"], 4 if mode == "reference_free" else 3)
@@ -143,7 +149,7 @@ class StreamingGradingTests(unittest.TestCase):
             probes.append({**valid, field: value})
         client = StreamingClient(stream_response(valid, probes=probes),
                                  *(stream_response(assessment()) for _ in range(3)))
-        result = MajorityGradingPipeline(client).grade(case("reference_free"))
+        result = scripted_majority(client).grade(case("reference_free"))
         self.assertEqual(client.accepted_invalid, [])
         self.assertEqual(result["verdict"], "incorrect")
         self.assertEqual(result["api_calls"], 4)
@@ -196,7 +202,7 @@ class StreamingGradingTests(unittest.TestCase):
     def test_failed_stream_is_one_ballot_and_does_not_cancel_other_votes(self):
         client = StreamingClient(stream_response(assessment()), RuntimeError("stream failed"),
                                  stream_response(assessment()))
-        result = MajorityGradingPipeline(client).grade(case())
+        result = scripted_majority(client).grade(case())
         self.assertEqual(result["verdict"], "incorrect")
         self.assertEqual(result["voting"]["agreement_count"], 2)
         self.assertEqual(result["api_calls"], 3)
@@ -206,7 +212,7 @@ class StreamingGradingTests(unittest.TestCase):
     def test_voter_directions_survive_streaming_wrappers_without_prior_votes(self):
         payloads = [{**assessment(), "reason": f"BALLOT_REASON_{i}"} for i in range(3)]
         client = StreamingClient(*(stream_response(payload) for payload in payloads))
-        MajorityGradingPipeline(client).grade(case())
+        scripted_majority(client).grade(case())
         self.assertEqual(len({messages[0]["content"] for messages, _ in client.calls}), 3)
         self.assertEqual(len({messages[1]["content"] for messages, _ in client.calls}), 1)
         for messages, _ in client.calls:
@@ -215,7 +221,7 @@ class StreamingGradingTests(unittest.TestCase):
 
     def test_streaming_retry_reuses_reference_with_exactly_three_new_votes(self):
         client = StreamingClient(*(stream_response(assessment(), usage=(10, 5)) for _ in range(3)))
-        result = MajorityGradingPipeline(client).grade(case("reference_free"), generated_reference="FROZEN_REFERENCE: five.")
+        result = scripted_majority(client).grade(case("reference_free"), generated_reference="FROZEN_REFERENCE: five.")
         self.assertTrue(result["reference_reused"])
         self.assertEqual(result["api_calls"], 3)
         self.assertEqual(result["usage"], {"input_tokens": 30, "output_tokens": 15})
@@ -230,7 +236,7 @@ class StreamingGradingTests(unittest.TestCase):
                 payloads.insert(0, reference())
             client = LegacyClient(*payloads)
             with self.subTest(mode=mode):
-                result = MajorityGradingPipeline(client).grade(case(mode))
+                result = scripted_majority(client).grade(case(mode))
                 self.assertEqual(result["verdict"], "incorrect")
                 self.assertEqual(len(client.calls), len(payloads))
                 self.assertEqual(result["api_calls"], len(payloads))

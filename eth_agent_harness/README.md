@@ -78,6 +78,82 @@ For a real exam:
    requires confirming coverage; neither saving nor approval is needed to see
    the model score. There is no numerical checker in the UI.
 
+Up to **four exam or grading jobs** can run at once. Start another exam or model
+while the first is running; the progress panel tracks each job independently and
+recovers active jobs after a refresh. Background results do not replace a different
+exam or an edited draft. Each PDF job still uses up to four solver requests at once.
+Each grading job assesses up to four answers at once, with three independent
+votes running concurrently per answer. Calls wait when the shared quota is full.
+All live solver, grader and model-list requests share **10 request starts per rolling
+minute** in this UI server. Extra requests wait for a slot; requests already running
+continue normally. This limiter is local to one server, so other apps or server
+instances using the same API key also consume the provider quota.
+
+### Original PDF pages, without the extractor
+
+Open **PDF pages**; the folder defaults to the project's `exams/` directory.
+Change it if needed and select the exam and optional
+solution PDF. Only top-level `.pdf` files are listed. Create a page group for
+each problem using one-based PDF page numbers, such as `2-4, 6`. Give the group
+the printed problem label so the solver can ignore neighbouring problems on a
+shared page. A group accepts up to eight exam pages and eight solution pages.
+Preview and select pages locally, then **Save page groups** to reuse the plan.
+
+**Run page groups** renders selected pages locally at 144 DPI and sends the
+full page images directly to a vision-capable solver, one fresh request per
+group, with up to four requests running simultaneously. This is automatic;
+there is no concurrency setting. Progress shows finished, running and total
+groups. Each completion is saved immediately, while results retain the original
+group order. Runs record their concurrency; older sequential runs keep their
+original labels. There is no OCR, extractor invocation, or preliminary structuring model
+call. The solver returns separate answers for every subpart; canonical answer
+IDs are assigned locally. Shared instruction pages may occur in several groups.
+Repeated problem/subpart labels across groups are flagged rather than counted
+twice. A failure preserves completed answers and does not stop the other groups; requests
+are not automatically retried and have no app-set output-token ceiling.
+Each request keeps the same timeout as before; parallelism does not shorten
+an individual model response or bypass provider limits.
+
+Solution pages are rendered and saved separately, and **never enter solver
+requests**. Select a vision-capable grader to assess each subpart against its
+mapped official solution pages using the existing three-vote pipeline. Without
+solution pages, reference-free grading remains available. Manual review and
+custom-answer tests work as before.
+
+Before PDF grading, the grader reads printed subpart maxima and marking
+instructions from the saved exam pages, adding one reading request per page
+group. This reading pass stays sequential and finishes before parallel answer
+grading starts. It sees no solver answers or solution pages and makes no new
+solver request. Each explicit subpart maximum becomes a numeric rubric criterion
+for the existing three-vote grading. Supplied rubrics are preserved; conflicting
+printed totals are flagged. A parent problem total is never assigned to every
+subpart. Missing, unreadable or unsupported allocations keep the existing
+provisional fallback; without complete weights, the exam uses equal weighting.
+Reading evidence, instructions, warnings and separate request usage are saved in
+assessment history. Older assessments stay unchanged; start a new assessment on
+the saved PDF run to read its printed marks. Scores remain provisional because
+the solver identifies subparts from the pages; check for omissions. A failed page
+group leaves the exam percentage unavailable.
+
+Plans live in ignored `results/pdf_plans/`; runs use `results/exams/` and retain
+the PDF fingerprints, selected page numbers, settings, answers, errors and exact
+page images. Pixels are stored once per page group and restored by answer ID
+when viewed or graded. They remain available if source PDFs change or disappear.
+Browsing, previewing and saving groups make no model request and do not load API
+keys. Existing Markdown/structured-exam workflows remain available separately.
+
+The folder can also be supplied at startup:
+
+```sh
+uv run --locked --no-env-file python -m eth_harness ui --pdf-folder /absolute/path/to/pdfs
+```
+
+PDF rendering uses PDFium and Pillow from the shared uv environment. Smaller page
+groups reduce request size; model reasoning and provider limits can still cause
+timeouts. Only selected exam pages go to the solver, so include any required
+instructions/context pages explicitly, and keep worked solutions out of that
+selection even when both are in the same PDF.
+
 Manual grades and notes stay local and are versioned independently of model
 assessments. Existing saved marks and notes are preserved. The legacy CLI retains
 its numerical and rubric evaluation commands. Harness development and comparisons
@@ -124,16 +200,29 @@ problem label accompany the saved full exam context.
 | Solution only | Qualitative verdict and reasoning; no invented rubric marks. |
 | Neither | Generate an independent reference without the candidate answer, then compare against it. The generated reference is not official. |
 
-The grader uses Swiss AI only. Each selected part receives three independent
-judgments from the chosen grader model, without seeing the other votes. A
+The grader uses Swiss AI only. Up to four selected answers are assessed at once.
+Each receives three independent, concurrent judgments from the chosen grader
+model, without seeing the other votes. All calls use the shared 10 requests/minute
+queue; concurrency does not bypass that limit. A
 two-of-three verdict wins. For rubric marks, two agreeing votes use their mean
 criterion points; three agreeing votes retain the ballot with the median total
 (vote order breaks ties). Failed or unassessable votes never count as incorrect.
 Without a majority, that answer stays unscored. History retains every vote and
 its reasoning. These are separate calls to one model, not three different models.
+Results are saved as each answer completes and remain in the selected answer
+order. Saved concurrency labels distinguish these assessments from older
+sequential ones. One answer or vote failing does not stop the others.
+
+New failures retain safe diagnostics at the answer, vote and reference-generation
+levels: API status codes, timeouts, incomplete streams, output limits, or invalid
+JSON/schema fields. Open the votes to see which request failed and why. No raw
+provider response or exception text is displayed, and no automatic retry is added.
+Older history without these details stays readable but cannot reveal its original
+failure cause. Diagnostics explain failures; they do not fix the model or provider.
 
 Without reference material, one blind reference-generation request precedes
-the three comparisons (four requests total). If reference generation fails or
+the three concurrent comparisons for that answer (four requests total). Other
+answers can proceed while this reference is generated. If reference generation fails or
 cannot solve the question, grading stops without inventing votes. No request has
 an app-set output-token cap; the service's defaults and limits apply. Generated
 references and all
@@ -148,7 +237,7 @@ Each stream closes as soon as its final-answer channel contains one complete JSO
 object passing the full response schema. Rubric results must include every
 criterion with valid points and reasons; a verdict alone cannot end a request.
 Reasoning-channel text is ignored, and partial or invalid JSON never becomes a
-grade. All three votes still run separately. No output-token cap is introduced.
+grade. All three votes run in separate concurrent requests. No output-token cap is introduced.
 
 Closing the connection requests cancellation on a best-effort basis; stopping
 upstream generation or billing depends on the provider. Streaming cannot skip

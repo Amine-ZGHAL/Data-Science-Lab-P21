@@ -218,6 +218,10 @@ class StructuredQuestionAdapter:
             raise HarnessError("This run has no saved pixels for a linked question diagram. Start a new baseline run before grading it with this bundle.")
         if images:
             result["images"] = validate_image_snapshots(images)
+        batch_id = source.get("pdf_answer_batches", {}).get(answer["question_id"])
+        reference_images = source.get("pdf_solution_images", {}).get(batch_id, [])
+        if reference_images:
+            result["reference_images"] = validate_image_snapshots(reference_images)
         return result
 
 
@@ -252,7 +256,9 @@ def prepare_grading(run: dict, bundle: dict) -> dict:
                           "problem": question["problem"], "subproblem": question["subproblem"],
                           "max_points": question["max_points"],
                           "rubric_max_points": sum(item["max_points"] for item in criteria) if criteria else None})
-        if solver_results is not None:
+        if run.get("source_mode") == "pdf_pages":
+            inventory[-1]["solver_status"] = run["pdf_question_statuses"].get(identifier, "pending")
+        elif solver_results is not None:
             solved = solver_results.get(answer_id or identifier)
             if solved is not None and _labels(solved) != _labels(question):
                 solved = None
@@ -261,9 +267,12 @@ def prepare_grading(run: dict, bundle: dict) -> dict:
                 solved = candidates[0] if len(candidates) == 1 else None
             inventory[-1]["solver_status"] = solved["status"] if solved else "pending"
         if answer_id is not None:
+            batch_id = run.get("pdf_answer_batches", {}).get(answer_id)
+            has_solution_pages = bool(run.get("pdf_solution_images", {}).get(batch_id))
             materials.append({"answer_id": answer_id, "question": _question_text(question),
                               "rubric": criteria,
-                              "reference_solution": _reference_text(solutions[identifier]) if identifier in solutions else ""})
+                              "reference_solution": (_reference_text(solutions[identifier]) if identifier in solutions else
+                                                     "Use the attached official solution PDF pages for this problem; compare only the indicated subpart." if has_solution_pages else "")})
     materials = validate_materials(materials)
     missing = sum(item["answer_id"] is None for item in inventory)
     if missing:

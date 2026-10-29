@@ -6,6 +6,7 @@ import json
 import math
 import re
 
+from .grading_diagnostics import validate_diagnostic
 from .storage import HarnessError, finite_number, valid_id
 
 
@@ -82,7 +83,7 @@ def validate_case(case: object) -> dict:
     solver identity, previous grades, and reviewer notes have no representation.
     """
     if (not isinstance(case, dict) or not CASE_FIELDS <= set(case)
-            or set(case) - CASE_FIELDS - {"images"}
+            or set(case) - CASE_FIELDS - {"images", "reference_images"}
             or not valid_question_id(case["question_id"])
             or not bounded_text(case["question"])
             or not bounded_text(case["context"], MAX_CONTEXT_BYTES, empty=True)
@@ -99,9 +100,17 @@ def validate_case(case: object) -> dict:
                   "context": case["context"], "answer": dict(answer),
                   "rubric": validate_rubric(case["rubric"]),
                   "reference_solution": case["reference_solution"]}
-    if "images" in case:
-        from .image_assets import validate_image_snapshots
-        normalized["images"] = validate_image_snapshots(case["images"])
+    if {"images", "reference_images"} & set(case):
+        from .image_assets import MAX_REQUEST_IMAGE_BYTES, validate_image_snapshots
+        total = 0
+        for field in ("images", "reference_images"):
+            if field in case:
+                normalized[field] = validate_image_snapshots(case[field])
+                for image in normalized[field]:
+                    encoded = image["data_url"].split(",", 1)[1]
+                    total += len(encoded) // 4 * 3 - (len(encoded) - len(encoded.rstrip("=")))
+        if total > MAX_REQUEST_IMAGE_BYTES:
+            raise HarnessError("Question and solution images together exceed the request image size limit.")
     return normalized
 
 
@@ -109,7 +118,7 @@ def grading_mode(case: dict) -> str:
     """A rubric takes precedence when both kinds of supporting material exist."""
     if case["rubric"]:
         return "rubric"
-    return "solution" if case["reference_solution"].strip() else "reference_free"
+    return "solution" if case["reference_solution"].strip() or case.get("reference_images") else "reference_free"
 
 
 def validate_result(result: object, case: object) -> dict:
@@ -123,7 +132,8 @@ def validate_result(result: object, case: object) -> dict:
         from .grading_votes import validate_voting_result
         return validate_voting_result(result, case)
     mode = grading_mode(case)
-    if (not isinstance(result, dict) or set(result) != RESULT_FIELDS
+    if (not isinstance(result, dict) or not RESULT_FIELDS <= set(result)
+            or set(result) - RESULT_FIELDS - {"error"}
             or result["question_id"] != case["question_id"] or result["mode"] != mode
             or not isinstance(result["status"], str)
             or result["status"] not in {"graded", "needs_review", "failed"}
@@ -153,7 +163,7 @@ def validate_result(result: object, case: object) -> dict:
                 or result["reason"] != FAILURE_REASON or result["review_reason"] != FAILURE_REVIEW_REASON):
             raise HarnessError("A failed assessment must remain ungraded with a safe error.")
     else:
-        if (result["api_calls"] == 0
+        if ("error" in result or result["api_calls"] == 0
                 or (result["verdict"] == "unassessable" and result["status"] != "needs_review")
                 or (mode == "reference_free" and result["status"] != "needs_review")
                 or (mode == "reference_free" and result["verdict"] != "unassessable"
@@ -179,4 +189,8 @@ def validate_result(result: object, case: object) -> dict:
                 raise HarnessError("Grading totals do not match the rubric criteria.")
         elif result["points"] is not None or result["max_points"] is not None or result["scores"]:
             raise HarnessError("Assessments without a rubric must not invent numeric marks.")
-    return {**result, "usage": dict(result["usage"]), "scores": [dict(item) for item in result["scores"]]}
+    normalized = {**result, "usage": dict(result["usage"]),
+                  "scores": [dict(item) for item in result["scores"]]}
+    if "error" in result:
+        normalized["error"] = validate_diagnostic(result["error"])
+    return normalized

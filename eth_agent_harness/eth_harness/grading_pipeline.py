@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, bounded_text, grading_mode,
                                 validate_case, validate_result)
+from .grading_diagnostics import GradingDiagnosticError, error_diagnostic
 from .grading_strategies import (REFERENCE_SYSTEM, ReferenceFreeStrategy, RubricStrategy,
                                  SolutionStrategy, _complete_json, _reference)
 from .grading_votes import aggregate_votes
@@ -39,7 +41,7 @@ class _TrackedClient:
             counts = {key: getattr(completion, key, None) for key in self.usage}
             if any(value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1)
                    for value in counts.values()):
-                raise ValueError
+                raise GradingDiagnosticError("invalid_fields")
         except Exception:
             self.usage = {"input_tokens": None, "output_tokens": None}
             raise HarnessError("Grader request failed; provider details suppressed.") from None
@@ -83,12 +85,13 @@ class GradingPipeline:
         tracked = _TrackedClient(self.client)
         try:
             self.strategies[mode].grade(case, tracked, self.budget, result)
-        except Exception:
+        except Exception as exc:
             # Raw model/provider text is never interpolated into errors. Any
             # successfully generated reference remains available for audit.
             result.update({"status": "failed", "points": None, "max_points": None,
                            "scores": [], "verdict": "unassessable",
-                           "reason": FAILURE_REASON, "review_reason": FAILURE_REVIEW_REASON})
+                           "reason": FAILURE_REASON, "review_reason": FAILURE_REVIEW_REASON,
+                           "error": error_diagnostic(exc)})
         result.update({"usage": tracked.usage, "api_calls": tracked.api_calls,
                        "latency_seconds": round(time.monotonic() - started, 4)})
         return validate_result(result, case)
@@ -121,7 +124,7 @@ class _BallotClient:
 
 
 class MajorityGradingPipeline:
-    """Three independent votes, sharing one blind reference when none is supplied.
+    """Three concurrent independent votes, sharing one blind reference when needed.
 
     Reference generation is the only request before voting. No ballot sees any
     other judgement. An explicit retry reuses a generated reference when supplied
@@ -130,10 +133,13 @@ class MajorityGradingPipeline:
 
     prompt_version = MAJORITY_PROMPT_VERSION
 
-    def __init__(self, client, budget: int | None = None):
+    def __init__(self, client, budget: int | None = None, *, vote_concurrency: int = 3):
         # Preserve the same optional-budget contract as the legacy pipeline.
         GradingPipeline(client, budget)
+        if type(vote_concurrency) is not int or not 1 <= vote_concurrency <= 3:
+            raise HarnessError("Grading vote concurrency must be an integer from 1 to 3.")
         self.client, self.budget = client, budget
+        self.vote_concurrency = vote_concurrency
 
     def grade(self, case: dict, *, generated_reference: str | None = None) -> dict:
         case = validate_case(case)
@@ -156,14 +162,25 @@ class MajorityGradingPipeline:
                 reference = response["reference_solution"]
                 metadata.update(status="generated" if response["assessable"] else "unassessable",
                                 reason=response["reason"])
-            except Exception:
-                metadata.update(status="failed", reason=FAILURE_REASON)
+            except Exception as exc:
+                metadata.update(status="failed", reason=FAILURE_REASON, error=error_diagnostic(exc))
             metadata.update(usage=tracked.usage, api_calls=tracked.api_calls,
                             latency_seconds=round(time.monotonic() - started, 4))
         ballots = []
         if metadata["status"] not in {"failed", "unassessable"}:
-            for index in range(3):
+            def grade_vote(index):
+                # Each worker owns its pipeline, request tracker and detached
+                # case. Only the stateless, rate-limited transport is shared.
                 pipeline = GradingPipeline(_BallotClient(self.client, index), self.budget)
-                ballots.append(pipeline.grade(case, generated_reference=reference if mode == "reference_free" else None))
+                return pipeline.grade(case, generated_reference=reference if mode == "reference_free" else None)
+
+            with ThreadPoolExecutor(max_workers=self.vote_concurrency,
+                                    thread_name_prefix="grading-vote") as executor:
+                futures = [executor.submit(grade_vote, index) for index in range(3)]
+                # Vote order is part of the deterministic median tie policy;
+                # arrival order must never change the saved ballots or marks.
+                ballots = [future.result() for future in futures]
         result = aggregate_votes(case, ballots, metadata, reference, generated_reference is not None)
+        if ballots:
+            result["voting"]["concurrency"] = self.vote_concurrency
         return validate_result(result, case)

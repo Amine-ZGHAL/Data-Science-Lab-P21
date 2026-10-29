@@ -13,6 +13,7 @@ import math
 import time
 
 from .grading_contracts import bounded_text
+from .grading_diagnostics import GradingDiagnosticError
 from .solver import parse_object
 from .storage import HarnessError, finite_number, valid_id
 
@@ -89,7 +90,7 @@ def _rubric_response(response: dict, criteria: list[dict]) -> dict:
             or not bounded_text(response["review_reason"], 10_000, empty=True)
             or not isinstance(response["scores"], list)
             or (response["review_required"] and not response["review_reason"].strip())):
-        raise HarnessError("Grader response does not match the required scoring schema.")
+        raise GradingDiagnosticError("invalid_fields")
     limits = {criterion["id"]: criterion["max_points"] for criterion in criteria}
     scored = {}
     for item in response["scores"]:
@@ -99,10 +100,10 @@ def _rubric_response(response: dict, criteria: list[dict]) -> dict:
                 or not finite_number(item["points"])
                 or not 0 <= item["points"] <= limits[item["criterion_id"]]
                 or not bounded_text(item["reason"], 10_000)):
-            raise HarnessError("Grader response does not match the required scoring schema.")
+            raise GradingDiagnosticError("invalid_fields")
         scored[item["criterion_id"]] = item
     if set(scored) != set(limits):
-        raise HarnessError("Grader response does not match the required scoring schema.")
+        raise GradingDiagnosticError("invalid_fields")
     return scored
 
 
@@ -151,16 +152,24 @@ def grade_rubric(client, question: dict, prediction: dict | None,
                       if callable(stream) else client.complete(messages, max_tokens=max_tokens))
     except Exception:
         raise HarnessError("Grader request failed; provider details suppressed.") from None
-    if getattr(completion, "finish_reason", None) != "stop":
-        raise HarnessError("Grader response was truncated or did not finish normally.")
+    finish = getattr(completion, "finish_reason", None)
+    if finish != "stop":
+        raise GradingDiagnosticError("output_limit" if finish == "length" else
+                                     "refused" if finish == "content_filter" else "incomplete_stream",
+                                     finish_reason=finish)
+    if not isinstance(completion.content, str):
+        raise GradingDiagnosticError("invalid_fields")
     try:
         response = parse_object(completion.content)
+    except (HarnessError, ValueError, TypeError, AttributeError):
+        raise GradingDiagnosticError("invalid_json") from None
+    try:
         scored = _rubric_response(response, criteria)
         usage = {"input_tokens": completion.input_tokens, "output_tokens": completion.output_tokens}
         if any(value is not None and (type(value) is not int or value < 0) for value in usage.values()):
             raise ValueError
     except (HarnessError, ValueError, TypeError, AttributeError, KeyError):
-        raise HarnessError("Grader response does not match the required scoring schema.") from None
+        raise GradingDiagnosticError("invalid_fields") from None
     result.update({"points": float(sum(item["points"] for item in scored.values())),
                    "scores": [scored[criterion["id"]] for criterion in criteria],
                    "review_required": response["review_required"],

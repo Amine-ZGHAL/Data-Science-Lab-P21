@@ -8,6 +8,7 @@ from eth_harness.storage import HarnessError
 from eth_harness.ui_server import UIApp, make_server
 import test_exams as exam_fixtures
 import test_ui as fixtures
+from test_request_limiter import auto_advance_limiter
 
 
 class AssessmentGrader:
@@ -48,6 +49,7 @@ class AssessmentFixtures:
         self.output.mkdir()
         (self.output / "invented.paddle.md").write_text(exam_fixtures.MARKDOWN)
         self.app = UIApp(self.root, exam_output=self.output)
+        self.app._request_limiter = auto_advance_limiter()
         self.exam_id = self.app.state()["exams"][0]["id"]
 
     def run_exam(self, client=None, *, legacy=False):
@@ -334,6 +336,7 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
         with patch("eth_harness.ui_server.LocalServer", fixtures.MemoryServer):
             self.server = make_server(self.root, port=0, exam_output=self.output)
         self.app = self.server.app
+        self.app._request_limiter = auto_advance_limiter()
 
     def test_routes_start_list_and_explicit_retry_keep_solver_run_identity(self):
         run_id = self.run_exam()

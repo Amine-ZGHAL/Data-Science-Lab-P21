@@ -6,6 +6,7 @@ creates a new record; solver responses and manual grades are never changed here.
 from __future__ import annotations
 
 import copy
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,11 +20,69 @@ from .grading_adapters import build_cases
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, grading_mode,
                                 validate_case, validate_materials, validate_result)
 from .grading_pipeline import MAJORITY_PROMPT_VERSION, PROMPT_VERSION
+from .grading_diagnostics import error_diagnostic
 from .exam_scoring import build_exam_score, validate_inventory
+from .pdf_marking import validate_marking
 from .storage import HarnessError, strict_json
 
 ASSESSMENT_ID = re.compile(r"assessment_[0-9a-f]{32}\Z")
 MAX_RECORD_BYTES = MAX_RUN_BYTES
+MAX_ANSWER_CONCURRENCY = 4
+IMAGE_FIELDS = ("images", "reference_images")
+IMAGE_DESCRIPTOR_FIELDS = {"path", "sha256", "mime_type"}
+
+
+def _pack_images(record):
+    """Deduplicate validated snapshots on disk without changing public cases."""
+    stored = copy.deepcopy(record)
+    assets = {}
+    for case in stored["cases"]:
+        for field in IMAGE_FIELDS:
+            if field not in case:
+                continue
+            descriptors = []
+            for image in case.get(field, []):
+                data_url = image["data_url"]
+                digest = image["sha256"]
+                if digest in assets and assets[digest] != data_url:
+                    raise HarnessError("Saved image content conflicts with its digest.")
+                assets[digest] = data_url
+                descriptors.append({key: image[key] for key in IMAGE_DESCRIPTOR_FIELDS})
+            case[field] = descriptors
+    if assets:
+        stored["image_assets"] = assets
+    return stored
+
+
+def _inflate_images(record):
+    """Restore detached canonical snapshots; old inline records need no migration."""
+    if not isinstance(record, dict) or "image_assets" not in record:
+        return copy.deepcopy(record)
+    hydrated = copy.deepcopy(record)
+    assets = hydrated.pop("image_assets")
+    if (not isinstance(assets, dict)
+            or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                   or not isinstance(data_url, str) for digest, data_url in assets.items())
+            or not isinstance(hydrated.get("cases"), list)):
+        raise HarnessError("Invalid saved assessment image assets.")
+    used = set()
+    for case in hydrated["cases"]:
+        if not isinstance(case, dict):
+            raise HarnessError("Invalid saved assessment image case.")
+        for field in IMAGE_FIELDS:
+            if field not in case:
+                continue
+            if not isinstance(case[field], list):
+                raise HarnessError("Invalid saved assessment image references.")
+            for image in case[field]:
+                if (not isinstance(image, dict) or set(image) != IMAGE_DESCRIPTOR_FIELDS
+                        or not isinstance(image["sha256"], str) or image["sha256"] not in assets):
+                    raise HarnessError("A saved assessment image reference is missing or invalid.")
+                image["data_url"] = assets[image["sha256"]]
+                used.add(image["sha256"])
+    if used != set(assets):
+        raise HarnessError("The saved assessment contains unreferenced image assets.")
+    return hydrated
 
 
 def validate_settings(model, budget, *, allow_default=False):
@@ -44,7 +103,7 @@ def _summary(cases, results):
             "max_points": sum(item["max_points"] for item in scored) if scored else None}
 
 
-def _failed(case, generated_reference=None):
+def _failed(case, generated_reference=None, exception=None):
     return {"question_id": case["question_id"],
             "mode": grading_mode(case),
             "status": "failed", "points": None, "max_points": None, "scores": [],
@@ -53,7 +112,7 @@ def _failed(case, generated_reference=None):
             "reference_solution": generated_reference or case["reference_solution"],
             "reference_reused": generated_reference is not None,
             "usage": {"input_tokens": None, "output_tokens": None},
-            "api_calls": 0, "latency_seconds": 0}
+            "api_calls": 0, "latency_seconds": 0, "error": error_diagnostic(exception)}
 
 
 class AssessmentStore:
@@ -73,7 +132,7 @@ class AssessmentStore:
         keys = {"id", "run_id", "exam_id", "exam_sha256", "created_at", "model", "budget",
                 "status", "materials", "cases", "results", "parent_id", "summary",
                 "schema_version", "prompt_version", "input_sha256", "answer_labels"}
-        optional = {"grading_context", "exam_score", "kind"}
+        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency"}
         if (not isinstance(record, dict) or not keys <= set(record) or set(record) - keys - optional
                 or record["id"] != identifier
                 or type(record["schema_version"]) is not int or record["schema_version"] != 1
@@ -96,6 +155,9 @@ class AssessmentStore:
         cases = record["cases"]
         if not isinstance(cases, list) or len(cases) != len(materials):
             raise HarnessError("Invalid assessment cases.")
+        concurrency = record.get("answer_concurrency", 1)
+        if type(concurrency) is not int or not 1 <= concurrency <= min(MAX_ANSWER_CONCURRENCY, len(cases)):
+            raise HarnessError("Invalid saved answer grading concurrency.")
         for case, material in zip(cases, materials):
             validate_case(case)
             if (case["question_id"] != material["answer_id"]
@@ -134,6 +196,12 @@ class AssessmentStore:
             answer_ids = {item["answer_id"] for item in inventory if item["answer_id"] is not None}
             if not set(by_id) <= answer_ids or record.get("exam_score") != build_exam_score(inventory, results):
                 raise HarnessError("The saved exam score does not match its question inventory and results.")
+        if "printed_marking" in record:
+            marking = validate_marking(record["printed_marking"])
+            known = {item["question_id"] for item in record.get("grading_context", {}).get("inventory", [])}
+            if not known or any(question["question_id"] not in known
+                                for batch in marking["batches"] for question in batch["questions"]):
+                raise HarnessError("Printed points must belong to the saved question inventory.")
         if record["status"] != "running":
             expected_status = ("complete" if expected_summary["failed"] == 0 else
                                "failed" if expected_summary["completed"] == 0 else "partial")
@@ -142,15 +210,18 @@ class AssessmentStore:
 
     @staticmethod
     def _input_hash(cases):
-        raw = json.dumps(cases, ensure_ascii=True, sort_keys=True, allow_nan=False).encode()
-        return hashlib.sha256(raw).hexdigest()
+        digest = hashlib.sha256()
+        encoder = json.JSONEncoder(ensure_ascii=True, sort_keys=True, allow_nan=False)
+        for part in encoder.iterencode(cases):
+            digest.update(part.encode())
+        return digest.hexdigest()
 
     def _write(self, record):
         if "grading_context" in record:
             record["exam_score"] = build_exam_score(record["grading_context"]["inventory"], record["results"])
         self._validate(record, record["id"])
         path = self._path(record["id"])
-        raw = (json.dumps(record, ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
+        raw = (json.dumps(_pack_images(record), ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
         if len(raw) > MAX_RECORD_BYTES:
             raise HarnessError("This assessment exceeds the local storage limit. Select fewer answers.")
         temporary = self.area / ("." + uuid.uuid4().hex + ".tmp")
@@ -176,6 +247,7 @@ class AssessmentStore:
         path = self._path(identifier)
         try:
             record = strict_json(_read_text(path, MAX_RECORD_BYTES))
+            record = _inflate_images(record)
             self._validate(record, identifier)
         except (HarnessError, TypeError, ValueError, KeyError, OverflowError):
             raise HarnessError("This saved assessment is missing, incomplete or damaged.") from None
@@ -222,7 +294,9 @@ class AssessmentStore:
         return {"assessments": [record for record in history if record["run_id"] == run["id"]],
                 "materials": list(materials.values()), "warnings": list(self.history_warnings)}
 
-    def assess(self, run, materials, pipeline, progress=None, *, cases=None, inventory=None, kind="grading"):
+    def assess(self, run, materials, pipeline, progress=None, *, cases=None, inventory=None, kind="grading",
+               printed_marking=None, concurrency=MAX_ANSWER_CONCURRENCY):
+        self._validate_concurrency(concurrency)
         if kind not in {"grading", "test"}:
             raise HarnessError("Invalid assessment kind.")
         materials = validate_materials(materials)
@@ -244,7 +318,9 @@ class AssessmentStore:
         if inventory is not None:
             record["grading_context"] = {"inventory": validate_inventory(inventory)}
             record["exam_score"] = build_exam_score(inventory, [])
-        return self._execute(record, pipeline, progress)
+        if printed_marking is not None:
+            record["printed_marking"] = validate_marking(printed_marking)
+        return self._execute(record, pipeline, progress, concurrency=concurrency)
 
     def retryable(self, identifier):
         record = self.get(identifier)
@@ -254,7 +330,8 @@ class AssessmentStore:
             raise HarnessError("The grading method has changed. Start a new assessment instead.")
         return record
 
-    def retry(self, identifier, pipeline, progress=None):
+    def retry(self, identifier, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY):
+        self._validate_concurrency(concurrency)
         parent = self.retryable(identifier)
         if parent["prompt_version"] != getattr(pipeline, "prompt_version", PROMPT_VERSION):
             raise HarnessError("Retries must use the original grading method.")
@@ -268,32 +345,64 @@ class AssessmentStore:
         # Keep failed checkpoints until replaced, including an independent
         # reference already generated before a failed comparison request.
         record["summary"] = _summary(record["cases"], record["results"])
-        return self._execute(record, pipeline, progress)
+        return self._execute(record, pipeline, progress, concurrency=concurrency)
 
-    def _execute(self, record, pipeline, progress):
-        self._write(record)  # Freeze inputs before the first network call.
+    @staticmethod
+    def _validate_concurrency(concurrency):
+        if type(concurrency) is not int or not 1 <= concurrency <= MAX_ANSWER_CONCURRENCY:
+            raise HarnessError("Choose one to four simultaneous answer assessments.")
+
+    def _execute(self, record, pipeline, progress, *, concurrency=MAX_ANSWER_CONCURRENCY):
         completed = {item["question_id"] for item in record["results"] if item["status"] != "failed"}
-        for index, case in enumerate(record["cases"], 1):
-            if case["question_id"] in completed:
-                continue
-            if progress:
-                progress(f"Assessing answer {index} of {len(record['cases'])}")
-            previous = next((item for item in record["results"] if item["question_id"] == case["question_id"]), None)
+        todo = [case for case in record["cases"] if case["question_id"] not in completed]
+        workers = min(concurrency, len(todo)) if todo else 1
+        record["answer_concurrency"] = workers
+        self._write(record)  # Freeze grading inputs and any point readings before voting.
+        by_id = {item["question_id"]: item for item in record["results"]}
+        previous_results = dict(by_id)
+
+        def grade(case):
+            previous = previous_results.get(case["question_id"])
             reference = (previous["reference_solution"] if previous and previous["mode"] == "reference_free"
                          and previous["reference_solution"].strip() else None)
             try:
                 options = {"generated_reference": reference} if reference is not None else {}
                 result = pipeline.grade(copy.deepcopy(case), **options)
-                validate_result(result, case)
-            except Exception:
+                return validate_result(result, case)
+            except Exception as exc:
                 # Never persist provider exceptions, credentials or response bodies.
-                result = _failed(case, reference)
-            if previous is not None:
-                record["results"][record["results"].index(previous)] = result
-            else:
-                record["results"].append(result)
-            record["summary"] = _summary(record["cases"], record["results"])
-            self._write(record)
+                return _failed(case, reference, exc)
+
+        pending, next_case, finished = {}, 0, len(completed)
+
+        def announce():
+            if progress:
+                progress(f"Grading answers: {finished} of {len(record['cases'])} finished; "
+                         f"{len(pending)} in progress (up to {workers} simultaneous answers)")
+
+        if todo:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="answer-grader") as executor:
+                def fill_slots():
+                    nonlocal next_case
+                    while len(pending) < workers and next_case < len(todo):
+                        pending[executor.submit(grade, todo[next_case])] = next_case
+                        next_case += 1
+
+                fill_slots()
+                announce()
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in sorted(done, key=pending.__getitem__):
+                        case = todo[pending.pop(future)]
+                        by_id[case["question_id"]] = future.result()
+                        finished += 1
+                        # Only this coordinator updates and saves the shared record.
+                        record["results"] = [by_id[item["question_id"]] for item in record["cases"]
+                                             if item["question_id"] in by_id]
+                        record["summary"] = _summary(record["cases"], record["results"])
+                        self._write(record)
+                        fill_slots()
+                        announce()
         record["status"] = ("complete" if record["summary"]["failed"] == 0 else
                             "failed" if record["summary"]["completed"] == 0 else "partial")
         self._write(record)

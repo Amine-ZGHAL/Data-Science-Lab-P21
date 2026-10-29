@@ -34,6 +34,23 @@ DEFAULT_RESPONSE_TIMEOUT = 3600
 class ClientError(ValueError):
     """A safe-to-display error that never includes request or response bodies."""
 
+    def __init__(self, message: str = "", *, code: str | None = None,
+                 http_status: int | None = None, finish_reason: str | None = None) -> None:
+        # Persist only bounded, typed diagnostics. Callers must never classify
+        # arbitrary exception text or retain provider bodies as diagnostics.
+        codes = {
+            "rate_limit", "http_error", "timeout", "connection_error", "invalid_json",
+            "invalid_fields", "output_limit", "incomplete_stream", "unsupported_stream",
+            "refused", "request_error", "unknown", "empty_answer", "provider_error",
+            "response_too_large",
+        }
+        self.code = code if isinstance(code, str) and code in codes else "unknown"
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+        self.finish_reason = finish_reason if isinstance(finish_reason, str) and finish_reason in (
+            "stop", "length", "content_filter"
+        ) else None
+        super().__init__(message)
+
 
 class EmptyAnswerError(ClientError):
     """An empty final answer with safe completion metadata, never reasoning text."""
@@ -61,7 +78,8 @@ class EmptyAnswerError(ClientError):
         else:
             message = ("The model completed the request with an empty final answer. "
                        "No retry was attempted.")
-        super().__init__(message)
+        super().__init__(message, code="output_limit" if finish_reason == "length" else "empty_answer",
+                         finish_reason=finish_reason)
 
 
 def verified_ssl_context() -> ssl.SSLContext:
@@ -80,7 +98,7 @@ def verified_ssl_context() -> ssl.SSLContext:
                 raise ValueError("Empty system certificate bundle")
         except (OSError, ValueError):
             raise ClientError("Python has no usable trusted HTTPS certificates. "
-                              "Install Python's certificates; certificate verification remains required.") from None
+                              "Install Python's certificates; certificate verification remains required.", code="connection_error") from None
     return context
 
 
@@ -96,7 +114,7 @@ def _count(value: object) -> int | None:
     if value is None:
         return None
     if type(value) is not int or not 0 <= value <= 2**63 - 1:
-        raise ClientError("API returned invalid token counts.")
+        raise ClientError("API returned invalid token counts.", code="invalid_fields")
     return value
 
 
@@ -149,7 +167,7 @@ class _JSONObjectFrame:
                         self.fenced = True
                         self.prefix = ""
                     elif not any(mark.startswith(stripped) for mark in ("```", "```json")):
-                        raise ClientError("Model returned invalid grading JSON. No retry was attempted.")
+                        raise ClientError("Model returned invalid grading JSON. No retry was attempted.", code="invalid_json")
                     continue
                 if char.isspace():
                     continue
@@ -157,7 +175,7 @@ class _JSONObjectFrame:
                     self.prefix = char
                     continue
                 if char != "{":
-                    raise ClientError("Model returned invalid grading JSON. No retry was attempted.")
+                    raise ClientError("Model returned invalid grading JSON. No retry was attempted.", code="invalid_json")
                 self.started = True
             self.parts.append(char)
             if self.quoted:
@@ -173,7 +191,7 @@ class _JSONObjectFrame:
                 self.stack.append(char)
             elif char in "}]":
                 if not self.stack or self.stack.pop() != ("{" if char == "}" else "["):
-                    raise ClientError("Model returned invalid grading JSON. No retry was attempted.")
+                    raise ClientError("Model returned invalid grading JSON. No retry was attempted.", code="invalid_json")
                 if not self.stack:
                     return "".join(self.parts)
         return None
@@ -201,7 +219,7 @@ class SwissClient:
             or "?" in base_url
             or "#" in base_url
         ):
-            raise ClientError("Use the documented Swiss AI HTTPS base URL.")
+            raise ClientError("Use the documented Swiss AI HTTPS base URL.", code="request_error")
         try:
             parsed = urlsplit(base_url)
             valid = (
@@ -217,31 +235,31 @@ class SwissClient:
         except ValueError:
             valid = False
         if not valid:
-            raise ClientError("Use the documented Swiss AI HTTPS base URL.")
+            raise ClientError("Use the documented Swiss AI HTTPS base URL.", code="request_error")
         if (
             not isinstance(api_key, str)
             or not api_key
             or any(not 33 <= ord(c) <= 126 for c in api_key)
             or len(api_key) > 8192
         ):
-            raise ClientError("Set a valid Swiss AI API key locally.")
+            raise ClientError("Set a valid Swiss AI API key locally.", code="request_error")
         if (
             not isinstance(model, str)
             or not model.strip()
             or len(model) > 512
             or any(ord(c) < 32 or ord(c) == 127 for c in model)
         ):
-            raise ClientError("Select a model ID returned by the model listing.")
+            raise ClientError("Select a model ID returned by the model listing.", code="request_error")
         if not _finite_number(temperature) or not 0 <= temperature <= 2:
-            raise ClientError("Temperature must be a finite number from 0 to 2.")
+            raise ClientError("Temperature must be a finite number from 0 to 2.", code="request_error")
         if not _finite_number(timeout) or not 0 < timeout <= 3600:
-            raise ClientError("Response timeout must be a finite number greater than 0 and at most 3600 seconds.")
+            raise ClientError("Response timeout must be a finite number greater than 0 and at most 3600 seconds.", code="request_error")
         if not _finite_number(connect_timeout) or not 0 < connect_timeout <= 120:
-            raise ClientError("Connection timeout must be a finite number greater than 0 and at most 120 seconds.")
+            raise ClientError("Connection timeout must be a finite number greater than 0 and at most 120 seconds.", code="request_error")
         if reasoning_effort not in (None, "low", "high", "max"):
-            raise ClientError("Reasoning effort must be low, high, max, or unspecified.")
+            raise ClientError("Reasoning effort must be low, high, max, or unspecified.", code="request_error")
         if reasoning_effort is not None and model.rsplit("/", 1)[-1].casefold() != "glm-5.3":
-            raise ClientError("Explicit reasoning effort is supported only for GLM-5.3.")
+            raise ClientError("Explicit reasoning effort is supported only for GLM-5.3.", code="request_error")
         self.base_url = BASE_URL
         self._api_key = api_key
         self.model = model
@@ -262,9 +280,9 @@ class SwissClient:
             try:
                 body = json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
             except (ValueError, TypeError, UnicodeError, OverflowError):
-                raise ClientError("Request must contain valid JSON data.") from None
+                raise ClientError("Request must contain valid JSON data.", code="request_error") from None
             if len(body) > MAX_REQUEST_BYTES:
-                raise ClientError("Request is too large; reduce question or image size.")
+                raise ClientError("Request is too large; reduce question or image size.", code="request_error")
         connection = None
         response = None
         response_timeout = min(self.timeout, DEFAULT_CONNECT_TIMEOUT) if method == "GET" and path == "models" else self.timeout
@@ -296,32 +314,32 @@ class SwissClient:
             # http.client does not follow redirects, and error bodies are not read.
             if not 200 <= response.status < 300:
                 if 300 <= response.status < 400:
-                    raise ClientError("API redirect refused; no retry was attempted.")
-                raise ClientError(f"API request failed (HTTP {response.status}); no retry was attempted.")
+                    raise ClientError("API redirect refused; no retry was attempted.", code="http_error", http_status=response.status)
+                raise ClientError(f"API request failed (HTTP {response.status}); no retry was attempted.", code="rate_limit" if response.status == 429 else "http_error", http_status=response.status)
             declared_length = response.getheader("Content-Length")
             if declared_length is not None:
                 try:
                     length = int(declared_length)
                 except (ValueError, TypeError):
-                    raise ClientError("API returned invalid response headers.") from None
+                    raise ClientError("API returned invalid response headers.", code="invalid_fields") from None
                 if not 0 <= length <= MAX_RESPONSE_BYTES:
-                    raise ClientError("API response exceeds the size limit.")
+                    raise ClientError("API response exceeds the size limit.", code="response_too_large")
             yield response
         except ClientError:
             raise
         except ssl.SSLCertVerificationError:
             raise ClientError("HTTPS certificate verification failed. Check the local Python certificate setup; "
-                              "verification remains enabled. No retry was attempted.") from None
+                              "verification remains enabled. No retry was attempted.", code="connection_error") from None
         except ssl.SSLError:
-            raise ClientError("The secure HTTPS connection could not be established. No retry was attempted.") from None
+            raise ClientError("The secure HTTPS connection could not be established. No retry was attempted.", code="connection_error") from None
         except socket.gaierror:
             raise ClientError("Cannot resolve the Swiss AI API hostname. Check internet access and DNS. "
-                              "No retry was attempted.") from None
+                              "No retry was attempted.", code="connection_error") from None
         except TimeoutError:
             raise ClientError(f"The Swiss AI request timed out while {timeout_phase} "
-                              f"({timeout_limit:g}-second socket limit). No retry was attempted.") from None
+                              f"({timeout_limit:g}-second socket limit). No retry was attempted.", code="timeout") from None
         except (OSError, http.client.HTTPException, ValueError, UnicodeError):
-            raise ClientError("API connection failed; no retry was attempted.") from None
+            raise ClientError("API connection failed; no retry was attempted.", code="connection_error") from None
         finally:
             # Closing failed sockets must not replace a safe error with a raw one.
             for resource in (response, connection):
@@ -334,22 +352,22 @@ class SwissClient:
         with self._response(method, path, payload) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
-                raise ClientError("API response exceeds the size limit.")
+                raise ClientError("API response exceeds the size limit.", code="response_too_large")
         try:
             data = json.loads(raw, parse_constant=_reject_constant)
         except (ValueError, UnicodeError, RecursionError):
-            raise ClientError("API returned invalid JSON.") from None
+            raise ClientError("API returned invalid JSON.", code="invalid_json") from None
         if not isinstance(data, dict):
-            raise ClientError("API returned an invalid response structure.")
+            raise ClientError("API returned an invalid response structure.", code="invalid_fields")
         if "error" in data:
-            raise ClientError("API returned an error; response details were suppressed.")
+            raise ClientError("API returned an error; response details were suppressed.", code="provider_error")
         return data
 
     def list_models(self) -> list[str]:
         """List current model IDs, without making an inference request."""
         data = self._request("GET", "models").get("data")
         if not isinstance(data, list):
-            raise ClientError("API returned an invalid model listing.")
+            raise ClientError("API returned an invalid model listing.", code="invalid_fields")
         names = []
         for item in data:
             name = item.get("id") if isinstance(item, dict) else None
@@ -359,28 +377,28 @@ class SwissClient:
                 or len(name) > 512
                 or any(ord(c) < 32 or ord(c) == 127 for c in name)
             ):
-                raise ClientError("API returned an invalid model listing.")
+                raise ClientError("API returned an invalid model listing.", code="invalid_fields")
             names.append(name)
         return sorted(set(names))
 
     def _completion_payload(self, messages: list[dict], max_tokens: int | None,
                             *, stream: bool) -> dict:
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
-            raise ClientError("max_tokens must be a positive integer or omitted.")
+            raise ClientError("max_tokens must be a positive integer or omitted.", code="request_error")
         if not isinstance(messages, list) or not messages:
-            raise ClientError("Provide a nonempty list of messages.")
+            raise ClientError("Provide a nonempty list of messages.", code="request_error")
         for message in messages:
             if not isinstance(message, dict) or message.get("role") not in (
                 "system", "user", "assistant", "tool"
             ):
-                raise ClientError("Request contains an invalid message.")
+                raise ClientError("Request contains an invalid message.", code="request_error")
             content = message.get("content")
             if not isinstance(content, (str, list)):
-                raise ClientError("Messages must contain text or inline image content.")
+                raise ClientError("Messages must contain text or inline image content.", code="request_error")
             if isinstance(content, list):
                 for part in content:
                     if not isinstance(part, dict):
-                        raise ClientError("Request contains an invalid content block.")
+                        raise ClientError("Request contains an invalid content block.", code="request_error")
                     if part.get("type") == "text" and isinstance(part.get("text"), str):
                         continue
                     image = part.get("image_url")
@@ -394,7 +412,7 @@ class SwissClient:
                             "data:image/webp;base64,",
                         ))
                     ):
-                        raise ClientError("Only text and inline PNG, JPEG, or WebP images are accepted.")
+                        raise ClientError("Only text and inline PNG, JPEG, or WebP images are accepted.", code="request_error")
         payload = {
             "model": self.model,
             "messages": messages,
@@ -416,24 +434,24 @@ class SwissClient:
         data = self._request("POST", "chat/completions", payload)
         choices = data.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-            raise ClientError("API returned an invalid completion structure.")
+            raise ClientError("API returned an invalid completion structure.", code="invalid_fields")
         choice = choices[0]
         message = choice.get("message")
         finish_reason = choice.get("finish_reason")
         if not isinstance(message, dict):
-            raise ClientError("API returned an invalid completion message.")
+            raise ClientError("API returned an invalid completion message.", code="invalid_fields")
         if message.get("refusal") or finish_reason == "content_filter":
-            raise ClientError("Model refused the request or content was filtered.")
+            raise ClientError("Model refused the request or content was filtered.", code="refused", finish_reason=finish_reason)
         if finish_reason not in ("stop", "length"):
-            raise ClientError("API returned an unsupported completion finish reason.")
+            raise ClientError("API returned an unsupported completion finish reason.", code="invalid_fields")
         content = message.get("content")
         if content is not None and not isinstance(content, str):
-            raise ClientError("API returned an invalid completion content type.")
+            raise ClientError("API returned an invalid completion content type.", code="invalid_fields")
         usage = data.get("usage")
         if usage is None:
             usage = {}
         if not isinstance(usage, dict):
-            raise ClientError("API returned invalid token usage.")
+            raise ClientError("API returned invalid token usage.", code="invalid_fields")
         _count(usage.get("total_tokens"))
         input_tokens = _count(usage.get("prompt_tokens"))
         output_tokens = _count(usage.get("completion_tokens"))
@@ -442,7 +460,7 @@ class SwissClient:
             if details is None:
                 details = {}
             if not isinstance(details, dict):
-                raise ClientError("API returned invalid token usage details.")
+                raise ClientError("API returned invalid token usage details.", code="invalid_fields")
             reasoning_tokens = _count(details.get("reasoning_tokens"))
             reasoning_present = any(
                 isinstance(message.get(field), str) and bool(message[field].strip())
@@ -471,7 +489,7 @@ class SwissClient:
         Token usage is unknown unless it arrived before the accepted object.
         """
         if not callable(validate):
-            raise ClientError("A grading JSON validator is required.")
+            raise ClientError("A grading JSON validator is required.", code="request_error")
         payload = self._completion_payload(messages, max_tokens, stream=True)
         return self._stream_request("chat/completions", payload, validate=validate)
 
@@ -483,7 +501,7 @@ class SwissClient:
             content_type = response.getheader("Content-Type")
             if (not isinstance(content_type, str)
                     or content_type.split(";", 1)[0].strip().lower() != "text/event-stream"):
-                raise ClientError("API did not return an event stream. No retry was attempted.")
+                raise ClientError("API did not return an event stream. No retry was attempted.", code="unsupported_stream")
             for event in self._stream_events(response):
                 if event == "[DONE]":
                     break
@@ -491,24 +509,24 @@ class SwissClient:
                     chunk = json.loads(event, parse_constant=_reject_constant,
                                        parse_float=_json_float, object_pairs_hook=_unique_object)
                 except (ValueError, UnicodeError, RecursionError):
-                    raise ClientError("API returned invalid streaming JSON. No retry was attempted.") from None
+                    raise ClientError("API returned invalid streaming JSON. No retry was attempted.", code="invalid_json") from None
                 if not isinstance(chunk, dict):
-                    raise ClientError("API returned an invalid streaming response. No retry was attempted.")
+                    raise ClientError("API returned an invalid streaming response. No retry was attempted.", code="invalid_fields")
                 if "error" in chunk:
-                    raise ClientError("API returned a streaming error; details were suppressed. No retry was attempted.")
+                    raise ClientError("API returned a streaming error; details were suppressed. No retry was attempted.", code="provider_error")
                 if "object" in chunk and chunk["object"] != "chat.completion.chunk":
-                    raise ClientError("API returned an invalid streaming response. No retry was attempted.")
+                    raise ClientError("API returned an invalid streaming response. No retry was attempted.", code="invalid_fields")
                 usage = chunk.get("usage")
                 if usage is not None:
                     if not isinstance(usage, dict):
-                        raise ClientError("API returned invalid token usage.")
+                        raise ClientError("API returned invalid token usage.", code="invalid_fields")
                     _count(usage.get("total_tokens"))
                     prompt_count = _count(usage.get("prompt_tokens"))
                     completion_count = _count(usage.get("completion_tokens"))
                     details = usage.get("completion_tokens_details")
                     if details is not None:
                         if not isinstance(details, dict):
-                            raise ClientError("API returned invalid token usage details.")
+                            raise ClientError("API returned invalid token usage details.", code="invalid_fields")
                         _count(details.get("reasoning_tokens"))
                     if prompt_count is not None:
                         input_tokens = prompt_count
@@ -518,27 +536,27 @@ class SwissClient:
                 if choices == [] and isinstance(usage, dict):
                     continue
                 if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-                    raise ClientError("API returned invalid streaming choices. No retry was attempted.")
+                    raise ClientError("API returned invalid streaming choices. No retry was attempted.", code="invalid_fields")
                 choice = choices[0]
                 if type(choice.get("index")) is not int or choice["index"] != 0:
-                    raise ClientError("API returned an invalid streaming choice index. No retry was attempted.")
+                    raise ClientError("API returned an invalid streaming choice index. No retry was attempted.", code="invalid_fields")
                 delta = choice.get("delta")
                 if not isinstance(delta, dict):
-                    raise ClientError("API returned an invalid streaming delta. No retry was attempted.")
+                    raise ClientError("API returned an invalid streaming delta. No retry was attempted.", code="invalid_fields")
                 finish_reason = choice.get("finish_reason")
                 if delta.get("refusal") or finish_reason == "content_filter":
-                    raise ClientError("Model refused the request or content was filtered. No retry was attempted.")
+                    raise ClientError("Model refused the request or content was filtered. No retry was attempted.", code="refused", finish_reason=finish_reason)
                 if finish_reason == "length":
-                    raise ClientError("Model reached an output limit before grading completed. No retry was attempted.")
+                    raise ClientError("Model reached an output limit before grading completed. No retry was attempted.", code="output_limit", finish_reason="length")
                 if finish_reason not in (None, "stop"):
-                    raise ClientError("API returned an unsupported streaming finish reason. No retry was attempted.")
+                    raise ClientError("API returned an unsupported streaming finish reason. No retry was attempted.", code="invalid_fields")
                 if any(delta.get(field) is not None for field in ("tool_calls", "function_call")):
-                    raise ClientError("Streaming tool calls are unsupported. No retry was attempted.")
+                    raise ClientError("Streaming tool calls are unsupported. No retry was attempted.", code="unsupported_stream")
                 if "role" in delta and delta["role"] != "assistant":
-                    raise ClientError("API returned an invalid streaming role. No retry was attempted.")
+                    raise ClientError("API returned an invalid streaming role. No retry was attempted.", code="invalid_fields")
                 for field in ("content", "reasoning", "reasoning_content", "refusal"):
                     if delta.get(field) is not None and not isinstance(delta[field], str):
-                        raise ClientError("API returned invalid streaming content. No retry was attempted.")
+                        raise ClientError("API returned invalid streaming content. No retry was attempted.", code="invalid_fields")
                 # Reasoning fields are deliberately neither appended nor retained.
                 content = delta.get("content")
                 if content:
@@ -550,15 +568,15 @@ class SwissClient:
                             if not isinstance(parsed, dict):
                                 raise ValueError("Expected object")
                         except (ValueError, UnicodeError, RecursionError):
-                            raise ClientError("Model returned invalid grading JSON. No retry was attempted.") from None
+                            raise ClientError("Model returned invalid grading JSON. No retry was attempted.", code="invalid_json") from None
                         try:
                             validate(parsed)
                         except Exception:
-                            raise ClientError("Model returned invalid grading fields. No retry was attempted.") from None
+                            raise ClientError("Model returned invalid grading fields. No retry was attempted.", code="invalid_fields") from None
                         return Completion(candidate, input_tokens, output_tokens, "stop")
                 if finish_reason == "stop":
                     break
-        raise ClientError("Stream ended without a complete valid grading answer. No retry was attempted.")
+        raise ClientError("Stream ended without a complete valid grading answer. No retry was attempted.", code="incomplete_stream")
 
     @staticmethod
     def _stream_events(response):
@@ -570,16 +588,16 @@ class SwissClient:
             line = response.readline(MAX_RESPONSE_BYTES - total + 1)
             total += len(line)
             if total > MAX_RESPONSE_BYTES:
-                raise ClientError("API response exceeds the size limit.")
+                raise ClientError("API response exceeds the size limit.", code="response_too_large")
             if not line:
                 return
             try:
                 text = line.decode("utf-8").removesuffix("\n").removesuffix("\r")
             except UnicodeError:
-                raise ClientError("API returned invalid streaming text. No retry was attempted.") from None
+                raise ClientError("API returned invalid streaming text. No retry was attempted.", code="invalid_json") from None
             if not text:
                 if event_type not in ("", "message"):
-                    raise ClientError("API returned a streaming event error; details were suppressed. No retry was attempted.")
+                    raise ClientError("API returned a streaming event error; details were suppressed. No retry was attempted.", code="provider_error")
                 if data:
                     yield "\n".join(data)
                 data = []

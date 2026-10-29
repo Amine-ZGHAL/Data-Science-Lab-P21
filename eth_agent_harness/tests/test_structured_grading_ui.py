@@ -1,14 +1,18 @@
 """Structured-exam grading integration using invented temporary JSON only."""
 from copy import deepcopy
 import json
+import threading
 from unittest.mock import patch
 
 from eth_harness.client import ClientError, Completion
+from eth_harness.grading_pipeline import _BallotClient
 from eth_harness.storage import HarnessError
+from eth_harness.request_limiter import RequestLimiter
 from eth_harness.ui_server import UIApp, make_server
 import eth_harness.exams as exams
 import test_exams as solver_fixtures
 import test_ui as fixtures
+from test_request_limiter import VirtualClock
 
 
 def header():
@@ -61,16 +65,44 @@ def generated_reference():
 class ScriptedGrader:
     model = "invented-structured-grader"
 
-    def __init__(self, responses):
-        # Repeat each planned judgment for the three independent voters.
-        # A blind generated reference remains a single preliminary request.
-        self.responses = [deepcopy(response) for response in responses
-                          for _ in range(1 if isinstance(response, dict) and "assessable" in response else 3)]
+    def __init__(self, responses, *, question_ids=("q1", "q2")):
+        # Bind planned evidence to its question and independent voter, so real
+        # concurrent UI execution cannot give one answer another's response.
+        self.responses = {}
+        remaining = list(responses)
+        for identifier in question_ids:
+            if not remaining:
+                break
+            response = remaining.pop(0)
+            if isinstance(response, dict) and "assessable" in response:
+                self.responses[(identifier, "reference")] = deepcopy(response)
+                response = remaining.pop(0)
+            for voter in range(3):
+                self.responses[(identifier, voter)] = deepcopy(response)
+        if remaining:
+            raise AssertionError("Synthetic responses need an explicit question mapping.")
         self.calls = []
+        self.lock = threading.Lock()
 
     def complete(self, messages, max_tokens=None):
-        self.calls.append((deepcopy(messages), max_tokens))
-        response = self.responses[len(self.calls) - 1]
+        content = messages[1]["content"]
+        texts = [content] if isinstance(content, str) else [part["text"] for part in content if part["type"] == "text"]
+        question = None
+        for text in texts:
+            try:
+                data = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict) and "question" in data:
+                question = data["question"]
+                break
+        identifier = next((item["question_id"] for item in question_document()["questions"]
+                           if isinstance(question, str) and question.startswith(item["question"])), None)
+        voter = next((index for index, direction in enumerate(_BallotClient.DIRECTIONS)
+                      if messages[0]["content"].endswith(direction)), "reference")
+        with self.lock:
+            self.calls.append((deepcopy(messages), max_tokens))
+            response = self.responses.pop((identifier, voter))
         if isinstance(response, Exception):
             raise response
         return Completion(json.dumps(response), 20, 10, "stop")
@@ -91,6 +123,19 @@ class StructuredGradingUITests(fixtures.UITestCase):
         with patch("eth_harness.ui_server.LocalServer", fixtures.MemoryServer):
             self.server = make_server(self.root, port=0, exam_output=self.output)
         self.app = self.server.app
+        # Scenario sweeps exercise more than one API window. Advance synthetic
+        # time without requiring the concurrently queued caller to be first.
+        class Clock(VirtualClock):
+            def wait(self, condition, timeout):
+                if timeout is None:
+                    condition.wait()
+                else:
+                    with self.monitor:
+                        self.now += timeout
+                    condition.notify_all()
+
+        clock = Clock()
+        self.app._request_limiter = RequestLimiter(clock=clock, wait=clock.wait)
 
     def write_document(self, filename, document):
         (self.bundle / filename).write_text(json.dumps(document))
@@ -246,7 +291,7 @@ class StructuredGradingUITests(fixtures.UITestCase):
         parent = deepcopy(parent)
         (self.bundle / "solutions.json").unlink()
         (self.bundle / "rubric.json").unlink()
-        grader = ScriptedGrader([verdict()])
+        grader = ScriptedGrader([verdict()], question_ids=("q2",))
         with patch.object(self.app.exam_store, "structured_bundle_for_run", side_effect=AssertionError("Retry must use frozen inputs")), \
                 patch("eth_harness.__main__.make_client", return_value=grader):
             job = self.finish(self.app, self.app.retry_exam_assessment({"assessment_id": parent["id"]}))

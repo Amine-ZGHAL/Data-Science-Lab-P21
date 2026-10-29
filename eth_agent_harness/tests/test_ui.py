@@ -178,7 +178,7 @@ class UIWorkflowTests(UITestCase):
         scores = [e["report"]["summary"]["modes"]["baseline"]["micro_point_percent"] for e in evaluations]
         self.assertEqual(sorted(scores), [0, 100])
 
-    def test_single_flight_rejection_and_failure_message_are_safe(self):
+    def test_concurrent_capacity_rejection_and_failure_messages_are_safe(self):
         entered, release = threading.Event(), threading.Event()
 
         def worker(_):
@@ -186,7 +186,7 @@ class UIWorkflowTests(UITestCase):
             release.wait(3)
             raise ValueError("SYNTHETIC-PRIVATE-ERROR")
 
-        started = self.app._start(worker)
+        started = [self.app._start(worker) for _ in range(4)]
         self.assertTrue(entered.wait(1))
         try:
             self.assertTrue(self.app.state()["busy"])
@@ -194,8 +194,9 @@ class UIWorkflowTests(UITestCase):
                 self.app.start_demo()
         finally:
             release.set()
-        job = self.finish(self.app, started, status="failed")
-        self.assertNotIn("SYNTHETIC-PRIVATE-ERROR", json.dumps(job))
+        for pending in started:
+            job = self.finish(self.app, pending, status="failed")
+            self.assertNotIn("SYNTHETIC-PRIVATE-ERROR", json.dumps(job))
         self.assertFalse(self.app.state()["busy"])
         self.demo()
 

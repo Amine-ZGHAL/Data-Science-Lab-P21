@@ -6,10 +6,12 @@
   const state = {
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
     busy: false, demoOnly: true, loading: true, viewVersion: 0,
-    job: null, timer: null, partSequence: 0, loadingModels: false, leaveResolve: null,
+    jobs: new Map(), jobTimers: new Map(), finishedJobs: [], submitting: false, maxActiveJobs: 4, rateLimit: 10, partSequence: 0, loadingModels: false, leaveResolve: null,
     assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
     assessmentVersion: 0, pendingMaterials: null, structured: null,
     customAnswers: [], customDirty: false, pendingTest: null,
+    pdfMode: false,
+    pdf: {documents: [], document: null, solution: null, batches: [], sequence: 0, loading: false, libraryLoaded: false, previewLoading: false, previewVersion: 0, images: [], previewPages: [], dirty: false},
   };
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -32,7 +34,7 @@
     let result;
     try { result = await response.json(); }
     catch (_) { throw new Error("The local server returned an unreadable response. Refresh and try again."); }
-    if (!response.ok) throw new Error(result.error || "The request could not be completed.");
+    if (!response.ok) { const error = new Error(result.error || "The request could not be completed."); error.status = response.status; throw error; }
     return result;
   }
   function quantity(value, digits = 1) {
@@ -49,15 +51,17 @@
   function summaryOf(run) { return run?.grading?.summary || run?.summary || run?.latest_score || {}; }
   function isFinal(run) { return run?.grading?.finalized === true || run?.finalized === true; }
   function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
-  function executionLabel(run) { return run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
+  function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
+  function assessmentConcurrencyLabel(assessment) { return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} answers graded simultaneously` : "Answers graded sequentially"; }
+  function executionLabel(run) { return run?.execution_mode === "page_batches" ? `Page groups · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
   function solverQuestions(run) { return run?.solver_questions || run?.structured_questions; }
   function runStatus(run) {
-    if (run?.execution_mode === "per_question" && run.status === "truncated") return "Partially solved";
+    if (["per_question", "page_batches"].includes(run?.execution_mode) && run.status === "truncated") return "Partially solved";
     return {ok: "Baseline", failed: "Failed", truncated: "Truncated", invalid_output: "Review response", running: "Running"}[run?.status] || "Baseline";
   }
-  async function canLeave() {
+  async function canLeave(includePDF = false) {
     if (state.saving) return false;
-    if (!state.dirty && !state.materialsDirty && !state.customDirty) return true;
+    if (!state.dirty && !state.materialsDirty && !state.customDirty && !(includePDF && state.pdf.dirty)) return true;
     if (state.leaveResolve) return false;
     $("unsaved-dialog").showModal();
     return new Promise((resolve) => { state.leaveResolve = resolve; });
@@ -71,23 +75,54 @@
     $("sidebar").classList.remove("open"); $("sidebar-scrim").hidden = true;
     $("menu-button").setAttribute("aria-expanded", "false");
   }
+  function atCapacity() { return state.jobs.size >= state.maxActiveJobs; }
+  function startingBlocked() { return state.submitting || atCapacity(); }
+  function currentAssessmentActive() { return [...state.jobs.values()].some((job) => job.kind === "assessment" && job.run_id === state.run?.id); }
+  function renderJobs() {
+    const jobs = [...state.jobs.values()]; state.busy = !!jobs.length;
+    $("job-status").hidden = !jobs.length;
+    $("job-stage").textContent = jobs.length === 1 ? jobs[0].stage || "Starting request…" : `${jobs.length} of ${state.maxActiveJobs} runs active`;
+    $("job-limit").textContent = `Shared limit: ${state.rateLimit} API requests per minute. Waiting requests queue automatically.`;
+    const list = $("job-list"); list.replaceChildren();
+    jobs.forEach((job) => {
+      const row = element("div", "job-row"); row.dataset.jobId = job.id;
+      row.append(element("strong", "", [job.title || (job.kind === "assessment" ? "Grading" : job.kind === "pdf" ? "PDF exam" : "Exam"), job.model].filter(Boolean).join(" · ")),
+        element("span", "", job.stage || "Starting request…")); list.append(row);
+    });
+    const results = $("job-results"); results.replaceChildren(); results.hidden = !state.finishedJobs.length;
+    state.finishedJobs.forEach((job) => {
+      const row = element("div", "job-result-row"); row.dataset.jobId = job.id;
+      row.append(element("span", "", `${job.title || job.model || "Run"} · ${job.error ? "Failed" : "Finished"}`));
+      if (job.run_id && job.exam_id) {
+        const button = element("button", "text-button", "Open results ↗"); button.type = "button";
+        button.addEventListener("click", async () => { await selectExam(job.exam_id); if (state.exam?.id === job.exam_id) await selectRun(job.run_id); }); row.append(button);
+      }
+      results.append(row);
+    });
+  }
+  function trackJob(job) {
+    const existing = state.jobs.get(job.id);
+    state.jobs.set(job.id, {...existing, ...job}); renderJobs(); syncControls();
+    if (!existing) pollJob(job.id);
+  }
   function syncControls() {
-    $("run-button").disabled = state.loading || state.busy || state.saving || state.demoOnly || !state.exam || state.exam.available === false;
-    $("run-button").textContent = state.busy ? "Request in progress…" : "Run baseline ↗";
-    $("load-models").disabled = state.demoOnly || state.busy || state.loadingModels;
-    $("demo-button").disabled = state.busy || state.loading || state.saving;
+    $("run-button").disabled = state.loading || startingBlocked() || state.saving || state.demoOnly || !state.exam || state.exam.available === false;
+    $("run-button").textContent = atCapacity() ? "4 runs active" : "Run baseline ↗";
+    $("load-models").disabled = state.demoOnly || state.loadingModels;
+    $("demo-button").disabled = startingBlocked() || state.loading || state.saving;
     $("refresh-exams").disabled = state.loading;
-    $("save-grades").disabled = !state.run || state.saving || !state.dirty;
-    $("add-part").disabled = !state.run || state.saving;
-    $("finalize-grading").disabled = !state.run || state.saving || !state.draft.length;
+    $("save-grades").disabled = !state.run || state.run.status === "running" || state.saving || !state.dirty;
+    $("add-part").disabled = !state.run || state.run.status === "running" || state.saving;
+    $("finalize-grading").disabled = !state.run || state.run.status === "running" || state.saving || !state.draft.length;
     $("connection-label").textContent = state.loading ? "Connecting locally…" : state.demoOnly ? "Local · Demo mode" : "Local · Swiss AI";
     $("demo-notice").hidden = !state.demoOnly || state.loading;
     syncAssessmentControls();
+    syncPDFControls();
   }
   function renderExams() {
     const list = $("exam-list"); list.replaceChildren();
     $("exam-count").textContent = String(state.exams.length);
-    if (!state.exams.length) { list.append(element("p", "empty-small", "No extracted exams yet. Run the PDF extractor separately, then refresh this list.")); return; }
+    if (!state.exams.length) { list.append(element("p", "empty-small", "No saved exams yet. Open PDF pages, or run the extractor and refresh this list.")); return; }
     state.exams.forEach((exam) => {
       const button = element("button", `exam-item${state.exam?.id === exam.id ? " active" : ""}`);
       button.type = "button"; button.setAttribute("aria-current", state.exam?.id === exam.id ? "page" : "false");
@@ -95,19 +130,24 @@
       const text = element("span", "exam-item-text");
       text.append(element("strong", "exam-item-title", exam.title || exam.filename));
       const count = exam.run_count || 0;
-      text.append(element("span", "exam-item-meta", `${count} ${count === 1 ? "run" : "runs"}${exam.available === false ? " · saved results only" : exam.structured ? " · Structured exam" : " · Markdown"}`));
+      text.append(element("span", "exam-item-meta", `${count} ${count === 1 ? "run" : "runs"}${exam.source_mode === "pdf_pages" ? " · PDF pages" : exam.available === false ? " · saved results only" : exam.structured ? " · Structured exam" : " · Markdown"}`));
       button.append(text); button.addEventListener("click", () => selectExam(exam.id)); list.append(button);
     });
   }
   function renderExam() {
     const exam = state.exam;
-    $("welcome").hidden = !!exam; $("exam-workspace").hidden = !exam;
+    $("welcome").hidden = !!exam || state.pdfMode; $("exam-workspace").hidden = !exam || state.pdfMode;
+    $("pdf-workspace").hidden = !state.pdfMode;
+    $("pdf-mode-button").classList.toggle("active", state.pdfMode);
+    if (state.pdfMode) { $("topbar-label").textContent = "PDF pages"; syncControls(); return; }
     if (!exam) return;
+    const pdf = exam.source_mode === "pdf_pages";
+    $("exam-preview").hidden = pdf; $("run-form").closest(".run-panel").hidden = pdf; $("pdf-edit-groups").hidden = !pdf;
     $("topbar-label").textContent = exam.title || exam.filename;
     $("exam-title").textContent = exam.title || exam.filename;
     const metadata = [exam.filename];
     if (exam.page_count) metadata.push(`${exam.page_count} ${exam.page_count === 1 ? "page" : "pages"}`);
-    metadata.push(exam.structured_questions ? "Structured exam · automatic grading" : "Markdown extraction");
+    metadata.push(pdf ? "PDF pages · saved results" : exam.structured_questions ? "Structured exam · automatic grading" : "Markdown extraction");
     $("exam-meta").textContent = metadata.filter(Boolean).join(" · ");
     $("question-preparation-note").textContent = exam.structured_questions
       ? "Each question or subpart is solved separately, using its text, relevant shared context, and linked images. Choose a vision-capable model for diagrams."
@@ -115,7 +155,7 @@
     $("exam-markdown").textContent = exam.markdown || "The current extraction is unavailable. Previous runs retain their original exam text.";
     renderExamImages(exam);
     const warnings = Array.isArray(exam.warnings) ? exam.warnings.slice() : [];
-    if (exam.available === false) warnings.push("This extraction is no longer available. You can still review saved runs.");
+    if (exam.available === false && !pdf) warnings.push("This extraction is no longer available. You can still review saved runs.");
     if (exam.figures_omitted) warnings.push("This extraction reports omitted figures. Only linked diagram images can be sent with the questions.");
     $("exam-warnings").textContent = warnings.join(" "); $("exam-warnings").hidden = !warnings.length;
     renderHistory(); renderExams(); syncControls();
@@ -186,6 +226,182 @@
     });
     gallery.append(grid); return gallery;
   }
+  function pageList(text, count, allowEmpty = false) {
+    const value = text.trim().replaceAll("–", "-").replaceAll("—", "-");
+    if (!value && allowEmpty) return [];
+    if (!value || !Number.isInteger(count) || count < 1) throw new Error("Choose a PDF and enter its page numbers.");
+    const pages = new Set();
+    for (const part of value.split(",")) {
+      const match = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+      if (!match) throw new Error("Use page numbers or ranges, for example 1–3, 5.");
+      const first = Number(match[1]); const last = Number(match[2] || match[1]);
+      if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last > count) throw new Error(`Pages must be between 1 and ${count}, with ranges in ascending order.`);
+      if (last - first >= 8) throw new Error("Choose at most 8 pages at a time.");
+      for (let page = first; page <= last; page++) pages.add(page);
+      if (pages.size > 8) throw new Error("Choose at most 8 pages at a time.");
+    }
+    return [...pages].sort((a, b) => a - b);
+  }
+  function pdfDocumentFor(source) { return source === "solution" ? state.pdf.solution : state.pdf.document; }
+  function pdfChanged() { state.pdf.dirty = true; $("pdf-plan-status").textContent = "Unsaved page groups · save locally or start a run"; }
+  function syncPDFControls() {
+    const pdf = state.pdf; const locked = pdf.loading || state.saving;
+    $("pdf-load-folder").disabled = locked;
+    $("pdf-document").disabled = locked; $("pdf-solution-document").disabled = locked;
+    $("pdf-add-batch").disabled = locked || !pdf.document;
+    $("pdf-save-plan").disabled = locked || !pdf.document;
+    $("pdf-run-button").disabled = locked || startingBlocked() || state.demoOnly || !pdf.document || !pdf.batches.length;
+    $("pdf-load-models").disabled = state.demoOnly || state.loadingModels;
+    $("pdf-run-button").textContent = atCapacity() ? "4 runs active" : "Run page groups ↗";
+    $("pdf-batches").querySelectorAll("button,input").forEach((node) => { node.disabled = locked; });
+    $("pdf-preview-button").disabled = pdf.previewLoading || pdf.loading || !pdfDocumentFor($("pdf-preview-source").value);
+    $("pdf-preview-source").querySelector('[value="solution"]').disabled = !pdf.solution;
+    const document = pdfDocumentFor($("pdf-preview-source").value); const last = Math.max(0, ...pdf.previewPages);
+    $("pdf-preview-prev").disabled = pdf.previewLoading || !document || !pdf.previewPages.length || Math.min(...pdf.previewPages) <= 1;
+    $("pdf-preview-next").disabled = pdf.previewLoading || !document || last >= document.page_count;
+    $("pdf-page-preview").querySelectorAll("input").forEach((node) => { node.disabled = locked || !pdf.batches.length; });
+  }
+  async function openPDF() {
+    if (!state.pdfMode && !(await canLeave())) return;
+    if (!state.pdfMode && state.run) renderRun(state.run, true);
+    ++state.viewVersion; state.pdfMode = true; renderExam(); closeSidebar(); $("main-scroll").scrollTop = 0;
+    $("pdf-folder").focus();
+    if (!state.pdf.libraryLoaded && !state.pdf.loading) {
+      state.pdf.loading = true; syncPDFControls();
+      try {
+        const library = await api("/api/pdf-library"); state.pdf.documents = library.documents || []; state.pdf.libraryLoaded = true;
+        $("pdf-folder").value = library.folder || ""; renderPDFDocuments();
+      } catch (error) { errorAt("pdf-error", error.message); }
+      finally { state.pdf.loading = false; syncPDFControls(); }
+    }
+  }
+  function renderPDFDocuments() {
+    const pdf = state.pdf;
+    for (const [id, selected, empty] of [["pdf-document", pdf.document?.id, "Choose an exam PDF"], ["pdf-solution-document", pdf.solution?.id, "No solution PDF"]]) {
+      const select = $(id); select.replaceChildren(); const placeholder = element("option", "", empty); placeholder.value = ""; select.append(placeholder);
+      pdf.documents.forEach((document) => { const option = element("option", "", document.filename || document.title); option.value = document.id; select.append(option); });
+      select.value = selected || "";
+    }
+    $("pdf-setup").hidden = !pdf.documents.length;
+    $("pdf-document-meta").textContent = pdf.document ? `${pdf.document.page_count} pages` : "";
+    $("pdf-solution-meta").textContent = pdf.solution ? `${pdf.solution.page_count} pages · only sent to the grader` : "Only sent to the grader.";
+    const warnings = (Array.isArray(pdf.document?.warnings) ? pdf.document.warnings : []).filter((warning) => typeof warning === "string");
+    $("pdf-document-warnings").textContent = warnings.join(" "); $("pdf-document-warnings").hidden = !warnings.length;
+    syncPDFControls();
+  }
+  function newPDFBatch() {
+    const used = new Set(state.pdf.batches.map((batch) => batch.id)); let id;
+    do { id = `batch_${++state.pdf.sequence}`; } while (used.has(id));
+    return {id, label: `Problem ${state.pdf.batches.length + 1}`, pages: "", solution_pages: ""};
+  }
+  function renderPDFBatches() {
+    const pdf = state.pdf; const container = $("pdf-batches"); container.replaceChildren();
+    const selected = $("pdf-preview-batch").value; $("pdf-preview-batch").replaceChildren();
+    pdf.batches.forEach((batch) => {
+      const card = element("section", "pdf-batch"); card.dataset.batchId = batch.id;
+      const fields = element("div", "pdf-batch-fields");
+      const label = inputField("Group label", batch.label, "text", (value) => { batch.label = value; pdfChanged(); const option = [...$("pdf-preview-batch").options].find((entry) => entry.value === batch.id); if (option) option.textContent = value || "Unnamed group"; }); label.input.maxLength = 80; label.input.dataset.field = "label";
+      const pages = inputField("Exam pages", batch.pages, "text", (value) => { batch.pages = value; pdfChanged(); renderPDFPreview(); }); pages.input.placeholder = "1–3, 5"; pages.input.dataset.field = "pages";
+      const solutions = inputField("Solution pages · grading only", batch.solution_pages, "text", (value) => { batch.solution_pages = value; pdfChanged(); renderPDFPreview(); }); solutions.input.placeholder = "Optional"; solutions.input.dataset.field = "solution_pages";
+      fields.append(label.label, pages.label, solutions.label); card.append(fields);
+      const actions = element("div", "pdf-batch-actions");
+      for (const [source, caption] of [["exam", "Preview exam pages"], ["solution", "Preview solution pages"]]) {
+        const button = element("button", "text-button", caption); button.type = "button";
+        button.addEventListener("click", () => { $("pdf-preview-source").value = source; $("pdf-preview-batch").value = batch.id; $("pdf-preview-range").value = batch[source === "solution" ? "solution_pages" : "pages"] || "1"; previewPDF(); }); actions.append(button);
+      }
+      const remove = element("button", "text-button", "Remove group"); remove.type = "button";
+      remove.addEventListener("click", () => { pdf.batches = pdf.batches.filter((item) => item.id !== batch.id); pdfChanged(); renderPDFBatches(); }); actions.append(remove); card.append(actions); container.append(card);
+      const option = element("option", "", batch.label || "Unnamed group"); option.value = batch.id; $("pdf-preview-batch").append(option);
+    });
+    if (pdf.batches.some((batch) => batch.id === selected)) $("pdf-preview-batch").value = selected;
+    renderPDFPreview(); syncPDFControls();
+  }
+  function renderPDFPreview() {
+    const pdf = state.pdf; const container = $("pdf-page-preview"); container.replaceChildren();
+    const source = $("pdf-preview-source").value; const document = pdfDocumentFor(source); const field = source === "solution" ? "solution_pages" : "pages";
+    const batch = pdf.batches.find((item) => item.id === $("pdf-preview-batch").value);
+    let selected = []; try { selected = pageList(batch?.[field] || "", document?.page_count, true); } catch (_) { /* Invalid range remains editable. */ }
+    pdf.images.forEach((image, index) => {
+      if (!previewableImages([image]).length) return;
+      const page = pdf.previewPages[index]; const card = element("label", "pdf-page-card");
+      const heading = element("span", "check-label"); const checkbox = element("input"); checkbox.type = "checkbox"; checkbox.checked = selected.includes(page); checkbox.disabled = !batch || pdf.loading;
+      checkbox.setAttribute("aria-label", `Add ${source === "solution" ? "solution" : "exam"} page ${page} to ${batch?.label || "a group"}`);
+      checkbox.addEventListener("change", () => {
+        if (!batch) return;
+        try {
+          const current = new Set(pageList(batch[field], document.page_count, true)); if (checkbox.checked) current.add(page); else current.delete(page);
+          if (current.size > 8) throw new Error("A group can contain at most 8 pages from each document.");
+          batch[field] = [...current].sort((a, b) => a - b).join(", "); pdfChanged(); errorAt("pdf-error"); renderPDFBatches();
+        } catch (error) { checkbox.checked = !checkbox.checked; errorAt("pdf-error", error.message); }
+      });
+      heading.append(checkbox, element("span", "", `Page ${page}`)); const picture = element("img"); picture.src = image.data_url; picture.alt = `${source === "solution" ? "Solution" : "Exam"} page ${page}`; picture.loading = "lazy";
+      card.append(heading, picture); container.append(card);
+    });
+    if (!container.children.length) container.append(element("p", "field-hint", pdf.previewLoading ? "Rendering the selected pages locally…" : "Choose a document and preview its pages."));
+  }
+  async function previewPDF() {
+    const pdf = state.pdf; const source = $("pdf-preview-source").value; const document = pdfDocumentFor(source); let pages;
+    const version = ++pdf.previewVersion; errorAt("pdf-error");
+    try { pages = pageList($("pdf-preview-range").value, document?.page_count); }
+    catch (error) { pdf.previewLoading = false; pdf.images = []; pdf.previewPages = []; $("pdf-preview-status").textContent = ""; renderPDFPreview(); syncPDFControls(); errorAt("pdf-error", error.message); return; }
+    pdf.previewLoading = true; pdf.images = []; pdf.previewPages = pages; renderPDFPreview(); syncPDFControls();
+    try {
+      const result = await api("/api/pdf-preview", {document_id: document.id, pages});
+      if (version !== pdf.previewVersion) return;
+      if (!Array.isArray(result.images) || result.images.length !== pages.length || result.images.some((image) => !previewableImages([image]).length)) throw new Error("The local server returned an invalid page preview.");
+      pdf.images = result.images; $("pdf-preview-status").textContent = `${source === "solution" ? "Solutions" : "Exam"} · pages ${pages.join(", ")} of ${document.page_count}`;
+      $("pdf-preview-panel").open = true;
+    } catch (error) { if (version === pdf.previewVersion) errorAt("pdf-error", error.message); }
+    finally { if (version === pdf.previewVersion) { pdf.previewLoading = false; renderPDFPreview(); syncPDFControls(); } }
+  }
+  async function selectPDFDocument(id) {
+    const pdf = state.pdf; if (!id) { $("pdf-document").value = pdf.document?.id || ""; return; } if (id === pdf.document?.id) return;
+    if (!(await canLeave(true))) { $("pdf-document").value = pdf.document?.id || ""; return; }
+    pdf.loading = true; syncPDFControls(); errorAt("pdf-error");
+    try {
+      const document = await api(`/api/pdf-documents/${encodeURIComponent(id)}`);
+      const plan = document.plan; let solution = null;
+      if (plan?.solution_document_id && pdf.documents.some((item) => item.id === plan.solution_document_id)) solution = await api(`/api/pdf-documents/${encodeURIComponent(plan.solution_document_id)}`);
+      pdf.document = document; pdf.solution = solution;
+      pdf.batches = (plan?.batches || []).map((batch) => ({id: batch.id, label: batch.label, pages: (batch.pages || []).join(", "), solution_pages: (batch.solution_pages || []).join(", ")}));
+      if (!pdf.batches.length) pdf.batches.push(newPDFBatch());
+      pdf.dirty = false; $("pdf-plan-status").textContent = plan ? "Saved page groups loaded." : "Page groups stay local; saving makes no model request.";
+      $("pdf-preview-source").value = "exam"; $("pdf-preview-range").value = `1-${Math.min(8, document.page_count)}`;
+      pdf.images = []; pdf.previewPages = []; renderPDFDocuments(); renderPDFBatches(); await previewPDF();
+    } catch (error) { errorAt("pdf-error", error.message); $("pdf-document").value = pdf.document?.id || ""; }
+    finally { pdf.loading = false; syncPDFControls(); }
+  }
+  function pdfPayload() {
+    const pdf = state.pdf;
+    if (!pdf.document || !pdf.batches.length) throw new Error("Choose an exam PDF and add at least one page group.");
+    return {document_id: pdf.document.id, solution_document_id: pdf.solution?.id || null,
+      batches: pdf.batches.map((batch) => {
+        if (!batch.label.trim() || batch.label.length > 80) throw new Error("Give every page group a label of at most 80 characters.");
+        if (batch.solution_pages.trim() && !pdf.solution) throw new Error("Choose a solutions PDF before assigning solution pages.");
+        return {id: batch.id, label: batch.label.trim(), pages: pageList(batch.pages, pdf.document.page_count), solution_pages: pageList(batch.solution_pages, pdf.solution?.page_count, true)};
+      })};
+  }
+  async function savePDFPlan(startRun = false) {
+    const pdf = state.pdf; if (pdf.loading || (startRun && (startingBlocked() || state.demoOnly))) return;
+    errorAt("pdf-error"); let payload;
+    try { payload = pdfPayload(); } catch (error) { errorAt("pdf-error", error.message); return; }
+    if (startRun && !settingsValid()) { $("settings-dialog").showModal(); return; }
+    if (startRun && !(await canLeave())) return;
+    const overlap = payload.batches.flatMap((batch) => batch.pages);
+    const submitted = {title: pdf.document.title || pdf.document.filename, model: $("pdf-solver-model").value.trim(),
+      originVersion: state.viewVersion, originPDF: pdf.document.id, pdfSnapshot: JSON.stringify(payload)};
+    pdf.loading = true; if (startRun) state.submitting = true; syncControls();
+    try {
+      await api("/api/pdf-plan", payload); pdf.dirty = false;
+      pdf.document.warnings = []; renderPDFDocuments();
+      $("pdf-plan-status").textContent = overlap.length !== new Set(overlap).size ? "Saved locally. Some exam pages appear in several groups; keep overlaps only when they provide shared context." : "Page groups saved locally.";
+      if (startRun) {
+        const result = await api("/api/pdf-run", {...payload, model: submitted.model, reasoning_effort: $("reasoning-effort").value || null});
+        trackJob({id: result.job_id, kind: "pdf", ...submitted, stage: "Starting PDF page groups · up to 4 at once…"});
+      }
+    } catch (error) { errorAt("pdf-error", error.message); }
+    finally { pdf.loading = false; if (startRun) state.submitting = false; syncControls(); }
+  }
   function renderExamImages(exam) {
     const container = $("exam-image-preview"); container.replaceChildren();
     const byId = new Map((exam.structured_questions?.questions || []).map((question) => [question.question_id, question]));
@@ -236,7 +452,9 @@
       if (counts.length) explanation.append(element("p", "model-score-progress", counts.join(" · ")));
     }
     if (assessment) explanation.append(element("p", "model-score-source", `${assessment.model || "Configured grader"} · ${datetime(assessment.created_at)}`));
+    if (assessment?.printed_marking) explanation.append(element("p", "model-score-source", "Printed points were checked from the saved exam pages. See the reading details and any warnings in assessment history."));
     const warnings = [...(state.structured?.warnings || []), ...(score?.warnings || [])];
+    if (state.run.execution_mode === "page_batches") warnings.push("This score covers the subparts identified in the selected page groups. Check coverage if a response omitted a subpart.");
     if (warnings.length) explanation.append(element("p", "model-score-warning", [...new Set(warnings)].join(" ")));
     container.append(primary, explanation);
     $("assessment-intro").textContent = structured
@@ -245,6 +463,7 @@
     $("manual-grade-hint").textContent = structured
       ? "Human review is optional. An untouched draft can start from the model’s score, including unanswered questions. Your saved marks and notes are preserved."
       : "Maximum marks start at 1; adjust them to the exam’s allocation. Add missing parts so they count toward your reviewed score.";
+    $("pdf-grading-points-hint").hidden = state.run.source_mode !== "pdf_pages";
     syncAssessmentControls();
   }
   function openHumanReview() {
@@ -270,25 +489,26 @@
     return !!state.run && ["ok", "truncated"].includes(state.run.status) && !!state.run.answers?.length;
   }
   function syncAssessmentControls() {
-    const disabled = state.demoOnly || state.busy || state.saving || state.assessmentLoading || !assessmentAllowed();
+    const disabled = state.demoOnly || startingBlocked() || currentAssessmentActive() || state.saving || state.assessmentLoading || !assessmentAllowed();
     $("assessment-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
     $("custom-test-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
     $("test-custom-answers").disabled = disabled || !state.customAnswers.some((item) => item.selected);
     $("assess-answers").disabled = disabled || !state.materials.some((item) => item.selected);
     $("grade-exam").disabled = disabled || !state.materials.length;
-    $("grade-exam").textContent = state.busy ? "Request in progress…" : hasStructuredRun() ? "Grade exam" : "Assess answers";
+    $("grade-exam").textContent = currentAssessmentActive() ? "Grading this run…" : hasStructuredRun() ? "Grade exam" : "Assess answers";
     $("grader-model").disabled = disabled;
     $("human-review").hidden = !latestExamScore();
-    $("human-review").disabled = state.saving || state.busy;
+    $("human-review").disabled = state.saving || state.submitting || currentAssessmentActive();
     $("refresh-assessments").disabled = !state.run || state.assessmentLoading;
     $("refresh-tests").disabled = !state.run || state.assessmentLoading;
     document.querySelectorAll("#assessment-history button[data-action], #custom-test-history button[data-action]").forEach((node) => {
-      node.disabled = state.saving || state.busy || (node.dataset.action === "retry" && disabled);
+      node.disabled = state.saving || state.submitting || currentAssessmentActive() || (node.dataset.action === "retry" && disabled);
     });
     $("assessment-availability").textContent = state.demoOnly ? "Live model assessments are disabled in synthetic demo mode. Manual grading remains available."
       : !assessmentAllowed() ? "Choose a completed or truncated baseline run with structured answers to assess it."
       : state.assessmentLoading ? "Loading saved assessment materials…"
-      : state.busy ? "Another model request is in progress."
+      : currentAssessmentActive() ? "This run is being graded. You can open another exam and start it."
+      : atCapacity() ? "Four runs are active. Wait for a slot before starting another."
       : hasStructuredRun() ? "Missing questions remain in the full exam total. Materials below apply only to the solver’s returned answers."
       : "Only the answers listed below are assessed. Check for omitted questions separately before finalizing your reviewed score.";
     $("assessment-material-status").textContent = state.materialsDirty ? "Unsaved materials · saved when you start an assessment" : "Materials are saved when you start an assessment.";
@@ -377,7 +597,7 @@
       const summary = element("summary", "", assessmentMode(item)); details.append(summary);
       const body = element("div", "assessment-material-body");
       body.append(materialText("Question and relevant context (optional)", item.question, "Leave blank to use the original exam text and this answer’s problem label.", (value) => { item.question = value; }));
-      body.append(element("p", "field-hint", "Include any shared instructions or data this answer needs. Diagrams must be available as text, or the assessment may require review."));
+      body.append(element("p", "field-hint", "Include any shared instructions or data this answer needs. Available saved diagrams and PDF pages are sent with the question."));
       body.append(materialText("Reference solution (optional)", item.reference_solution, "An existing solution for this problem or subpart", (value) => { item.reference_solution = value; summary.textContent = assessmentMode(item); }));
       const rubricHeading = element("div", "assessment-material-heading"); rubricHeading.append(element("h4", "", "Rubric (optional)"));
       const add = element("button", "text-button", "＋ Add criterion"); add.type = "button"; rubricHeading.append(add); body.append(rubricHeading);
@@ -420,8 +640,37 @@
       rubric: (item.rubric || []).map((criterion) => ({id: criterion.id, description: criterion.description, max_points: criterion.max_points})),
     })).sort((a, b) => a.answer_id.localeCompare(b.answer_id)));
   }
+  function savedMaterialsMatch(assessment, submittedSnapshot) {
+    if (materialSnapshot(assessment.materials || []) === submittedSnapshot) return true;
+    if (state.run?.source_mode !== "pdf_pages" || assessment.printed_marking?.policy !== "pdf-printed-points-v1") return false;
+    const submitted = new Map(JSON.parse(submittedSnapshot).map((item) => [item.answer_id, item]));
+    const printed = new Map(); const duplicates = new Set();
+    (assessment.printed_marking.batches || []).filter((batch) => batch.supported && ["read", "needs_review"].includes(batch.status)).forEach((batch) => {
+      (batch.questions || []).forEach((question) => { if (printed.has(question.question_id)) duplicates.add(question.question_id); printed.set(question.question_id, question); });
+    });
+    const cases = new Map((assessment.cases || []).map((item) => [item.question_id, item]));
+    const normalized = (assessment.materials || []).map((item) => {
+      const original = submitted.get(item.answer_id); const rubric = item.rubric || []; const maximum = printed.get(item.answer_id)?.max_points;
+      const savedCase = cases.get(item.answer_id)?.rubric || [];
+      if (original?.rubric.length === 0 && rubric.length === 1 && rubric[0].id === "printed_points"
+        && Number.isFinite(maximum) && maximum > 0 && rubric[0].max_points === maximum && !duplicates.has(item.answer_id)
+        && savedCase.length === 1 && savedCase[0].id === rubric[0].id && savedCase[0].max_points === maximum && savedCase[0].description === rubric[0].description) return {...item, rubric: []};
+      return item;
+    });
+    return materialSnapshot(normalized) === submittedSnapshot;
+  }
   function customSnapshot(answers) {
     return JSON.stringify(answers.map((item) => ({answer_id: item.answer_id, text: item.text, selected_option: item.selected_option || null})).sort((a, b) => a.answer_id.localeCompare(b.answer_id)));
+  }
+  function gradingFailure(diagnostic, failed = false) {
+    if (!diagnostic || typeof diagnostic.message !== "string" || !diagnostic.message.trim()) {
+      return failed ? element("p", "field-hint assessment-failure-detail", "Failure details were not retained in this older assessment; its exact cause is unavailable.") : null;
+    }
+    const metadata = [];
+    if (Number.isInteger(diagnostic.http_status)) metadata.push(`HTTP ${diagnostic.http_status}`);
+    if (typeof diagnostic.finish_reason === "string" && diagnostic.finish_reason) metadata.push(`finish: ${diagnostic.finish_reason}`);
+    const line = element("p", "assessment-review-note assessment-failure-detail", `Cause: ${diagnostic.message}${metadata.length ? ` (${metadata.join(" · ")})` : ""}`);
+    return line;
   }
   function renderVotes(result, criteria) {
     if (!result.voting) return null;
@@ -433,12 +682,14 @@
       ? `Majority: ${winner} · ${voting.agreement_count || 0} / ${voting.total || 3} votes agree`
       : ballots.length ? "No majority · answer remains unscored" : "No votes · reference preparation did not complete"));
     const body = element("div", "assessment-vote-list");
+    if (ballots.length) body.append(element("p", "field-hint assessment-vote-concurrency", Number.isInteger(voting.concurrency) && voting.concurrency > 1 ? `Up to ${voting.concurrency} independent votes run simultaneously` : "Votes run sequentially"));
     ballots.forEach((ballot, index) => {
       const row = element("section", "assessment-ballot");
       const verdict = ballot.status === "failed" ? "Failed" : ballot.verdict ? String(ballot.verdict).replaceAll("_", " ") : "Unassessable";
       row.append(element("strong", "", `Vote ${index + 1} · ${verdict}`));
       if (ballot.status !== "failed" && Number.isFinite(ballot.points) && Number.isFinite(ballot.max_points)) row.append(element("p", "assessment-score", `${quantity(ballot.points)} / ${quantity(ballot.max_points)} points`));
       if (ballot.reason) row.append(element("p", "assessment-reason", ballot.reason));
+      const failure = gradingFailure(ballot.error, ballot.status === "failed"); if (failure) row.append(failure);
       if (ballot.review_reason) row.append(element("p", "field-hint", ballot.review_reason));
       if (ballot.scores?.length) {
         const scores = element("ul", "assessment-score-list");
@@ -451,6 +702,7 @@
       body.append(row);
     });
     if (!ballots.length && voting.reference_generation?.reason) body.append(element("p", "assessment-reason", voting.reference_generation.reason));
+    const referenceFailure = gradingFailure(voting.reference_generation?.error, voting.reference_generation?.status === "failed"); if (referenceFailure) body.append(referenceFailure);
     if (result.mode === "rubric" && winner) body.append(element("p", "field-hint", "For two agreeing votes, marks are averaged. For three, the middle-scoring vote supplies the marks."));
     body.append(element("p", "field-hint", "Failed votes do not count as incorrect answers."));
     details.append(body); return details;
@@ -459,6 +711,44 @@
     return result.mode === "rubric" && result.status !== "failed" && Number.isFinite(result.points) && Number.isFinite(result.max_points)
       && result.max_points > 0 && result.max_points <= 10000 && result.points >= 0 && result.points <= result.max_points
       && state.draft.some((item) => item.id === result.question_id);
+  }
+  function renderPrintedMarking(assessment) {
+    const marking = assessment.printed_marking; if (!marking || !Array.isArray(marking.batches)) return null;
+    const section = element("section", "printed-marking");
+    section.append(element("p", "field-hint", "Printed points source: saved exam PDF pages, read by the grader before the grading votes. Supplied rubrics are preserved."));
+    if (assessment.parent_id) section.append(element("p", "field-hint", "This retry reuses the saved reading pass; no new points-reading request was made."));
+    const warnings = (marking.warnings || []).filter((warning) => typeof warning === "string");
+    if (warnings.length) section.append(element("p", "assessment-review-note printed-marking-warnings", warnings.join(" ")));
+    const details = element("details", "assessment-reference printed-marking-details"); details.append(element("summary", "", "Printed points · reading details"));
+    const body = element("div", "assessment-vote-list");
+    function total(getValue) {
+      const values = marking.batches.map(getValue); return values.every((value) => Number.isFinite(value) && value >= 0) ? values.reduce((sum, value) => sum + value, 0) : null;
+    }
+    const calls = total((batch) => batch.api_calls); const seconds = total((batch) => batch.latency_seconds);
+    const input = total((batch) => batch.usage?.input_tokens); const output = total((batch) => batch.usage?.output_tokens);
+    body.append(element("p", "field-hint printed-marking-usage", [calls === null ? "Reading request count unavailable" : `${quantity(calls, 0)} reading ${calls === 1 ? "request" : "requests"}`,
+      seconds === null ? "request time unavailable" : `${quantity(seconds)} s total request time`, input === null ? "input tokens unavailable" : `${quantity(input, 0)} input tokens`, output === null ? "output tokens unavailable" : `${quantity(output, 0)} output tokens`].join(" · ") + ". Separate from the grading votes."));
+    const batches = new Map((state.run?.pdf_batches || []).map((batch) => [batch.id, batch]));
+    marking.batches.forEach((batch) => {
+      const block = element("section", "assessment-ballot printed-marking-batch");
+      const status = {read: "Read", needs_review: "Check extracted points", failed: "Reading failed"}[batch.status] || "Saved";
+      block.append(element("strong", "", `${batches.get(batch.batch_id)?.label || batch.batch_id} · ${status}`));
+      if (batch.reason) block.append(element("p", "assessment-reason", batch.reason));
+      if (batch.supported === false) block.append(element("p", "assessment-review-note", "The printed rules could not be applied automatically. Review the warning before interpreting the score."));
+      if (Number.isFinite(batch.problem_max_points)) block.append(element("p", "field-hint", `Printed problem total: ${quantity(batch.problem_max_points)} points. This total is not copied to each subpart.`));
+      if (batch.problem_evidence) block.append(element("p", "assessment-reason", `Problem-total evidence: ${batch.problem_evidence}`));
+      if (batch.marking_instructions) block.append(element("p", "assessment-reason", `Printed group instructions: ${batch.marking_instructions}`));
+      const questions = element("ul", "assessment-score-list");
+      (batch.questions || []).forEach((question) => {
+        const item = element("li"); const answer = assessment.answer_labels?.[question.question_id] || state.run?.answers?.find((answer) => answer.id === question.question_id);
+        item.append(element("strong", "", `${answer ? partLabel(answer) : question.question_id}: ${Number.isFinite(question.max_points) ? `${quantity(question.max_points)} points maximum` : "maximum not read"}`));
+        if (question.evidence) item.append(element("p", "", `Printed evidence: ${question.evidence}`));
+        if (question.marking_instructions) item.append(element("p", "", `Printed instructions: ${question.marking_instructions}`));
+        questions.append(item);
+      });
+      block.append(questions); body.append(block);
+    });
+    details.append(body); section.append(details); return section;
   }
   function renderAssessmentHistory() {
     const container = $("assessment-history"); container.replaceChildren();
@@ -483,6 +773,8 @@
           : `Exam score ${examScore.status === "unavailable" ? "unavailable" : "incomplete"} · ${examScore.graded_count || 0} / ${examScore.total || 0} questions assessed`));
       }
       if (assessment.summary) body.append(element("p", "field-hint", `${assessment.summary.completed || 0} of ${assessment.summary.total || 0} answers assessed · ${assessment.summary.failed || 0} failed. ${isTest ? "Test only · original answers and grades unchanged." : "Manual grades stay separate."}`));
+      body.append(element("p", "field-hint assessment-answer-concurrency", assessmentConcurrencyLabel(assessment)));
+      const printedMarking = renderPrintedMarking(assessment); if (printedMarking) body.append(printedMarking);
       if (isTest) (assessment.cases || []).forEach((item) => {
         const candidate = element("details", "assessment-reference custom-answer-snapshot");
         const label = assessment.answer_labels?.[item.question_id] || answers.get(item.question_id);
@@ -498,15 +790,18 @@
         const heading = element("div", "assessment-result-heading");
         heading.append(element("h4", "", answer ? partLabel(answer) : result.question_id), element("span", "assessment-mode", resultMode(result.mode))); card.append(heading);
         const diagrams = imageGallery(cases.get(result.question_id)?.images, "Diagrams saved for this assessment"); if (diagrams) card.append(diagrams);
+        const referencePages = imageGallery(cases.get(result.question_id)?.reference_images, "Solution pages · grading only"); if (referencePages) card.append(referencePages);
         const failed = result.status === "failed";
         const verdict = result.verdict ? String(result.verdict).replaceAll("_", " ") : failed ? "Assessment failed" : "Review required";
         card.append(element("strong", failed ? "assessment-verdict failed" : "assessment-verdict", verdict));
         if (result.reason) card.append(element("p", "assessment-reason", result.reason));
+        const recordedVoteError = result.voting?.reference_generation?.error || result.voting?.ballots?.some((ballot) => ballot.error);
+        const failure = gradingFailure(result.error, failed && !recordedVoteError); if (failure) card.append(failure);
         if (result.review_required || result.review_reason) card.append(element("p", "assessment-review-note", result.review_reason || "Review this assessment before accepting any proposed marks."));
         if (result.mode === "rubric" && Number.isFinite(result.points) && Number.isFinite(result.max_points) && !failed) {
           card.append(element("p", "assessment-score", `Proposed marks: ${quantity(result.points)} / ${quantity(result.max_points)}`));
         }
-        const criteria = new Map((assessment.materials || []).find((item) => item.answer_id === result.question_id)?.rubric?.map((criterion) => [criterion.id, criterion]) || []);
+        const criteria = new Map((cases.get(result.question_id)?.rubric || (assessment.materials || []).find((item) => item.answer_id === result.question_id)?.rubric || []).map((criterion) => [criterion.id, criterion]));
         if (result.scores?.length) {
           const scores = element("ul", "assessment-score-list");
           result.scores.forEach((score) => {
@@ -527,7 +822,7 @@
           const use = element("button", "secondary-button", "Use proposed marks"); use.type = "button"; use.dataset.action = "copy";
           use.title = "Replace this part’s marks in your manual draft. Notes are preserved; nothing is saved or finalized.";
           use.addEventListener("click", () => {
-            if (state.saving || state.busy) return;
+            if (state.saving || currentAssessmentActive()) return;
             const item = state.draft.find((draft) => draft.id === result.question_id);
             if (!item) return;
             item.points = result.points; item.max_points = result.max_points; dirty(); renderAnswers();
@@ -540,7 +835,7 @@
       if (assessment.status === "running" || (assessment.results || []).some((result) => result.status === "failed")) {
         const retry = element("button", "secondary-button assessment-retry", assessment.status === "running" ? "Retry unfinished answers" : "Retry failed answers"); retry.type = "button"; retry.dataset.action = "retry";
         retry.addEventListener("click", () => retryAssessment(assessment.id)); body.append(retry);
-        body.append(element("p", "field-hint", "Available when no request is running. Creates a new assessment with the same model and materials; completed results are reused and only failed or unfinished answers are requested again."));
+        body.append(element("p", "field-hint", "Available when this run is not being graded. Creates a new assessment with the same model and materials; completed results are reused and only failed or unfinished answers are requested again."));
       }
       entry.append(body); target.append(entry);
     });
@@ -556,17 +851,21 @@
       state.assessments = data.assessments || [];
       state.structured = data.structured || null;
       const pending = state.pendingMaterials;
-      if (pending && pending.run_id === runId && pending.editorSnapshot === JSON.stringify(state.materials)
-        && state.assessments.some((assessment) => !isTestAssessment(assessment) && !pending.knownIds.has(assessment.id) && assessment.run_id === runId
+      const confirmed = pending && pending.run_id === runId && pending.editorSnapshot === JSON.stringify(state.materials)
+        && state.assessments.find((assessment) => !isTestAssessment(assessment) && !pending.knownIds.has(assessment.id) && assessment.run_id === runId
           && assessment.budget === pending.budget && (!pending.model || assessment.model === pending.model)
-          && materialSnapshot(assessment.materials || []) === pending.savedSnapshot)) {
+          && savedMaterialsMatch(assessment, pending.savedSnapshot));
+      if (confirmed) {
         state.materialsDirty = false; state.pendingMaterials = null;
+        const saved = new Map((confirmed.materials || []).map((item) => [item.answer_id, item]));
+        state.materials.forEach((item) => { if (!item.rubric.length && saved.get(item.answer_id)?.rubric.length) item.rubric = saved.get(item.answer_id).rubric.map((criterion) => ({...criterion})); });
+        renderMaterials();
       }
       const pendingTest = state.pendingTest;
       if (pendingTest && pendingTest.run_id === runId && pendingTest.editorSnapshot === JSON.stringify(state.customAnswers)
         && state.assessments.some((assessment) => isTestAssessment(assessment) && !pendingTest.knownIds.has(assessment.id) && assessment.run_id === runId
           && assessment.budget === null && (!pendingTest.model || assessment.model === pendingTest.model)
-          && materialSnapshot(assessment.materials || []) === pendingTest.materialSnapshot
+          && savedMaterialsMatch(assessment, pendingTest.materialSnapshot)
           && customSnapshot((assessment.cases || []).map((item) => ({answer_id: item.question_id, text: item.answer?.text || "", selected_option: item.answer?.selected_option}))) === pendingTest.savedSnapshot)) {
         state.customDirty = false; state.pendingTest = null;
       }
@@ -581,16 +880,15 @@
     }
   }
   async function retryAssessment(id) {
-    if (state.busy || state.demoOnly || state.saving || !assessmentAllowed()) return;
-    const runId = state.run.id; const examId = state.exam?.id;
-    state.busy = true; syncControls(); assessmentError();
+    if (startingBlocked() || currentAssessmentActive() || state.demoOnly || state.saving || !assessmentAllowed()) return;
+    const runId = state.run.id; const examId = state.exam?.id; const title = state.exam?.title;
+    state.submitting = true; syncControls(); assessmentError();
     try {
       const result = await api("/api/exam-assess-retry", {assessment_id: id});
-      state.job = {id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment"};
-      $("job-status").hidden = false; $("job-stage").textContent = "Retrying failed assessments…";
+      trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, stage: "Retrying failed assessments…"});
       if (state.run?.id === runId) await loadAssessments();
-      pollJob();
-    } catch (error) { state.busy = false; assessmentError(error.message); syncControls(); }
+    } catch (error) { assessmentError(error.message); }
+    finally { state.submitting = false; syncControls(); }
   }
   function renderAnswers() {
     const list = $("answer-list"); list.replaceChildren();
@@ -641,9 +939,41 @@
       card.append(grade); list.append(card);
     });
   }
+  function renderBatchResults(run, reset) {
+    const panel = $("question-results-panel"); panel.hidden = false; if (reset) panel.open = false;
+    panel.querySelector("summary>span").replaceChildren(document.createTextNode("Page-group responses "), element("small", "", pdfConcurrencyLabel(run)));
+    const container = $("question-results"); container.replaceChildren();
+    const saved = Array.isArray(run.batch_results) ? run.batch_results : [];
+    const batches = Array.isArray(run.pdf_batches) ? run.pdf_batches : [];
+    const byId = new Map(saved.map((item) => [item.batch_id, item]));
+    const results = batches.map((batch) => byId.get(batch.id) || {...batch, batch_id: batch.id, status: "pending"}).concat(saved.filter((item) => !batches.some((batch) => batch.id === item.batch_id)));
+    const complete = results.filter((item) => item.status === "ok").length;
+    const failed = results.filter((item) => ["failed", "invalid_output", "truncated"].includes(item.status)).length;
+    const unfinished = results.length - complete - failed;
+    $("question-results-summary").textContent = `${complete} / ${results.length} page groups answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. Each group receives one fresh request; subparts are graded separately. Completed groups stay in the original order.`;
+    results.forEach((item) => {
+      const record = element("details", "question-response pdf-batch-response");
+      const summary = element("summary");
+      summary.append(element("span", "question-response-title", `${item.label || item.batch_id} · pages ${(item.pages || []).join(", ")}`), element("span", `tag${["failed", "invalid_output", "truncated"].includes(item.status) ? " failed" : ""}`, {ok: "Answered", truncated: "Incomplete", failed: "Failed", invalid_output: "Review response", running: "Running", pending: "Pending"}[item.status] || "Unfinished")); record.append(summary);
+      const body = element("div", "question-response-body"); const usage = item.usage || {};
+      const metadata = [Number.isFinite(item.latency_seconds) ? `${quantity(item.latency_seconds)} s` : null, Number.isFinite(usage.output_tokens ?? usage.completion_tokens) ? `${quantity(usage.output_tokens ?? usage.completion_tokens, 0)} output tokens` : null, item.finish_reason ? `Finish: ${item.finish_reason}` : null];
+      body.append(element("p", "field-hint", metadata.filter(Boolean).join(" · ")));
+      const pages = imageGallery(run.pdf_batch_images?.[item.batch_id], "Exam pages sent to the solver"); if (pages) body.append(pages);
+      if (item.error) body.append(element("p", "inline-error", item.error));
+      (item.answers || []).forEach((answer) => {
+        const answerBlock = element("section", "pdf-subpart-answer"); answerBlock.append(element("h4", "", partLabel(answer)));
+        if (answer.selected_option) answerBlock.append(element("p", "question-selected-option", `Selected option: ${answer.selected_option}`));
+        answerBlock.append(element("p", "answer-text question-answer-text", answer.answer || "No answer returned.")); body.append(answerBlock);
+      });
+      const raw = element("details", "assessment-reference"); raw.append(element("summary", "", "Original response"), element("pre", "markdown-source", item.raw_response || "No response was saved for this page group."));
+      body.append(raw); record.append(body); container.append(record);
+    });
+  }
   function renderQuestionResults(run, reset = false) {
+    if (run.execution_mode === "page_batches") { renderBatchResults(run, reset); return; }
     const savedResults = Array.isArray(run.question_results) ? run.question_results : [];
     const panel = $("question-results-panel"); const container = $("question-results"); container.replaceChildren();
+    panel.querySelector("summary>span").replaceChildren(document.createTextNode("Question responses "), element("small", "", "Separate requests"));
     panel.hidden = run.execution_mode !== "per_question" && !savedResults.length;
     if (reset) panel.open = false;
     if (panel.hidden) return;
@@ -709,15 +1039,15 @@
     $("snapshot-panel").hidden = !snapshotChanged;
     $("snapshot-markdown").textContent = run.exam_markdown || "";
     const savedImages = Object.values(run.question_images || {}).some((images) => previewableImages(images).length);
-    const legacyTextOnly = !!run.exam_id && !Object.prototype.hasOwnProperty.call(run, "question_images");
+    const legacyTextOnly = !!run.exam_id && run.execution_mode !== "page_batches" && !Object.prototype.hasOwnProperty.call(run, "question_images");
     $("run-image-notice").textContent = legacyTextOnly
       ? "This saved exam run used text only. Diagram images were not sent to the solver."
-      : savedImages ? "Question diagrams are saved with this run and remain available for grading if the extraction files change." : "";
+      : savedImages ? (run.execution_mode === "page_batches" ? "The actual PDF pages are saved with this run. Solution pages are kept separately for grading only." : "Question diagrams are saved with this run and remain available for grading if the extraction files change.") : "";
     $("run-image-notice").hidden = !legacyTextOnly && !savedImages;
     $("raw-response").textContent = run.raw_response || "No model response was saved.";
-    $("raw-response-panel").hidden = run.execution_mode === "per_question" && !run.raw_response;
-    $("raw-response-title").textContent = run.execution_mode === "per_question" ? "Combined model responses" : "Full model response";
-    $("raw-response-note").textContent = run.execution_mode === "per_question" ? "Saved question outputs" : "Original output";
+    $("raw-response-panel").hidden = ["per_question", "page_batches"].includes(run.execution_mode) && !run.raw_response;
+    $("raw-response-title").textContent = ["per_question", "page_batches"].includes(run.execution_mode) ? "Combined model responses" : "Full model response";
+    $("raw-response-note").textContent = run.execution_mode === "page_batches" ? "Saved page-group outputs" : run.execution_mode === "per_question" ? "Saved question outputs" : "Original output";
     renderQuestionResults(run, newAssessmentView);
     $("finalize-grading").checked = !!run.grading?.finalized;
     $("save-status").textContent = run.grading?.revision ? `Saved grading · revision ${run.grading.revision}` : "Manual grades stay local. No model request.";
@@ -737,25 +1067,28 @@
   }
   async function refreshState() {
     const data = await api("/api/state");
-    state.exams = data.exams || []; state.busy = !!data.busy; state.demoOnly = !!data.demo_only;
+    state.exams = data.exams || []; state.demoOnly = !!data.demo_only;
+    if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
+    if (Number.isInteger(data.rate_limit?.requests_per_minute)) state.rateLimit = data.rate_limit.requests_per_minute;
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
     $("catalog-warning").textContent = warnings.join(" "); $("catalog-warning").hidden = !warnings.length;
     state.loading = false; renderExams(); syncControls();
-    if (data.active_job && !state.job) {
-      const job = typeof data.active_job === "string" ? {id: data.active_job} : data.active_job;
-      state.job = {...job, id: job.id || job.job_id};
-      if (state.job.id) pollJob();
-    }
+    const active = Array.isArray(data.active_jobs) ? data.active_jobs : data.active_job ? [data.active_job] : [];
+    active.forEach((item) => {
+      const job = typeof item === "string" ? {id: item} : {...item, id: item.id || item.job_id};
+      if (job.id) trackJob(job);
+    });
+    renderJobs(); syncControls();
     return data;
   }
   async function selectExam(id) {
-    if (state.exam?.id === id) { closeSidebar(); return; }
+    if (state.exam?.id === id) { state.pdfMode = false; renderExam(); closeSidebar(); return; }
     if (!(await canLeave())) return;
     const version = ++state.viewVersion; errorAt("page-error");
     try {
       const exam = await api(`/api/exams/${encodeURIComponent(id)}`);
       if (version !== state.viewVersion) return;
-      state.exam = exam; state.run = null; state.draft = []; state.dirty = false; resetAssessments();
+      state.exam = exam; state.pdfMode = false; state.run = null; state.draft = []; state.dirty = false; resetAssessments();
       $("run-detail").hidden = true; $("exam-preview").open = false;
       renderExam(); closeSidebar(); $("main-scroll").scrollTop = 0;
       if (exam.runs?.length) await selectRun(exam.runs[0].id, false);
@@ -776,48 +1109,117 @@
     }
     errorAt("settings-error"); return true;
   }
-  async function pollJob() {
-    if (!state.job?.id) return;
+  async function completedJob(tracked, job) {
+    const result = {...tracked, ...job};
+    state.finishedJobs = [result, ...state.finishedJobs.filter((item) => item.id !== tracked.id)].slice(0, 4);
+    state.jobs.delete(tracked.id); state.jobTimers.delete(tracked.id); renderJobs(); syncControls();
+    await refreshState();
+    if (job.error) errorAt("page-error", job.error);
+    const version = state.viewVersion; const currentExam = state.exam?.id;
+    const assessmentJob = result.kind === "assessment" || !!job.assessment_id;
+    if (currentExam) {
+      const updated = await api(`/api/exams/${encodeURIComponent(currentExam)}`);
+      if (state.viewVersion === version && state.exam?.id === currentExam) { state.exam = updated; renderExam(); }
+    }
+    if (assessmentJob) {
+      if (state.run?.id === result.run_id) await loadAssessments();
+      return;
+    }
+    const clean = !state.dirty && !state.materialsDirty && !state.customDirty && !state.pdf.dirty;
+    const unchanged = tracked.originVersion === state.viewVersion;
+    let samePDF = false;
+    try { samePDF = state.pdfMode && tracked.originPDF === state.pdf.document?.id && tracked.pdfSnapshot === JSON.stringify(pdfPayload()); } catch (_) {}
+    // A background completion must never replace a different exam or an edited draft.
+    if (clean && unchanged && result.run_id && result.exam_id && (samePDF || (!state.pdfMode && result.exam_id === state.exam?.id))) {
+      await selectExam(result.exam_id);
+      if (state.exam?.id === result.exam_id) await selectRun(result.run_id, false);
+    } else if (clean && unchanged && result.kind === "demo" && !state.exam && state.exams.length) await selectExam(state.exams[0].id);
+    syncControls();
+  }
+  async function pollJob(id) {
+    const tracked = state.jobs.get(id); if (!tracked) return;
     try {
-      const job = await api(`/api/jobs/${encodeURIComponent(state.job.id)}`);
-      $("job-status").hidden = false; $("job-stage").textContent = job.stage || (state.job.kind === "assessment" || job.kind === "assessment" ? "Assessing answers…" : "Solving questions separately…");
+      const job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+      if (!state.jobs.has(id)) return;
       if (["complete", "completed", "done", "failed"].includes(job.status)) {
-        const requestedExam = state.job.exam_id;
-        const assessmentJob = state.job.kind === "assessment" || job.kind === "assessment" || !!job.assessment_id;
-        state.job = null; state.busy = false; $("job-status").hidden = true;
-        await refreshState();
-        if (job.error) errorAt("page-error", job.error);
-        if (state.exam) {
-          const examId = state.exam.id;
-          const updated = await api(`/api/exams/${encodeURIComponent(examId)}`);
-          if (state.exam?.id === examId) { state.exam = updated; renderExam(); }
-          if (job.run_id && !assessmentJob && !state.dirty && !state.materialsDirty && !state.customDirty && (!requestedExam || requestedExam === state.exam?.id) && state.exam?.runs?.some((run) => run.id === job.run_id)) await selectRun(job.run_id, false);
-          else if (state.run?.id === job.run_id) await loadAssessments();
-        } else if (state.demoOnly && state.exams.length) await selectExam(state.exams[0].id);
-        syncControls(); return;
+        await completedJob(tracked, job); return;
       }
-      state.timer = window.setTimeout(pollJob, 900);
+      state.jobs.set(id, {...tracked, ...job, id}); renderJobs(); syncControls();
+      state.jobTimers.set(id, window.setTimeout(() => pollJob(id), 900));
     } catch (error) {
-      state.job = null; state.busy = false; $("job-status").hidden = true;
-      errorAt("page-error", `${error.message} Refresh the exam list to recover saved runs.`); syncControls();
+      // Keep tracking other jobs and retry this local status request; no model request is retried.
+      if (!state.jobs.has(id)) return;
+      if (error.status >= 400 && error.status < 500) {
+        state.jobs.delete(id); state.jobTimers.delete(id); renderJobs(); syncControls();
+        errorAt("page-error", `${error.message} Refresh to reconnect; saved runs remain in the exam list.`); return;
+      }
+      state.jobs.set(id, {...tracked, stage: "Status unavailable · reconnecting…"}); renderJobs();
+      state.jobTimers.set(id, window.setTimeout(() => pollJob(id), 2000));
+      errorAt("page-error", `${error.message} Saved runs remain available in the exam list.`); syncControls();
     }
   }
+  $("pdf-mode-button").addEventListener("click", openPDF);
+  $("pdf-edit-groups").addEventListener("click", openPDF);
+  $("pdf-folder-form").addEventListener("submit", async (event) => {
+    event.preventDefault(); const pdf = state.pdf;
+    if (pdf.loading) return;
+    const folder = $("pdf-folder").value.trim(); if (!folder) { errorAt("pdf-error", "Enter a local folder path."); return; }
+    if (!(await canLeave(true))) return;
+    pdf.loading = true; syncPDFControls(); errorAt("pdf-error");
+    try {
+      const result = await api("/api/pdf-folder", {folder});
+      pdf.documents = result.documents || []; pdf.document = null; pdf.solution = null; pdf.batches = []; pdf.images = []; pdf.previewPages = []; pdf.dirty = false; ++pdf.previewVersion;
+      $("pdf-folder").value = result.folder || folder; renderPDFDocuments(); renderPDFBatches();
+      if (!pdf.documents.length) errorAt("pdf-error", "No PDF files were found in that folder.");
+    } catch (error) { errorAt("pdf-error", error.message); }
+    finally { pdf.loading = false; syncPDFControls(); }
+  });
+  $("pdf-document").addEventListener("change", () => selectPDFDocument($("pdf-document").value));
+  $("pdf-solution-document").addEventListener("change", async () => {
+    const pdf = state.pdf; const id = $("pdf-solution-document").value; pdf.loading = true; syncPDFControls(); errorAt("pdf-error");
+    try {
+      pdf.solution = id ? await api(`/api/pdf-documents/${encodeURIComponent(id)}`) : null;
+      pdfChanged(); renderPDFDocuments();
+      if ($("pdf-preview-source").value === "solution") {
+        ++pdf.previewVersion; pdf.images = []; pdf.previewPages = [];
+        $("pdf-preview-source").value = pdf.solution ? "solution" : "exam";
+        const document = pdfDocumentFor($("pdf-preview-source").value); $("pdf-preview-range").value = document ? `1-${Math.min(8, document.page_count)}` : "1";
+        if (document) await previewPDF(); else renderPDFPreview();
+      }
+    } catch (error) { errorAt("pdf-error", error.message); $("pdf-solution-document").value = pdf.solution?.id || ""; }
+    finally { pdf.loading = false; syncPDFControls(); }
+  });
+  $("pdf-add-batch").addEventListener("click", () => { if (state.pdf.batches.length >= 500) { errorAt("pdf-error", "Use at most 500 page groups."); return; } const batch = newPDFBatch(); state.pdf.batches.push(batch); pdfChanged(); renderPDFBatches(); $("pdf-preview-batch").value = batch.id; renderPDFPreview(); });
+  $("pdf-preview-button").addEventListener("click", previewPDF);
+  $("pdf-preview-batch").addEventListener("change", renderPDFPreview);
+  $("pdf-preview-source").addEventListener("change", () => { const document = pdfDocumentFor($("pdf-preview-source").value); state.pdf.images = []; state.pdf.previewPages = []; $("pdf-preview-range").value = document ? `1-${Math.min(8, document.page_count)}` : "1"; previewPDF(); });
+  function movePDFPreview(direction) {
+    const pdf = state.pdf; const document = pdfDocumentFor($("pdf-preview-source").value); if (!document) return;
+    const first = direction > 0 ? Math.max(0, ...pdf.previewPages) + 1 : Math.max(1, Math.min(...pdf.previewPages) - 8);
+    $("pdf-preview-range").value = `${first}-${Math.min(document.page_count, first + 7)}`; previewPDF();
+  }
+  $("pdf-preview-prev").addEventListener("click", () => movePDFPreview(-1));
+  $("pdf-preview-next").addEventListener("click", () => movePDFPreview(1));
+  $("pdf-save-plan").addEventListener("click", () => savePDFPlan());
+  $("pdf-run-button").addEventListener("click", () => savePDFPlan(true));
   $("run-form").addEventListener("submit", async (event) => {
-    event.preventDefault(); if (!state.exam || state.busy || state.demoOnly) return;
+    event.preventDefault(); if (!state.exam || startingBlocked() || state.demoOnly) return;
     if (!settingsValid()) { $("settings-dialog").showModal(); return; }
     if (!(await canLeave())) return;
     const previousRun = state.run; const version = state.viewVersion;
-    state.busy = true; syncControls(); errorAt("run-error"); errorAt("page-error");
+    const examId = state.exam.id; const title = state.exam.title; const model = $("solver-model").value.trim();
+    const structured = !!state.exam.structured_questions;
+    state.submitting = true; syncControls(); errorAt("run-error"); errorAt("page-error");
     try {
-      const examId = state.exam.id;
-      const result = await api("/api/exam-run", {exam_id: examId, model: $("solver-model").value.trim(), reasoning_effort: $("reasoning-effort").value || null});
+      const result = await api("/api/exam-run", {exam_id: examId, model, reasoning_effort: $("reasoning-effort").value || null});
       if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
-      state.job = {id: result.job_id, exam_id: examId};
-      $("job-status").hidden = false; $("job-stage").textContent = state.exam?.structured_questions ? "Starting separate question requests…" : "Preparing questions from the Markdown exam…"; pollJob();
-    } catch (error) { state.busy = false; errorAt("run-error", error.message); syncControls(); }
+      trackJob({id: result.job_id, exam_id: examId, kind: "exam", title, model, originVersion: version,
+        stage: structured ? "Starting separate question requests…" : "Preparing questions from the Markdown exam…"});
+    } catch (error) { errorAt("run-error", error.message); }
+    finally { state.submitting = false; syncControls(); }
   });
   async function startAssessment(allAnswers = false, customTest = false) {
-    if (!assessmentAllowed() || state.busy || state.demoOnly || state.saving || state.assessmentLoading) return;
+    if (!assessmentAllowed() || startingBlocked() || currentAssessmentActive() || state.demoOnly || state.saving || state.assessmentLoading) return;
     const showError = customTest ? (message = "") => errorAt("custom-test-error", message) : assessmentError;
     showError();
     if (allAnswers) { state.materials.forEach((item) => { item.selected = true; }); renderMaterials(); }
@@ -829,13 +1231,13 @@
         showError("Each rubric criterion needs a description and maximum points greater than zero and at most 1,000."); return;
       }
     }
-    const runId = state.run.id; const examId = state.exam?.id; const version = state.viewVersion;
+    const runId = state.run.id; const examId = state.exam?.id; const version = state.viewVersion; const title = state.exam?.title;
     const materials = selected.map((item) => ({answer_id: item.answer_id, question: item.question.trim(), reference_solution: item.reference_solution.trim(), rubric: item.rubric.map((criterion) => ({...criterion, description: criterion.description.trim()}))}));
     const model = $("grader-model").value.trim();
     const submitted = {run_id: runId, model, budget: null, editorSnapshot: JSON.stringify(state.materials), savedSnapshot: materialSnapshot(materials), knownIds: new Set(state.assessments.map((assessment) => assessment.id))};
     const testAnswers = customTest ? state.customAnswers.filter((item) => customSelection.has(item.answer_id)).map((item) => ({answer_id: item.answer_id, text: item.text, selected_option: item.selected_option.trim() || null})) : null;
     const submittedTest = customTest ? {run_id: runId, model, editorSnapshot: JSON.stringify(state.customAnswers), savedSnapshot: customSnapshot(testAnswers), materialSnapshot: materialSnapshot(materials), knownIds: submitted.knownIds} : null;
-    state.busy = true; syncControls();
+    state.submitting = true; syncControls();
     try {
       const payload = {run_id: runId, model, materials}; if (customTest) payload.test_answers = testAnswers;
       const result = await api("/api/exam-assess", payload);
@@ -845,11 +1247,11 @@
         if (customTest) state.pendingTest = submittedTest;
         else state.pendingMaterials = submitted;
       }
-      state.job = {id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment"};
-      $("job-status").hidden = false; $("job-stage").textContent = customTest ? "Testing custom answers with three grader votes…" : "Assessing selected answers with three grader votes…";
+      trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, model,
+        stage: customTest ? "Testing custom answers · up to four at once, with concurrent votes…" : "Assessing answers · up to four at once, with concurrent votes…"});
       if (state.run?.id === runId) await loadAssessments();
-      pollJob(); syncControls();
-    } catch (error) { state.busy = false; showError(error.message); syncControls(); }
+    } catch (error) { showError(error.message); }
+    finally { state.submitting = false; syncControls(); }
   }
   $("assessment-form").addEventListener("submit", (event) => { event.preventDefault(); startAssessment(); });
   $("custom-test-form").addEventListener("submit", (event) => { event.preventDefault(); startAssessment(false, true); });
@@ -917,27 +1319,31 @@
       if (state.exam) { const id = state.exam.id; const exam = await api(`/api/exams/${encodeURIComponent(id)}`); if (state.exam?.id === id) { state.exam = exam; renderExam(); } }
     } catch (error) { state.loading = false; errorAt("page-error", error.message); syncControls(); }
   });
-  $("load-models").addEventListener("click", async () => {
-    state.loadingModels = true; syncControls(); $("models-note").textContent = "Loading available models…"; errorAt("run-error");
+  async function loadModels(pdf = false) {
+    const target = pdf ? "pdf-error" : "run-error";
+    state.loadingModels = true; syncControls(); $("models-note").textContent = "Loading available models…"; errorAt(target);
     try {
       const result = await api("/api/models", {});
       $("model-options").replaceChildren();
       (result.models || []).forEach((model) => { const option = element("option"); option.value = typeof model === "string" ? model : model.id; if (option.value) $("model-options").append(option); });
       $("models-note").textContent = `${$("model-options").children.length} models loaded. Choose or type a model ID above.`;
-      $("solver-model").focus();
-    } catch (error) { errorAt("run-error", error.message); $("models-note").textContent = "Enter a model ID, or use the model from your local configuration."; }
+      $(pdf ? "pdf-solver-model" : "solver-model").focus();
+    } catch (error) { errorAt(target, error.message); $("models-note").textContent = "Enter a model ID, or use the model from your local configuration."; }
     finally { state.loadingModels = false; syncControls(); }
-  });
+  }
+  $("load-models").addEventListener("click", () => loadModels());
+  $("pdf-load-models").addEventListener("click", () => loadModels(true));
   $("demo-button").addEventListener("click", async () => {
-    if (state.busy || !(await canLeave())) return;
+    if (startingBlocked() || !(await canLeave())) return;
     const previousRun = state.run; const version = state.viewVersion;
-    state.busy = true; syncControls(); errorAt("page-error");
+    state.submitting = true; syncControls(); errorAt("page-error");
     try {
       const result = await api("/api/exam-demo", {});
       if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
-      state.job = {id: result.job_id}; pollJob();
+      trackJob({id: result.job_id, kind: "demo", originVersion: version, stage: "Opening synthetic demo…"});
     }
-    catch (error) { state.busy = false; errorAt("page-error", error.message); syncControls(); }
+    catch (error) { errorAt("page-error", error.message); }
+    finally { state.submitting = false; syncControls(); }
   });
   $("settings-button").addEventListener("click", () => $("settings-dialog").showModal());
   $("close-settings").addEventListener("click", () => { if (settingsValid()) { $("settings-dialog").close(); syncControls(); } });
@@ -948,6 +1354,6 @@
   $("keep-editing").addEventListener("click", () => resolveLeave(false));
   $("discard-changes").addEventListener("click", () => resolveLeave(true));
   $("unsaved-dialog").addEventListener("cancel", (event) => { event.preventDefault(); resolveLeave(false); });
-  window.addEventListener("beforeunload", (event) => { if (state.dirty || state.materialsDirty || state.customDirty) { event.preventDefault(); event.returnValue = ""; } });
+  window.addEventListener("beforeunload", (event) => { if (state.dirty || state.materialsDirty || state.customDirty || state.pdf.dirty) { event.preventDefault(); event.returnValue = ""; } });
   refreshState().catch((error) => { state.loading = false; $("exam-list").replaceChildren(element("p", "empty-small", "The local workspace is unavailable. Refresh to reconnect.")); errorAt("page-error", error.message); syncControls(); });
 })();

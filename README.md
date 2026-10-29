@@ -34,6 +34,28 @@ Start the UI:
 uv run --locked --no-env-file --directory eth_agent_harness python -m eth_harness ui
 ```
 
+To test **original PDF pages without extraction**, open **PDF pages** in the UI.
+The PDF folder defaults to `exams/` in this project; change it if needed, then choose the exam and optional
+solution document. Define one page group per problem (for example exam pages `2-4` and
+solution pages `5-6`), preview it, and save the groups. **Run page groups** sends
+each group in a fresh vision request, automatically running up to four at once.
+Each completed group is saved with separate answers for its subparts.
+Solution pages go **only to the grader**. No OCR or extractor output is
+required. Choose vision-capable solver and grader models. Page groups are saved
+locally for later models; smaller groups reduce input size but cannot guarantee
+that a provider request will avoid timing out. Each request keeps its existing
+timeout; no automatic retries or output-token cap are added.
+
+PDF grading first reads printed subpart maxima and marking instructions from the
+saved exam pages, using one extra grader request per page group, sequentially
+before parallel answer grading starts. Explicit maxima
+become numeric grading criteria; your existing rubrics are preserved. Missing or
+unreadable marks fall back to provisional equal weighting, and a problem total
+is never copied to every subpart. Reading details and warnings are saved with
+the assessment. Start a new assessment to use this on an older PDF run.
+
+Optionally preload that folder with `ui --pdf-folder /absolute/path/to/pdfs`.
+
 Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
 run the baseline. Structured exams use the existing question inventory; Markdown
 inputs first receive a question-structuring pass. Each solver request contains
@@ -41,8 +63,9 @@ only its question, MCQ choices, relevant shared context and linked diagram image
 Choose vision-capable solver and grader models for exams with diagrams.
 Then choose a grader and press **Grade exam** to see the model
 score and per-question results. **Human review** opens an optional manual draft.
-Grading uses three separate calls to the selected grader with a two-of-three
-majority. **Test custom answers** lets you try wrong answers without changing
+Grading runs up to four answers at once, each with three independent concurrent
+calls to the selected grader and a two-of-three majority. All calls share the
+10 requests/minute queue. **Test custom answers** lets you try wrong answers without changing
 the solver run or its grades; test results have their own labelled history.
 Refresh the list after new extractions; the extractor runs separately. New
 extractions retain diagram crops. Structured questions link images through their
@@ -54,6 +77,9 @@ Solver and grader requests have no app-set output-token cap. Swiss AI's default
 allowance and model limits still apply.
 Grading streams responses and closes each request as soon as its complete JSON
 result passes validation. Solver requests keep their existing response format.
+New grading failures show safe cause details for each vote, such as an API error,
+timeout, incomplete stream or invalid response. Older saved failures cannot recover
+details that were not recorded. These diagnostics do not fix provider/model failures.
 
 Configure `SWISSAI_GRADER_MODEL` locally or choose a grader in the UI. Available
 solutions and rubrics load only for grading; the baseline receives questions
@@ -63,6 +89,12 @@ without a matching question inventory support per-answer assessment only.
 
 Keep keys, exams, outputs, and results local and Git-ignored. Never commit or
 share them, and keep solutions out of solver inputs.
+
+Start up to four exam or grading runs at once. Each PDF run solves up to four
+page groups simultaneously; each assessment grades up to four answers, with
+three concurrent votes per answer. All live model requests share a rolling limit of
+10 starts per minute; extra requests wait automatically. Progress is tracked
+separately, and background completions preserve the exam and drafts you are viewing.
 
 See the [app guide](eth_agent_harness/README.md) or [environment setup](UV_SETUP.md)
 for settings, synthetic tests, and troubleshooting.

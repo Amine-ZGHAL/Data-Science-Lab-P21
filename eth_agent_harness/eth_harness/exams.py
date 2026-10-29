@@ -341,7 +341,10 @@ def _validate_record(record, run_id: str) -> None:
                 or (diagnostic["reasoning_tokens"] is not None and
                     (type(diagnostic["reasoning_tokens"]) is not int or diagnostic["reasoning_tokens"] < 0))):
             raise HarnessError("Invalid saved response diagnostics.")
-    if "execution_mode" in record:
+    if record.get("execution_mode") == "page_batches":
+        from .pdf_runs import validate_pdf_run
+        validate_pdf_run(record)
+    elif "execution_mode" in record:
         _validate_question_execution(record)
     elif any(key in record for key in ("solver_questions", "question_results", "question_preparation")):
         raise HarnessError("Question results require a per-question execution mode.")
@@ -366,8 +369,10 @@ def _run_summary(record: dict) -> dict:
             "reasoning_effort": record.get("reasoning_effort"),
             "answer_count": len(record["answers"]), "budget": record["budget"],
             "execution_mode": record.get("execution_mode", "whole_exam"),
+            "source_mode": record.get("source_mode", "extracted"),
+            "solver_concurrency": record.get("solver_concurrency", 1),
             "question_count": len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", [])) or None,
-            "completed_count": len(record.get("question_results", [])),
+            "completed_count": len(record.get("question_results", record.get("batch_results", []))),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
                         "summary": grading["summary"]}}
@@ -432,7 +437,11 @@ class ExamStore:
         self._ensure_area()
         path = self._record_path(record["id"])
         try:
-            raw = (json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2)
+            stored = dict(record)
+            if stored.get("execution_mode") == "page_batches":
+                # Page groups own pixels once; answer-level maps are rebuilt on read.
+                stored.pop("question_images", None)
+            raw = (json.dumps(stored, ensure_ascii=False, allow_nan=False, indent=2)
                    + "\n").encode("utf-8")
         except (ValueError, TypeError, UnicodeError):
             raise HarnessError("The exam run cannot be saved as valid JSON.") from None
@@ -497,6 +506,8 @@ class ExamStore:
                         "filename": record["exam_filename"], "available": False,
                         "run_count": 0, "last_run_at": None, "latest_score": None})
             item["run_count"] += 1
+            if record.get("source_mode") == "pdf_pages":
+                item["source_mode"] = "pdf_pages"
             if item["last_run_at"] is None:
                 item["last_run_at"] = record["created_at"]
                 item["latest_score"] = record["grading"]["summary"]["percent"]
@@ -556,16 +567,20 @@ class ExamStore:
         if "[NO TEXT EXTRACTED ON THIS PAGE:" in markdown:
             warnings.append("Some pages have no extracted text. Review the original PDF locally.")
         if not available:
-            warnings.append("The source output is missing. This is the most recent saved exam snapshot.")
+            warnings.append("Saved PDF page run. Use PDF pages to start another run." if history[0].get("source_mode") == "pdf_pages"
+                            else "The source output is missing. This is the most recent saved exam snapshot.")
         return {"id": exam_id, "title": title, "filename": filename, "available": available,
                 "markdown": markdown, "sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
                 "page_count": len(pages) or None, "figures_omitted": omitted,
                 "structured_questions": structured_questions, "structured_bundle": structured_bundle,
                 "question_images": question_images, "image_inventory": image_inventory, "image_error": image_error,
+                "source_mode": history[0].get("source_mode", "extracted") if not available else "extracted",
                 "warnings": warnings, "runs": [_run_summary(record) for record in history]}
 
     def structured_bundle_for_run(self, run: dict) -> dict | None:
         """Read references only for grading; solving reads questions.json alone."""
+        if run.get("source_mode") == "pdf_pages":
+            return validate_documents(run["solver_questions"])
         questions = run.get("structured_questions")
         if questions is None:
             # Older Markdown runs can use a subsequently prepared bundle without
@@ -616,6 +631,9 @@ class ExamStore:
             _validate_record(record, run_id)
         except (HarnessError, TypeError, ValueError, UnicodeError):
             raise HarnessError("This saved exam run is missing, incomplete or damaged.") from None
+        if record.get("execution_mode") == "page_batches":
+            from .pdf_runs import hydrate_pdf_run
+            hydrate_pdf_run(record)
         return record
 
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,

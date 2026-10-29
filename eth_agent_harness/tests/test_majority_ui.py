@@ -1,13 +1,16 @@
 """Majority grading and custom-answer tests with invented local fixtures only."""
 from copy import deepcopy
 import json
+import threading
 from unittest.mock import patch
 
 from eth_harness.client import ClientError, Completion
+from eth_harness.grading_pipeline import _BallotClient
 from eth_harness.storage import HarnessError
 from eth_harness.ui_server import UIApp, make_server
 from test_assessment_ui import AssessmentFixtures
 import test_ui as fixtures
+from test_request_limiter import auto_advance_limiter
 
 
 def judgment(value, reason="Synthetic vote evidence."):
@@ -20,14 +23,18 @@ class BallotClient:
     model = "synthetic-majority-grader"
 
     def __init__(self, responses):
-        self.responses = list(responses)
+        self.responses = dict(enumerate(responses))
         self.calls = []
+        self.lock = threading.Lock()
 
     def complete(self, messages, max_tokens=None):
-        self.calls.append((deepcopy(messages), max_tokens))
-        if not self.responses:
-            raise AssertionError("Unexpected extra synthetic grader request")
-        response = self.responses.pop(0)
+        voter = next((index for index, direction in enumerate(_BallotClient.DIRECTIONS)
+                      if messages[0]["content"].endswith(direction)), None)
+        with self.lock:
+            self.calls.append((deepcopy(messages), max_tokens))
+            if voter not in self.responses:
+                raise AssertionError("Unexpected extra synthetic grader request")
+            response = self.responses.pop(voter)
         if isinstance(response, Exception):
             raise response
         return Completion(json.dumps(response), 20, 10, "stop")
@@ -42,6 +49,7 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
         with patch("eth_harness.ui_server.LocalServer", fixtures.MemoryServer):
             self.server = make_server(self.root, port=0, exam_output=self.output)
         self.app = self.server.app
+        self.app._request_limiter = auto_advance_limiter()
 
     def mcq_material(self):
         return {"answer_id": "2", "question": "Choose the value of two plus two: A. 3; B. 4.",

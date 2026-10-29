@@ -16,7 +16,11 @@ from urllib.parse import urlsplit
 
 from .client import ClientError, Completion
 from .assessment_store import AssessmentStore, validate_settings
-from .exams import ExamStore
+from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
+from .pdf_pages import PdfLibrary
+from .pdf_runs import prepare_pages, run_pages, validate_plan
+from .pdf_marking import prepare_pdf_marking
+from .request_limiter import RateLimitedClient, RequestLimiter
 from .grading_adapters import apply_test_answers, build_cases
 from .grading_contracts import validate_materials
 from .grading_pipeline import GradingPipeline, MAJORITY_PROMPT_VERSION, MajorityGradingPipeline
@@ -27,6 +31,7 @@ from .storage import (HarnessError, confined, load_answers, load_questions, loca
                       read_jsonl, read_record, strict_json, valid_id, write_new)
 
 MAX_BODY = 24 * 1024 * 1024
+MAX_ACTIVE_JOBS = 4
 WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
              "/app.js": ("app.js", "text/javascript; charset=utf-8"),
              "/style.css": ("style.css", "text/css; charset=utf-8")}
@@ -72,7 +77,8 @@ class ExamDemoClient:
 
 
 class UIApp:
-    def __init__(self, root: Path, demo_only: bool = False, exam_output: Path | None = None):
+    def __init__(self, root: Path, demo_only: bool = False, exam_output: Path | None = None,
+                 pdf_folder: Path | None = None):
         self.root = root.resolve()
         self.private = local_area(root, "private")
         self.results = local_area(root, "results")
@@ -80,7 +86,9 @@ class UIApp:
         self.token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
-        self._active: str | None = None
+        self._active: dict[str, None] = {}
+        self._request_limiter = RequestLimiter()
+        self.pdf_library = PdfLibrary(None if demo_only else pdf_folder)
         if demo_only:
             # A separate invented catalog: never discover real extractor outputs.
             demo_root = confined(self.private / "exam-demo", self.private)
@@ -97,31 +105,49 @@ class UIApp:
         with self._lock:
             self._jobs[job_id]["stage"] = stage
 
-    def _start(self, worker):
+    def _limited_client(self, client, job_id=None):
+        on_wait = (lambda: self._stage(job_id, "Waiting for a shared API slot "
+                                      f"({self._request_limiter.snapshot()['requests_per_minute']} requests/minute)")) if job_id else None
+        on_start = (lambda: self._stage(job_id, "Waiting for model response")) if job_id else None
+        return RateLimitedClient(client, self._request_limiter, on_wait=on_wait, on_start=on_start)
+
+    def _start(self, worker, *, kind="legacy", exam_id=None, run_id=None, model=None):
         with self._lock:
-            if self._active is not None:
-                raise HarnessError("An experiment is already running. Wait for it to finish.")
+            if len(self._active) >= MAX_ACTIVE_JOBS:
+                raise HarnessError("Four experiments are already running. Wait for one to finish before starting another.")
             # Keep only a bounded amount of job metadata; saved runs live on disk.
             if len(self._jobs) >= 50:
-                self._jobs.pop(next(iter(self._jobs)))
+                finished = next((identifier for identifier, job in self._jobs.items()
+                                 if job["status"] != "running"), None)
+                if finished is not None:
+                    self._jobs.pop(finished)
             job_id = secrets.token_hex(16)
-            self._jobs[job_id] = {"status": "running", "stage": "Preparing experiment", "run_id": None}
-            self._active = job_id
+            self._jobs[job_id] = {"id": job_id, "kind": kind, "exam_id": exam_id, "model": model,
+                                  "status": "running", "stage": "Preparing experiment", "run_id": run_id}
+            self._active[job_id] = None
 
         def perform():
             try:
-                run_id = worker(job_id)
-                final = {"status": "done", "stage": "Complete", "run_id": run_id}
+                result = worker(job_id)
+                final = {"status": "done", "stage": "Complete", "run_id": result["run_id"] if isinstance(result, dict) else result}
+                if isinstance(result, dict) and "exam_id" in result:
+                    final["exam_id"] = result["exam_id"]
             except (HarnessError, ClientError) as exc:
                 final = {"status": "failed", "stage": "Stopped", "run_id": None, "error": str(exc)}
             except Exception:
                 final = {"status": "failed", "stage": "Stopped", "run_id": None,
                          "error": "The local operation could not finish. Check input formats and local configuration."}
             with self._lock:
-                self._jobs[job_id] = final
-                self._active = None
+                self._jobs[job_id].update(final)
+                self._active.pop(job_id, None)
 
-        threading.Thread(target=perform, name="local-harness-job", daemon=True).start()
+        try:
+            threading.Thread(target=perform, name="local-harness-job", daemon=True).start()
+        except RuntimeError:
+            with self._lock:
+                self._jobs[job_id].update(status="failed", stage="Stopped", error="The local worker could not start.")
+                self._active.pop(job_id, None)
+            raise HarnessError("The local worker could not start. Try again after another experiment finishes.") from None
         return {"job_id": job_id}
 
     def job(self, identifier):
@@ -148,8 +174,11 @@ class UIApp:
     def status(self):
         """Operational metadata only; never reads catalog, results or credentials."""
         with self._lock:
-            return {"demo_only": self.demo_only, "busy": self._active is not None,
-                    "active_job": self._active}
+            return {"demo_only": self.demo_only, "busy": bool(self._active),
+                    "active_job": next(iter(self._active), None),
+                    "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
+                    "max_active_jobs": MAX_ACTIVE_JOBS,
+                    "rate_limit": self._request_limiter.snapshot()}
 
     def state(self):
         exams = self.exam_store.catalog()
@@ -158,6 +187,98 @@ class UIApp:
 
     def exam_detail(self, identifier):
         return self.exam_store.exam(identifier)
+
+    def pdf_state(self):
+        library = self.pdf_library
+        return {"folder": str(library.root) if library.root else "",
+                "documents": library.catalog()}
+
+    def set_pdf_folder(self, payload):
+        if self.demo_only:
+            raise HarnessError("Direct PDF runs are disabled in demo-only mode.")
+        if (not isinstance(payload, dict) or set(payload) != {"folder"}
+                or not isinstance(payload["folder"], str) or not payload["folder"].strip()
+                or len(payload["folder"]) > 4096 or "\x00" in payload["folder"]):
+            raise HarnessError("Enter one existing local folder containing PDF exams and solutions.")
+        with self._lock:
+            library = PdfLibrary(Path(payload["folder"]).expanduser())
+            documents = library.catalog()
+            self.pdf_library = library
+        return {"folder": str(library.root), "documents": documents}
+
+    def _pdf_plan_path(self, identifier):
+        if not isinstance(identifier, str) or not re.fullmatch(r"pdf_[0-9a-f]{32}", identifier):
+            raise HarnessError("Select a PDF from the configured folder.")
+        path = self.root / "results" / "pdf_plans" / (identifier + ".json")
+        _no_symlinks(path)
+        return path
+
+    def pdf_document(self, identifier):
+        document = self.pdf_library.document(identifier)
+        path = self._pdf_plan_path(identifier)
+        plan, warnings = None, []
+        if path.exists():
+            try:
+                saved = strict_json(_read_text(path, 1024 * 1024))
+                plan = validate_plan(saved["plan"])
+                if plan["document_id"] != identifier:
+                    raise HarnessError("Saved PDF page groups belong to another document.")
+                if saved.get("document_sha256") != document["sha256"]:
+                    warnings.append("The PDF changed since these page groups were saved. Check the selected pages locally.")
+            except (HarnessError, KeyError, ValueError, TypeError):
+                warnings.append("Saved PDF page groups could not be loaded; the original file was preserved.")
+                plan = None
+        return {**document, "plan": plan, "warnings": warnings}
+
+    def pdf_preview(self, payload):
+        if (not isinstance(payload, dict) or set(payload) != {"document_id", "pages"}):
+            raise HarnessError("Select one PDF and its page numbers to preview.")
+        return {"images": self.pdf_library.render(payload["document_id"], payload["pages"])}
+
+    def save_pdf_plan(self, payload):
+        if self.demo_only:
+            raise HarnessError("Direct PDF page groups are disabled in demo-only mode.")
+        plan = validate_plan(payload)
+        library = self.pdf_library
+        document = library.document(plan["document_id"])
+        solution = library.document(plan["solution_document_id"]) if plan["solution_document_id"] else None
+        plan = validate_plan(plan, document, solution)
+        path = self._pdf_plan_path(document["id"])
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _no_symlinks(path)
+        temporary = path.with_name("." + secrets.token_hex(16) + ".tmp")
+        try:
+            write_bytes_new(temporary, (json.dumps({"plan": plan, "document_sha256": document["sha256"],
+                                                  "solution_sha256": solution["sha256"] if solution else None}, ensure_ascii=True) + "\n").encode())
+            _no_symlinks(path)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return {"plan": plan}
+
+    def start_pdf_run(self, payload):
+        if self.demo_only:
+            raise HarnessError("Direct PDF runs are disabled in demo-only mode.")
+        required = {"document_id", "solution_document_id", "batches", "model"}
+        if not isinstance(payload, dict) or not required <= set(payload) or set(payload) - required - {"reasoning_effort"}:
+            raise HarnessError("A PDF run needs an exam, optional solution document, page groups and a solver model.")
+        validate_settings(payload["model"], None, allow_default=True)
+        effort = payload.get("reasoning_effort")
+        if effort is not None and effort not in ("low", "high", "max"):
+            raise HarnessError("Choose provider default, low, high or max reasoning effort.")
+        plan = validate_plan({key: payload[key] for key in ("document_id", "solution_document_id", "batches")})
+        library = self.pdf_library
+
+        def worker(job_id):
+            from .__main__ import make_client
+            prepared = prepare_pages(library, plan, progress=lambda stage: self._stage(job_id, stage))
+            options = {"reasoning_effort": effort} if effort is not None else {}
+            client = self._limited_client(make_client(self.root, "solver", model=payload["model"].strip() or None, **options), job_id)
+            run_id = run_pages(self.exam_store, prepared, client, progress=lambda stage: self._stage(job_id, stage))
+            return {"run_id": run_id, "exam_id": self.exam_store.run(run_id)["exam_id"]}
+
+        return self._start(worker, kind="pdf", exam_id=_exam_id(plan["document_id"] + ".pdf.pages.md"),
+                           model=payload["model"].strip() or None)
 
     def exam_run_detail(self, identifier):
         return self.exam_store.run(identifier)
@@ -197,6 +318,8 @@ class UIApp:
         model, budget = payload["model"], payload.get("budget")
         validate_settings(model, budget, allow_default=True)
         run = self.exam_store.run(payload["run_id"])
+        if run["status"] == "running":
+            raise HarnessError("Wait for this exam run to finish before grading its answers.")
         bundle = self.exam_store.structured_bundle_for_run(run)
         plan = prepare_grading(run, bundle) if bundle is not None else None
         materials = validate_materials(payload.get("materials", plan["materials"] if plan else None))
@@ -216,15 +339,24 @@ class UIApp:
             from .__main__ import make_client
             self._stage(job_id, "Preparing custom answers for a grader test" if is_test
                         else "Preparing the selected answers for majority grading")
-            client = make_client(self.root, "grader", model=model.strip() or None)
+            client = self._limited_client(make_client(self.root, "grader", model=model.strip() or None), job_id)
+            grading_materials, grading_cases = materials, cases
+            inventory = plan["inventory"] if plan else None
+            metadata = {}
+            if run.get("source_mode") == "pdf_pages" and inventory is not None:
+                prepared = prepare_pdf_marking(run, materials, cases, inventory, client,
+                                               progress=lambda stage: self._stage(job_id, stage))
+                grading_materials, grading_cases = prepared["materials"], prepared["cases"]
+                inventory = prepared["inventory"]
+                metadata["printed_marking"] = prepared["marking"]
             pipeline = MajorityGradingPipeline(client, budget=budget)
-            self.assessment_store.assess(run, materials, pipeline,
+            self.assessment_store.assess(run, grading_materials, pipeline,
                                         progress=lambda stage: self._stage(job_id, stage),
-                                        cases=cases, inventory=plan["inventory"] if plan else None,
-                                        kind="test" if is_test else "grading")
+                                        cases=grading_cases, inventory=inventory,
+                                        kind="test" if is_test else "grading", **metadata)
             return run["id"]
 
-        return self._start(worker)
+        return self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"], model=model.strip() or None)
 
     def retry_exam_assessment(self, payload):
         if self.demo_only:
@@ -238,14 +370,14 @@ class UIApp:
         def worker(job_id):
             from .__main__ import make_client
             self._stage(job_id, "Preparing failed or unfinished answers for retry")
-            client = make_client(self.root, "grader", model=parent["model"])
+            client = self._limited_client(make_client(self.root, "grader", model=parent["model"]), job_id)
             pipeline_class = MajorityGradingPipeline if parent["prompt_version"] == MAJORITY_PROMPT_VERSION else GradingPipeline
             pipeline = pipeline_class(client)
             self.assessment_store.retry(parent["id"], pipeline,
                                        progress=lambda stage: self._stage(job_id, stage))
             return parent["run_id"]
 
-        return self._start(worker)
+        return self._start(worker, kind="assessment", exam_id=parent["exam_id"], run_id=parent["run_id"], model=parent["model"])
 
     def start_exam_run(self, payload):
         if self.demo_only:
@@ -274,12 +406,12 @@ class UIApp:
             from .__main__ import make_client
             self._stage(job_id, "Preparing questions for separate baseline requests")
             options = {"reasoning_effort": effort} if effort is not None else {}
-            client = make_client(self.root, "solver", model=model.strip() or None, **options)
+            client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None, **options), job_id)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
                                            per_question=True)
 
-        return self._start(worker)
+        return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)
 
     def start_exam_demo(self):
         if not self.demo_only:
@@ -290,7 +422,7 @@ class UIApp:
             self._stage(job_id, "Preparing scripted baseline answers — no model or network")
             return self.exam_store.run_exam(identifier, ExamDemoClient())
 
-        return self._start(worker)
+        return self._start(worker, kind="demo", exam_id=identifier)
 
     def manual_grade(self, payload):
         if not isinstance(payload, dict) or set(payload) != {"run_id", "revision", "finalized", "items"}:
@@ -300,6 +432,8 @@ class UIApp:
             raise HarnessError("Select a saved exam run.")
         # Saving marks never constructs an API client or reads credentials.
         with self._lock:
+            if self.exam_store.run(identifier)["status"] == "running":
+                raise HarnessError("Wait for this exam run to finish before saving manual marks.")
             return self.exam_store.save_grades(identifier, {key: payload[key] for key in ("revision", "finalized", "items")})
 
     def legacy_state(self):
@@ -326,9 +460,7 @@ class UIApp:
                 except (OSError, ValueError, TypeError, KeyError):
                     # A partial or invalid run is never presented as a complete result.
                     continue
-        with self._lock:
-            return {"demo_only": self.demo_only, "busy": self._active is not None,
-                    "active_job": self._active, "runs": runs}
+        return {**self.status(), "runs": runs}
 
     def detail(self, identifier):
         path = self._run_path(identifier)
@@ -365,7 +497,7 @@ class UIApp:
         if self.demo_only:
             raise HarnessError("Model discovery is disabled in offline demo mode.")
         from .__main__ import make_client
-        return {"models": make_client(self.root, "solver", model="model-list-only").list_models()}
+        return {"models": self._limited_client(make_client(self.root, "solver", model="model-list-only")).list_models()}
 
     def _prepare_input(self, identifier, question, images):
         directory = confined(self.private / "ui" / identifier, self.private)
@@ -428,7 +560,7 @@ class UIApp:
 
         def worker(job_id):
             from .__main__ import make_client
-            client = make_client(self.root, "solver", model=model.strip() or None)
+            client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None), job_id)
             identifier = new_name("chat")
             question_path, questions = self._prepare_input(identifier, question, images)
             traced = self._progress_client(client, job_id)
@@ -519,7 +651,7 @@ class UIApp:
                 questions = load_questions(question_path, self.private)
                 if any(q.get("images") for q in questions) and not payload.get("vision", False):
                     raise HarnessError("Enable vision and select a vision-capable grader for this question.")
-                client = self._progress_client(make_client(self.root, "grader", model=grader_model.strip() or None), job_id)
+                client = self._progress_client(self._limited_client(make_client(self.root, "grader", model=grader_model.strip() or None), job_id), job_id)
             evaluate_run(run, references, method, questions=questions, client=client, evaluation_name=new_name("grade"))
             return identifier
 
@@ -535,8 +667,8 @@ class LocalServer(ThreadingHTTPServer):
         pass
 
 
-def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> LocalServer:
-    app = UIApp(root, demo_only, exam_output=exam_output)
+def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None) -> LocalServer:
+    app = UIApp(root, demo_only, exam_output=exam_output, pdf_folder=pdf_folder)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "LocalHarness"
@@ -592,6 +724,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> Loc
                     self._send(200, app.state())
                 elif path == "/api/status":
                     self._send(200, app.status())
+                elif path == "/api/pdf-library":
+                    self._send(200, app.pdf_state())
+                elif path.startswith("/api/pdf-documents/"):
+                    self._send(200, app.pdf_document(path.removeprefix("/api/pdf-documents/")))
                 elif path.startswith("/api/exams/"):
                     self._send(200, app.exam_detail(path.removeprefix("/api/exams/")))
                 elif path.startswith("/api/exam-runs/"):
@@ -628,7 +764,15 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> Loc
                 if len(data) != length:
                     raise HarnessError("Incomplete request.")
                 payload = strict_json(data.decode("utf-8"))
-                if self.path == "/api/exam-run":
+                if self.path == "/api/pdf-folder":
+                    result = app.set_pdf_folder(payload)
+                elif self.path == "/api/pdf-preview":
+                    result = app.pdf_preview(payload)
+                elif self.path == "/api/pdf-plan":
+                    result = app.save_pdf_plan(payload)
+                elif self.path == "/api/pdf-run":
+                    result = app.start_pdf_run(payload)
+                elif self.path == "/api/exam-run":
                     result = app.start_exam_run(payload)
                 elif self.path == "/api/manual-grade":
                     result = app.manual_grade(payload)
@@ -659,11 +803,12 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None) -> Loc
     return server
 
 
-def serve(root: Path, port=8765, demo_only=False, exam_output=None):
+def serve(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None):
     if type(port) is not int or not 1024 <= port <= 65535:
         raise HarnessError("Choose a local port from 1024 to 65535.")
     try:
-        server = make_server(root, port, demo_only, exam_output=exam_output)
+        server = (make_server(root, port, demo_only, exam_output=exam_output, pdf_folder=pdf_folder)
+                  if pdf_folder is not None else make_server(root, port, demo_only, exam_output=exam_output))
     except OSError as exc:
         if exc.errno != errno.EADDRINUSE:
             raise

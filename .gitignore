@@ -13,6 +13,7 @@ __pycache__/
 /eth_agent_harness/results/
 
 # Keep extractor data local; do not inspect these paths in agent workflows.
+/exams/
 /pdf_text_extractor/exams/
 /pdf_text_extractor/output/
 /pdf_text_extractor/outputs/

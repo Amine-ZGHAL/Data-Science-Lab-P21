@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from eth_harness.client import BASE_URL, Completion, SwissClient
 from eth_harness.ui_server import UIApp
+from test_request_limiter import auto_advance_limiter
 
 
 MODEL = "synthetic-model-for-payload-tests"
@@ -69,6 +70,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
         self.source.mkdir()
         (self.source / "invented-arithmetic.md").write_text(EXAM, encoding="utf-8")
         self.app = UIApp(self.root, exam_output=self.source)
+        self.app._request_limiter = auto_advance_limiter()
         self.exam_id = self.app.state()["exams"][0]["id"]
         self.client = SwissClient(BASE_URL, "synthetic-test-key", MODEL)
         env_guard = patch("eth_harness.__main__.load_env",

@@ -457,6 +457,16 @@ wheels = [
 name = "eth-agent-harness"
 version = "0.1.0"
 source = { editable = "eth_agent_harness" }
+dependencies = [
+    { name = "pillow" },
+    { name = "pypdfium2" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pillow", specifier = "==12.3.0" },
+    { name = "pypdfium2", specifier = "==5.14.0" },
+]
 
 [[package]]
 name = "filelock"

@@ -66,6 +66,8 @@ def parser():
     ui.add_argument("--demo-only", action="store_true", help="Allow only the offline synthetic demo; no live API calls")
     ui.add_argument("--extractor-output", type=Path,
                     help="Local Markdown output directory (default: sibling pdf_text_extractor/output)")
+    ui.add_argument("--pdf-folder", type=Path,
+                    help="Local PDF exam/solution folder (default: project-root exams/)")
     demo = sub.add_parser("demo", help="Offline synthetic fixture; no key, network or real model")
     demo.add_argument("--name", default="offline-demo")
     check = sub.add_parser("validate", help="Validate private inputs locally without showing content")
@@ -104,7 +106,11 @@ def dispatch(args, root=ROOT):
         if not 1024 <= args.port <= 65535:
             raise HarnessError("The local UI port must be 1024..65535.")
         from .ui_server import serve
-        serve(root, port=args.port, demo_only=args.demo_only, exam_output=args.extractor_output)
+        pdf_folder = args.pdf_folder
+        if pdf_folder is None and not args.demo_only:
+            pdf_folder = root.parent / "exams"
+        options = {"pdf_folder": pdf_folder} if pdf_folder is not None else {}
+        serve(root, port=args.port, demo_only=args.demo_only, exam_output=args.extractor_output, **options)
     elif args.command == "models":
         client = make_client(root, "solver", model="model-list-only")
         for name in client.list_models():

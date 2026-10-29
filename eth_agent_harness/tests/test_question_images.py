@@ -96,9 +96,11 @@ class QuestionImageTests(unittest.TestCase):
         assessment = assessment_store.get(saved["id"])
         self.assertEqual(assessment["cases"][0]["images"], [shared, specific])
         self.assertEqual(len(grader.calls), 6)
-        for index, (messages, budget) in enumerate(grader.calls):
+        for messages, budget in grader.calls:
             self.assertIsNone(budget)
-            self.assertEqual(image_urls(messages), [shared["data_url"], specific["data_url"]] if index < 3 else [shared["data_url"]])
+            matched = [case for case in plan["cases"] if json.dumps(case["question"]) in text_content(messages)]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(image_urls(messages), [image["data_url"] for image in matched[0]["images"]])
 
     def markdown(self):
         source = self.output / "invented.paddle.md"

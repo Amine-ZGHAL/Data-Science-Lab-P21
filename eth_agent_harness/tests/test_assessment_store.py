@@ -82,7 +82,7 @@ class AssessmentStoreTests(unittest.TestCase):
             self.assertEqual(record["cases"], build_cases(self.run, materials()))
 
         pipeline = FakePipeline(callback=checkpoint)
-        record = self.store.assess(self.run, materials(), pipeline)
+        record = self.store.assess(self.run, materials(), pipeline, concurrency=1)
         self.assertEqual(checks, [("running", 0), ("running", 1)])
         self.assertEqual(record["status"], "complete")
         self.assertEqual(record["summary"], {"completed": 2, "failed": 0, "total": 2,
@@ -123,7 +123,7 @@ class AssessmentStoreTests(unittest.TestCase):
                 return super().grade(case)
 
         with self.assertRaises(KeyboardInterrupt):
-            self.store.assess(self.run, materials(), Interrupted())
+            self.store.assess(self.run, materials(), Interrupted(), concurrency=1)
         parent = self.store.for_run(self.run)["assessments"][0]
         self.assertEqual(parent["status"], "running")
         pipeline = FakePipeline()
