@@ -99,7 +99,7 @@ FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-defau
 | `--solutions-pdf` | Optional, explicitly selected solution PDF. |
 | `--rubric-pdf` | Optional, explicitly selected rubric PDF. |
 | `--structured-output` | New bundle directory; defaults to `<Markdown parent>/<exam-id>`. |
-| `--structure-model` | Swiss AI model override; otherwise use `SWISSAI_SOLVER_MODEL`. |
+| `--structure-model` | Swiss AI model override; otherwise use `SWISSAI_STRUCTURING_MODEL`. |
 | `-h`, `--help` | Display usage and exit. |
 
 The GPU entry point always selects `gpu:0`; it has no `--device` argument and
@@ -127,7 +127,8 @@ FLAGS_allocator_strategy=naive_best_fit uv run --locked --no-env-file --no-defau
 ```
 
 Replace the paths and model ID; omit unavailable reference PDFs and the model
-override when using the configured `SWISSAI_SOLVER_MODEL`. The optional step
+override when using the configured `SWISSAI_STRUCTURING_MODEL`. This dedicated
+setting has no fallback to the solver model. The optional step
 uses the existing credential loader for `eth_agent_harness/.env`; no new
 environment key or dependency is needed. OCR stays local, while `--structure`
 explicitly sends extracted text through the client restricted to Swiss AI.

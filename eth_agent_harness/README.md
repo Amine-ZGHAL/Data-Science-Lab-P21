@@ -201,6 +201,16 @@ question links locally because automatic diagram association can be imperfect.
 
 ## Model assessment
 
+To add solution pages after solving, open **Solution PDF pages** on the saved run.
+Choose a PDF from the configured local exam folder, select the relevant pages for
+each problem using ranges or preview checkboxes, and press **Save solution pages**.
+All subparts in a problem share its selected pages. Saving is local and makes no
+model request. It preserves the solver run and any manual drafts. Then start a
+new assessment: only the grader receives the frozen solution-page images.
+Existing assessments and their retries retain their original materials. Attached
+pages are stored separately in ignored `results/solution_pages/`; deleting their
+run also deletes these snapshots, while the original PDFs stay untouched.
+
 On a saved run, choose a grader model and press **Grade exam**. Leaving its model
 field blank uses the local `SWISSAI_GRADER_MODEL` setting. Structured questions and
 available reference files fill the grading materials automatically. Each grader

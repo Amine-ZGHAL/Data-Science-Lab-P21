@@ -85,7 +85,7 @@ def _validate_text(text) -> None:
 def _validate_model(model) -> None:
     if model is not None and (not isinstance(model, str) or not model.strip()
                              or len(model) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in model)):
-        raise StructuringError("Choose a valid structuring model ID, or omit it to use the configured solver model.")
+        raise StructuringError("Choose a valid structuring model ID, or set SWISSAI_STRUCTURING_MODEL locally.")
 
 
 def _default_client(model):
@@ -99,7 +99,7 @@ def _default_client(model):
         raise StructuringError("Use the repository's shared uv environment to run structuring.") from None
     try:
         app_root = Path(__file__).resolve().parent.parent / "eth_agent_harness"
-        return make_client(app_root, "solver", model=model)
+        return make_client(app_root, "structuring", model=model)
     except (HarnessError, ClientError) as exc:
         # These two existing boundary exceptions contain sanitized diagnostics.
         raise StructuringError(str(exc)) from None
@@ -268,7 +268,7 @@ def add_structuring_arguments(parser) -> None:
     parser.add_argument("--solutions-pdf", type=Path, help="Optional explicitly selected official solution PDF")
     parser.add_argument("--rubric-pdf", type=Path, help="Optional explicitly selected official marking rubric PDF")
     parser.add_argument("--structured-output", type=Path, help="New bundle directory (default: beside Markdown, named by exam ID)")
-    parser.add_argument("--structure-model", help="Swiss AI model ID (default: configured solver model)")
+    parser.add_argument("--structure-model", help="Swiss AI model ID (default: SWISSAI_STRUCTURING_MODEL)")
 
 
 def validate_structuring_arguments(parser, args, markdown_output: Path):
@@ -295,7 +295,7 @@ def main(argv=None) -> int:
     parser.add_argument("--rubric-markdown", type=Path)
     parser.add_argument("--exam-id", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--model", help="Swiss AI model ID (default: configured solver model)")
+    parser.add_argument("--model", help="Swiss AI model ID (default: SWISSAI_STRUCTURING_MODEL)")
     args = parser.parse_args(argv)
     try:
         run_structuring(args.exam_markdown, args.output_dir, exam_id=args.exam_id,

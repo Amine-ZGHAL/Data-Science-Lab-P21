@@ -49,12 +49,69 @@ class ClientConfigurationTests(unittest.TestCase):
             with self.assertRaises(HarnessError):
                 make_client(Path("/synthetic-config-root"), "extractor")
 
+    def test_structuring_role_uses_its_own_model(self):
+        self.config.update({
+            "SWISSAI_STRUCTURING_MODEL": "invented-structuring-model",
+            "SWISSAI_EXTRACTOR_MODEL": "invented-vision-model",
+            "SWISSAI_GRADER_MODEL": "invented-grader-model",
+        })
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            client = make_client(Path("/synthetic-config-root"), "structuring")
+        self.assertEqual(client.model, "invented-structuring-model")
+
+    def test_structuring_requires_its_model_without_other_role_fallback(self):
+        self.config.update({"SWISSAI_EXTRACTOR_MODEL": "invented-vision-model",
+                            "SWISSAI_GRADER_MODEL": "invented-grader-model"})
+        for setting in (None, ""):
+            with self.subTest(setting=setting):
+                if setting is None:
+                    self.config.pop("SWISSAI_STRUCTURING_MODEL", None)
+                else:
+                    self.config["SWISSAI_STRUCTURING_MODEL"] = setting
+                with patch("eth_harness.__main__.load_env", return_value=self.config):
+                    with self.assertRaises(HarnessError) as raised:
+                        make_client(Path("/synthetic-config-root"), "structuring")
+                self.assertIn("SWISSAI_STRUCTURING_MODEL", str(raised.exception))
+
+    def test_structuring_explicit_model_overrides_configured_or_missing_model(self):
+        for configured in (None, "invented-default-structurer"):
+            with self.subTest(configured=configured):
+                if configured:
+                    self.config["SWISSAI_STRUCTURING_MODEL"] = configured
+                with patch("eth_harness.__main__.load_env", return_value=self.config):
+                    client = make_client(Path("/synthetic-config-root"), "structuring",
+                                         model="invented-selected-structurer")
+                self.assertEqual(client.model, "invented-selected-structurer")
+
+    def test_structuring_setting_does_not_change_existing_role_defaults(self):
+        self.config.update({
+            "SWISSAI_STRUCTURING_MODEL": "invented-structuring-model",
+            "SWISSAI_EXTRACTOR_MODEL": "invented-vision-model",
+            "SWISSAI_GRADER_MODEL": "invented-grader-model",
+        })
+        for role, expected in (("solver", "invented-model"),
+                               ("extractor", "invented-vision-model"),
+                               ("grader", "invented-grader-model")):
+            with self.subTest(role=role), patch("eth_harness.__main__.load_env", return_value=self.config):
+                client = make_client(Path("/synthetic-config-root"), role)
+                self.assertEqual(client.model, expected)
+
+    def test_structuring_model_is_allowed_in_file_and_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("SWISSAI_STRUCTURING_MODEL=invented-file-structurer\n")
+            with patch.dict("os.environ", {}, clear=True):
+                self.assertEqual(load_env(root)["SWISSAI_STRUCTURING_MODEL"], "invented-file-structurer")
+            with patch.dict("os.environ", {"SWISSAI_STRUCTURING_MODEL": "invented-env-structurer"}, clear=True):
+                self.assertEqual(load_env(root)["SWISSAI_STRUCTURING_MODEL"], "invented-env-structurer")
+
     def test_supplied_env_template_is_accepted_by_loader(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             root = Path(directory)
             shutil.copyfile(SOURCE / ".env.example", root / ".env")
             config = load_env(root)
         self.assertNotIn("SWISSAI_TIMEOUT_SECONDS", config)
+        self.assertIn("SWISSAI_STRUCTURING_MODEL", config)
 
     def test_legacy_timeouts_from_file_and_environment_are_ignored(self):
         with tempfile.TemporaryDirectory() as directory:

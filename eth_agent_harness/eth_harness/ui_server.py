@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from .client import ClientError, Completion
 from .assessment_store import AssessmentStore, validate_settings
 from .run_deletion import delete_runs, validate_run_ids
+from .run_solutions import RunSolutionStore
 from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
 from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
@@ -101,6 +102,7 @@ class UIApp:
         else:
             self.exam_store = ExamStore(self.root, output_dir=exam_output)
         self.assessment_store = AssessmentStore(self.exam_store.root)
+        self.run_solution_store = RunSolutionStore(self.exam_store.root)
 
     def _stage(self, job_id, stage):
         with self._lock:
@@ -194,6 +196,7 @@ class UIApp:
         """Operational metadata only; never reads catalog, results or credentials."""
         with self._lock:
             return {"demo_only": self.demo_only, "busy": bool(self._active), "can_delete_runs": True,
+                    "can_attach_solution_pages": True,
                     "active_job": next(iter(self._active), None),
                     "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
                     "max_active_jobs": MAX_ACTIVE_JOBS,
@@ -302,6 +305,26 @@ class UIApp:
     def exam_run_detail(self, identifier):
         return self.exam_store.run(identifier)
 
+    def run_solution_pages(self, identifier):
+        return self.run_solution_store.selection(self.exam_store.run(identifier))
+
+    def save_run_solution_pages(self, payload):
+        if self.demo_only:
+            raise HarnessError("Saving solution PDF pages is disabled in synthetic demo mode.")
+        if (not isinstance(payload, dict)
+                or set(payload) != {"run_id", "document_id", "assignments"}):
+            raise HarnessError("Select a saved run, a solution PDF and pages for its answers.")
+        with self._lock:
+            run = self.exam_store.run(payload["run_id"])
+            if run["id"] in self._deleted_runs:
+                raise HarnessError("This saved run was deleted. Refresh the history before attaching solutions.")
+            active = [self._jobs[identifier] for identifier in self._active]
+            if any(job.get("run_id") == run["id"] or job.get("source_run_id") == run["id"]
+                   for job in active):
+                raise HarnessError("Wait for this run's solving or grading to finish before changing its solution pages.")
+            return self.run_solution_store.save(run, self.pdf_library,
+                                                {key: payload[key] for key in ("document_id", "assignments")})
+
     def delete_exam_runs(self, payload):
         if not isinstance(payload, dict) or set(payload) != {"run_ids"}:
             raise HarnessError("Select the saved exam runs to delete.")
@@ -371,6 +394,7 @@ class UIApp:
         plan = prepare_grading(run, bundle) if bundle is not None else None
         materials = validate_materials(payload.get("materials", plan["materials"] if plan else None))
         cases = (build_structured_cases(run, materials, bundle["questions"]) if plan else build_cases(run, materials))
+        cases = self.run_solution_store.apply(run, cases)
         is_test = "test_answers" in payload
         if is_test:
             cases = apply_test_answers(cases, payload["test_answers"])
@@ -811,6 +835,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     self._send(200, app.exam_detail(path.removeprefix("/api/exams/")))
                 elif path.startswith("/api/exam-runs/"):
                     self._send(200, app.exam_run_detail(path.removeprefix("/api/exam-runs/")))
+                elif path.startswith("/api/run-solution-pages/"):
+                    self._send(200, app.run_solution_pages(path.removeprefix("/api/run-solution-pages/")))
                 elif path.startswith("/api/exam-assessments/"):
                     self._send(200, app.exam_assessments(path.removeprefix("/api/exam-assessments/")))
                 elif re.fullmatch(r"/api/jobs/[a-f0-9]{32}", path):
@@ -849,6 +875,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     result = app.pdf_preview(payload)
                 elif self.path == "/api/pdf-plan":
                     result = app.save_pdf_plan(payload)
+                elif self.path == "/api/run-solution-pages":
+                    result = app.save_run_solution_pages(payload)
                 elif self.path == "/api/pdf-run":
                     result = app.start_pdf_run(payload)
                 elif self.path == "/api/exam-run":

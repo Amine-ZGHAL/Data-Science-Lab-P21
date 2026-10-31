@@ -25,6 +25,8 @@ uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py path/t
 
 Add `--structure --exam-id mechanics_2025` for a Swiss AI step that separates
 questions and any supplied solutions or rubrics into JSON files.
+Set its separate `SWISSAI_STRUCTURING_MODEL` locally or pass `--structure-model`;
+structuring does not use the solver's model setting.
 See the [structuring guide](pdf_text_extractor/README.md#optional-structured-exam-bundle).
 The UI discovers Markdown files and `output/<bundle>/questions.json` automatically.
 
@@ -55,6 +57,11 @@ is never copied to every subpart. Reading details and warnings are saved with
 the assessment. Start a new assessment to use this on an older PDF run.
 
 Optionally preload that folder with `ui --pdf-folder /absolute/path/to/pdfs`.
+
+You can also add solutions after solving: open a saved run's **Solution PDF pages**,
+choose a PDF from the local exam folder, assign pages to each problem and save.
+Start a new assessment to use those pages. The solver is not rerun; existing
+assessments and their retries keep their original grading materials.
 
 Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
 run the baseline. Structured exams use the existing question inventory; Markdown

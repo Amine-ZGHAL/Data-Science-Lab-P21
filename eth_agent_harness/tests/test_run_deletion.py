@@ -91,6 +91,24 @@ class RunDeletionTests(unittest.TestCase):
         self.assertFalse(selected.exists())
         self.assertEqual({path: path.read_bytes() for path in keep}, before)
 
+    def test_selected_run_solution_pages_are_removed_with_its_history(self):
+        selected = self.save_run(1)
+        other = self.save_run(2)
+        area = self.root / "results" / "solution_pages"
+        area.mkdir()
+        attached = area / (run_id(1) + ".json")
+        attached.write_text('{"invented": "solution page snapshots"}')
+        keep = area / (run_id(2) + ".json")
+        keep.write_text('{"invented": "another run"}')
+
+        delete_runs(self.exams, self.assessments, [run_id(1)])
+
+        self.assertFalse(selected.exists())
+        self.assertFalse(attached.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(keep.exists())
+        self.assertEqual(list(area.glob(".deleting-*")), [])
+
     def test_missing_assessment_directory_is_allowed(self):
         path = self.save_run(1)
         self.assertFalse(self.assessments.area.exists())

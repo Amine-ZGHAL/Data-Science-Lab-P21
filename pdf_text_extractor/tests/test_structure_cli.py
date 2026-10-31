@@ -279,11 +279,21 @@ class StructureCLITests(unittest.TestCase):
                 redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(cli.main(self.args("--model", client.model)), 0)
         make.assert_called_once()
-        self.assertEqual(make.call_args.args[1], "solver")
+        self.assertEqual(make.call_args.args[1], "structuring")
         self.assertEqual(make.call_args.kwargs["model"], client.model)
         self.assertEqual(len(client.calls), 1)
         self.assertTrue((self.output / "manifest.json").is_file())
         self.assertNotIn(EXAM, stdout.getvalue() + stderr.getvalue())
+
+    def test_cli_without_override_selects_dedicated_structuring_role(self):
+        client = ScriptedStructurer([QUESTION_RESPONSE])
+        with patch("eth_harness.__main__.make_client", return_value=client) as make, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(self.args()), 0)
+        make.assert_called_once()
+        self.assertEqual(make.call_args.args[1], "structuring")
+        self.assertIsNone(make.call_args.kwargs["model"])
+        self.assertEqual(len(client.calls), 1)
 
     def test_cli_provider_failure_is_sanitized_and_returns_one(self):
         client = ScriptedStructurer([RuntimeError("SYNTHETIC-SECRET-PROVIDER-DETAIL")])

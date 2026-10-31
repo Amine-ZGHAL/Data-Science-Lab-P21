@@ -18,9 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 def make_client(root: Path, role: str, model: str | None = None, temperature=0.0, *, reasoning_effort=None):
     env = load_env(root)
     key = env.get("SWISSAI_API_KEY", "")
-    chosen = model or env.get("SWISSAI_" + role.upper() + "_MODEL", "")
+    model_setting = "SWISSAI_" + role.upper() + "_MODEL"
+    chosen = model or env.get(model_setting, "")
     if not key or "REPLACE" in key or not chosen or "REPLACE" in chosen:
-        raise HarnessError("Set the API key and the selected model locally in .env; never paste keys into chat.")
+        raise HarnessError(f"Set the API key and {model_setting} locally in .env, or select a model explicitly; never paste keys into chat.")
     # Keep the legacy env key readable without imposing its old timeout on live runs.
     return SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen,
                        temperature=temperature, timeout=None, connect_timeout=None,

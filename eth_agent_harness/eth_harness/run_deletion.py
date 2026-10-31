@@ -1,7 +1,7 @@
 """Remove chosen local run records and their assessments, without touching inputs.
 
 The UI owns the active-job guard. This module confines every operation to the
-two stores, validates the complete selection, and stages renames before commit.
+result stores, validates the complete selection, and stages renames before commit.
 """
 from __future__ import annotations
 
@@ -151,7 +151,8 @@ def _stage_and_remove(targets) -> bool:
 def delete_runs(exam_store, assessment_store, run_ids) -> dict:
     """Delete exactly the selected saved runs plus directly attached assessments.
 
-    Source documents, PDF plans, retry descendants, and other runs are untouched.
+    Saved solution-page attachments are removed with their run. Source documents,
+    PDF plans, retry descendants, and other runs are untouched.
     Solver records need not pass their content schema to be removed. Callers
     must hold their active-job lock until this operation has completed.
     """
@@ -161,6 +162,10 @@ def delete_runs(exam_store, assessment_store, run_ids) -> dict:
     for identifier in selected:
         path = runs_area / (identifier + ".json")
         targets.append((path, _regular_file(path)))
+        solution_path = runs_area.parent / "solution_pages" / (identifier + ".json")
+        _no_symlinks(solution_path)
+        if solution_path.exists():
+            targets.append((solution_path, _regular_file(solution_path)))
     assessments, damaged = _assessment_targets(assessments_area, set(selected))
     targets.extend(assessments)
     cleaned = _stage_and_remove(targets)

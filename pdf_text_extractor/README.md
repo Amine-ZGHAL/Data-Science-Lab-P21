@@ -138,7 +138,7 @@ and [pipeline reference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_
 | `--solutions-pdf` | Optional, explicitly selected solution PDF for the structuring step. |
 | `--rubric-pdf` | Optional, explicitly selected rubric PDF for the structuring step. |
 | `--structured-output` | New bundle directory; defaults to `<Markdown parent>/<exam-id>`. |
-| `--structure-model` | Swiss AI structuring model; otherwise use `SWISSAI_SOLVER_MODEL`. |
+| `--structure-model` | Swiss AI structuring model; otherwise use `SWISSAI_STRUCTURING_MODEL`. |
 | `-h`, `--help` | Show usage without opening a PDF or initializing models. |
 
 The default destination is `output/<PDF filename stem>.paddle.md` beside the
@@ -203,9 +203,10 @@ uv run --locked --no-env-file python pdf_text_extractor/structure_exam.py \
 
 Here too, the solution, rubric, and model arguments are optional. Both entry
 points use the existing Swiss AI credential loader and default to
-`SWISSAI_SOLVER_MODEL`; the explicit model flags override it. Configure credentials
-locally in `eth_agent_harness/.env`. There is no new environment setting or
-dependency. All commands use the repository's shared uv environment.
+`SWISSAI_STRUCTURING_MODEL`; the explicit model flags override it. Set this dedicated
+model locally in `eth_agent_harness/.env`; there is no fallback to the solver model.
+Choose a vision-capable structuring model when supplying diagrams. All commands
+use the repository's shared uv environment, with no additional dependency.
 
 **This optional step makes model requests.** It sends selected extracted text
 only through the existing client restricted to the Swiss AI endpoint. The
