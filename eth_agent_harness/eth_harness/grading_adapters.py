@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .grading_contracts import (MAX_CONTEXT_BYTES, MAX_ITEMS, bounded_text,
+from .grading_contracts import (MAX_ITEMS, bounded_text,
                                 validate_case, validate_materials, valid_question_id)
 from .storage import HarnessError
 
@@ -42,7 +42,7 @@ class StructuredAnswerAdapter:
                     or not valid_question_id(item["id"]) or item["id"] in seen
                     or not bounded_text(item["problem"], 80)
                     or not bounded_text(item["subproblem"], 80, empty=True)
-                    or not bounded_text(item["answer"])
+                    or not bounded_text(item["answer"], None)
                     or (item["selected_option"] is not None
                         and not bounded_text(item["selected_option"], 100))):
                 raise HarnessError("Invalid or duplicate structured answer.")
@@ -66,9 +66,8 @@ class ExamQuestionAdapter:
 
     def adapt(self, source: object, answer: dict, material: dict) -> dict:
         context = source.get("exam_markdown") if isinstance(source, dict) else None
-        if (not bounded_text(context, MAX_CONTEXT_BYTES)
-                or len(context.encode("utf-8")) > MAX_CONTEXT_BYTES):
-            raise HarnessError("The saved exam context is missing or too large.")
+        if not bounded_text(context):
+            raise HarnessError("The saved exam context is missing or invalid.")
         question = material["question"]
         if not question.strip():
             question = ("Assess only the question labelled " + answer["label"]

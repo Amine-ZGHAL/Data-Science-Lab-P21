@@ -6,6 +6,7 @@ running local application reads exam Markdown; development uses invented data.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -28,9 +29,10 @@ from .image_assets import (load_markdown_images, load_question_images, link_ques
                            validate_image_snapshots)
 
 
-MAX_EXAM_BYTES = 4 * 1024 * 1024
-MAX_RUN_BYTES = 128 * 1024 * 1024
-MAX_STRUCTURED_BYTES = 8 * 1024 * 1024
+# Extracted text, structured documents and saved output have no local byte ceiling.
+MAX_EXAM_BYTES = None
+MAX_RUN_BYTES = None
+MAX_STRUCTURED_BYTES = None
 MAX_ANSWERS = 500
 EXAM_ID = re.compile(r"exam_[0-9a-f]{32}\Z")
 RUN_ID = re.compile(r"run_[0-9a-f]{32}\Z")
@@ -86,16 +88,16 @@ def _no_symlinks(path: Path) -> None:
             raise HarnessError("Exam and result paths must not contain symlinks.")
 
 
-def _read_text(path: Path, limit: int) -> str:
+def _read_text(path: Path, limit: int | None) -> str:
     _no_symlinks(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
                 raise HarnessError("Local exam or result exceeds the file size limit.")
-            raw = stream.read(limit + 1)
-        if len(raw) > limit:
+            raw = stream.read() if limit is None else stream.read(limit + 1)
+        if limit is not None and len(raw) > limit:
             raise HarnessError("Local exam or result exceeds the file size limit.")
         return raw.decode("utf-8")
     except (OSError, UnicodeError):
@@ -135,7 +137,6 @@ def _validate_answers(answers, *, allow_empty=False) -> list[dict]:
                 or not _answer_id(item["id"]) or item["id"] in seen
                 or not _label(item["problem"]) or not _label(item["subproblem"], empty=True)
                 or not isinstance(item["answer"], str) or not item["answer"].strip()
-                or len(item["answer"]) > 100_000
                 or (item["selected_option"] is not None and
                     (not isinstance(item["selected_option"], str)
                      or not item["selected_option"].strip()
@@ -261,8 +262,16 @@ def _validate_question_execution(record: dict) -> None:
     if len(results) > len(inventory) or (results and preparation is None):
         raise HarnessError("Question results do not match the saved inventory.")
     answers = []
-    for item, question in zip(results, inventory):
+    indexed = {question["question_id"]: (index, question) for index, question in enumerate(inventory)}
+    previous_index = -1
+    for item in results:
         validate_request_record(item, fields=QUESTION_RESULT_FIELDS)
+        entry = indexed.get(item["question_id"]) if isinstance(item["question_id"], str) else None
+        if entry is None or entry[0] <= previous_index:
+            raise HarnessError("Question results need unique, known questions in their original order.")
+        if "parent_id" not in record and entry[0] != previous_index + 1:
+            raise HarnessError("Question results do not match the saved inventory.")
+        previous_index, question = entry
         if (item["api_calls"] != 1 or any(item[key] != question[key]
                 for key in ("question_id", "problem", "subproblem"))):
             raise HarnessError("A question result has different IDs or labels.")
@@ -284,9 +293,9 @@ def _validate_question_execution(record: dict) -> None:
             or record["usage"] != totals["usage"]):
         raise HarnessError("Question request totals do not match the saved run.")
     if record["status"] != "running":
-        if questions is not None and len(results) != len(inventory):
+        if questions is not None and len(results) != len(inventory) and "parent_id" not in record:
             raise HarnessError("The per-question run stopped before every question was attempted.")
-        expected = ("ok" if results and all(item["status"] == "ok" for item in results)
+        expected = ("ok" if results and len(results) == len(inventory) and all(item["status"] == "ok" for item in results)
                     else "truncated" if answers else "failed")
         if record["status"] != expected:
             raise HarnessError("The saved exam status does not match its question results.")
@@ -298,6 +307,21 @@ def _validate_record(record, run_id: str) -> None:
                 "raw_response", "answers", "usage", "latency_seconds", "grading", "grade_history"}
     if not isinstance(record, dict) or not required <= set(record) or record["id"] != run_id:
         raise HarnessError("Invalid saved run fields.")
+    if "parent_id" in record or "retried_part" in record:
+        parent, part = record.get("parent_id"), record.get("retried_part")
+        field = {"per_question": "question_id", "page_batches": "batch_id"}.get(record.get("execution_mode"))
+        if (not isinstance(parent, str) or RUN_ID.fullmatch(parent) is None or parent == run_id
+                or field is None or not isinstance(part, dict) or set(part) != {field}
+                or not isinstance(part[field], str) or not part[field]):
+            raise HarnessError("Invalid saved solver retry metadata.")
+        try:
+            identifiers = ([question["question_id"] for question in
+                            (record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", [])]
+                           if field == "question_id" else [batch["id"] for batch in record.get("pdf_batches", [])])
+        except (KeyError, TypeError, AttributeError):
+            raise HarnessError("The saved retry inventory is damaged.") from None
+        if part[field] not in identifiers:
+            raise HarnessError("The saved retry target is missing from the question inventory.")
     filename = record["exam_filename"]
     if (not isinstance(filename, str) or not filename.endswith(".md") or filename.startswith(".")
             or "/" in filename or "\x00" in filename
@@ -305,7 +329,8 @@ def _validate_record(record, run_id: str) -> None:
             or not isinstance(record["exam_title"], str)
             or not isinstance(record["exam_markdown"], str)
             or not record["exam_markdown"].strip()
-            or len(record["exam_markdown"].encode("utf-8")) > MAX_EXAM_BYTES
+            or (MAX_EXAM_BYTES is not None
+                and len(record["exam_markdown"].encode("utf-8")) > MAX_EXAM_BYTES)
             or record["exam_sha256"] != hashlib.sha256(record["exam_markdown"].encode("utf-8")).hexdigest()
             or not isinstance(record["created_at"], str) or not record["created_at"]
             or not isinstance(record["model"], str) or not record["model"].strip()
@@ -445,8 +470,6 @@ class ExamStore:
                    + "\n").encode("utf-8")
         except (ValueError, TypeError, UnicodeError):
             raise HarnessError("The exam run cannot be saved as valid JSON.") from None
-        if len(raw) > MAX_RUN_BYTES:
-            raise HarnessError("The exam run exceeds the local storage limit.")
         temporary = self.area / ("." + uuid.uuid4().hex + ".tmp")
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -551,7 +574,7 @@ class ExamStore:
                     image_error = str(exc)
             if not markdown.strip():
                 raise HarnessError("The extracted exam is empty.")
-            if len(markdown.encode("utf-8")) > MAX_EXAM_BYTES:
+            if MAX_EXAM_BYTES is not None and len(markdown.encode("utf-8")) > MAX_EXAM_BYTES:
                 raise HarnessError("The rendered exam exceeds the local text limit.")
             filename = _source_filename(path)
             title = _title(filename)
@@ -635,6 +658,89 @@ class ExamStore:
             from .pdf_runs import hydrate_pdf_run
             hydrate_pdf_run(record)
         return record
+
+    def retryable_run(self, run_id: str, *, question_id=None, batch_id=None) -> dict:
+        """Validate one failed/unattempted request using only the saved snapshot."""
+        if (question_id is None) == (batch_id is None):
+            raise HarnessError("Select exactly one failed question or PDF page group to retry.")
+        record = self.run(run_id)
+        mode = record.get("execution_mode")
+        if mode == "per_question" and question_id is not None:
+            inventory = record.get("structured_questions") or record.get("solver_questions")
+            if inventory is None:
+                raise HarnessError("Question preparation failed before an inventory was saved. Prepare the exam again before retrying individual questions.")
+            if not _answer_id(question_id) or question_id not in {item["question_id"] for item in inventory["questions"]}:
+                raise HarnessError("Select a question from this saved run.")
+            selected = next((item for item in record["question_results"] if item["question_id"] == question_id), None)
+        elif mode == "page_batches" and batch_id is not None:
+            from .pdf_runs import BATCH_ID
+            if (not isinstance(batch_id, str) or BATCH_ID.fullmatch(batch_id) is None
+                    or batch_id not in {item["id"] for item in record["pdf_batches"]}):
+                raise HarnessError("Select a page group from this saved run.")
+            selected = next((item for item in record["batch_results"] if item["batch_id"] == batch_id), None)
+        else:
+            raise HarnessError("Retry one part only for runs solved separately by question or PDF page group.")
+        if selected is not None and selected["status"] == "ok":
+            raise HarnessError("This part already finished successfully. Select a failed or unattempted part.")
+        return record
+
+    def retry_run(self, run_id: str, client, *, question_id=None, batch_id=None, progress=None) -> str:
+        """Create a child run, replacing exactly one request and preserving its parent."""
+        parent = self.retryable_run(run_id, question_id=question_id, batch_id=batch_id)
+        model = getattr(client, "model", None)
+        if not isinstance(model, str) or model != parent["model"]:
+            raise HarnessError("Retry this part with the original saved solver model.")
+        if getattr(client, "reasoning_effort", None) != parent.get("reasoning_effort"):
+            raise HarnessError("Retry this part with the original saved reasoning setting.")
+        record = deepcopy(parent)
+        record.update(id="run_" + uuid.uuid4().hex, parent_id=parent["id"],
+                      retried_part={"question_id": question_id} if question_id is not None else {"batch_id": batch_id},
+                      created_at=_now(), status="running", error=None, budget=None,
+                      grading={"revision": 0, "finalized": False, "items": [], "summary": _summary([], False)},
+                      grade_history=[])
+        reset_ids = ({question_id} if question_id is not None else
+                     {answer["id"] for item in parent["batch_results"] if item["batch_id"] == batch_id for answer in item["answers"]})
+        self._reset_retry_grades(record, previous_items=parent["grading"]["items"], reset_ids=reset_ids)
+        self._write(record)
+        if batch_id is not None:
+            from .pdf_runs import retry_page_group
+            return retry_page_group(self, record, client, batch_id=batch_id, progress=progress)
+        document = record.get("structured_questions") or record["solver_questions"]
+        question = next(item for item in document["questions"] if item["question_id"] == question_id)
+        if progress:
+            progress("Retrying only question " + question_id)
+        started = time.monotonic()
+        result = solve_question(client, question, shared_context=document["context"], budget=record["budget"],
+                                images=record.get("question_images", {}).get(question_id, []))
+        by_id = {item["question_id"]: item for item in record["question_results"]}
+        by_id[question_id] = result
+        record["question_results"] = [by_id[item["question_id"]] for item in document["questions"] if item["question_id"] in by_id]
+        record["answers"] = [item["answer"] for item in record["question_results"] if item["answer"] is not None]
+        self._reset_retry_grades(record, previous_items=parent["grading"]["items"], reset_ids={question_id})
+        record.update(request_totals(record["question_preparation"], record["question_results"]))
+        incomplete = len(document["questions"]) - sum(item["status"] == "ok" for item in record["question_results"])
+        record.update(status="ok" if not incomplete else "truncated" if record["answers"] else "failed",
+                      error=f"{incomplete} question(s) remain failed or unattempted. Other answers were preserved." if incomplete else None,
+                      latency_seconds=round(parent["latency_seconds"] + time.monotonic() - started, 4))
+        self._write(record)
+        if progress:
+            progress("Retried question saved; other questions were not requested")
+        return record["id"]
+
+    @staticmethod
+    def _reset_retry_grades(record: dict, *, previous_items=None, reset_ids=None) -> None:
+        previous = {item["id"]: item for item in (previous_items or [])}
+        reset = set(reset_ids or [])
+        items = []
+        for answer in record["answers"]:
+            old = previous.get(answer["id"])
+            compatible = old and (old["problem"], old["subproblem"]) == (answer["problem"], answer["subproblem"])
+            items.append(deepcopy(old) if compatible and answer["id"] not in reset else
+                         {"id": answer["id"], "problem": answer["problem"], "subproblem": answer["subproblem"],
+                          "points": None, "max_points": old["max_points"] if compatible else 1, "notes": ""})
+        answer_ids = {answer["id"] for answer in record["answers"]}
+        items.extend(deepcopy(item) for identifier, item in previous.items() if identifier not in answer_ids and identifier not in reset)
+        record["grading"].update(items=items, summary=_summary(items, False))
 
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
                  *, per_question: bool = False) -> str:

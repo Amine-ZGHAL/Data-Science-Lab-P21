@@ -54,8 +54,6 @@ def local_area(root: Path, name: str) -> Path:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    if path.stat().st_size > 32_000_000:
-        raise HarnessError("Dataset exceeds the 32 MB text limit.")
     records = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
@@ -90,8 +88,8 @@ def load_questions(path: Path, area: Path) -> list[dict]:
         if not valid_id(row["id"]) or row["id"] in seen:
             raise HarnessError("Question identifiers must be valid and unique.")
         seen.add(row["id"])
-        if not isinstance(row["question"], str) or not 1 <= len(row["question"].strip()) <= 100000:
-            raise HarnessError("Question text is missing or too long.")
+        if not isinstance(row["question"], str) or not row["question"].strip():
+            raise HarnessError("Question text is missing.")
         if row.get("split", "dev") not in {"dev", "test"}:
             raise HarnessError("Question split must be dev or test.")
         images = row.get("images", [])
@@ -169,8 +167,6 @@ def write_new(path: Path, value) -> None:
 
 
 def read_record(path: Path):
-    if path.stat().st_size > 64_000_000:
-        raise HarnessError("Result file is too large.")
     return strict_json(path.read_text(encoding="utf-8"))
 
 

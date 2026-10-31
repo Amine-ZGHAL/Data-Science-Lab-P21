@@ -144,14 +144,37 @@ class StructuredValidationTests(unittest.TestCase):
             with self.assertRaises(HarnessError):
                 validate_documents(questions(), rubric=document)
 
-    def test_combined_question_and_choices_stay_within_grading_limit(self):
+    def test_long_question_choices_and_warning_are_preserved(self):
         document = questions()
-        document["questions"][2]["question"] = "x" * 100000
-        with self.assertRaises(HarnessError):
-            validate_questions(document)
+        document["questions"][2]["question"] = "Invented question. " * 10000
+        document["questions"][2]["choices"][0]["text"] = "Invented choice. " * 1000
+        document["warnings"] = ["Invented warning. " * 200]
+        self.assertEqual(validate_questions(document), document)
+        self.assertIn(document["questions"][2]["question"], render_questions(document))
+        self.assertIn(document["questions"][2]["choices"][0]["text"], render_questions(document))
+
+    def test_long_structured_solution_and_rubric_are_preserved(self):
+        document = solutions()
+        document["solutions"][0]["solution"] = "Invented reference. " * 10000
+        criteria = rubric()
+        criteria["rubrics"][0]["criteria"][0]["description"] = "Invented criterion. " * 10000
+        bundle = validate_documents(questions(), document, criteria)
+        plan = prepare_grading(run(), bundle)
+        self.assertEqual(plan["cases"][0]["reference_solution"], document["solutions"][0]["solution"])
+        self.assertEqual(plan["cases"][0]["rubric"], criteria["rubrics"][0]["criteria"])
 
 
 class StructuredAdapterTests(unittest.TestCase):
+    def test_large_shared_context_can_be_rendered_and_graded(self):
+        document = questions()
+        document["context"] = "é" * (3 * 1024 * 1024)
+        rendered = render_questions(document)
+        self.assertGreater(len(rendered.encode("utf-8")), 4 * 1024 * 1024)
+        self.assertIn(document["context"], rendered)
+        plan = prepare_grading(run(), {"questions": document})
+        self.assertEqual(plan["cases"][0]["context"], document["context"] + "\n\n"
+                         + document["questions"][0]["context"])
+
     def test_question_renderer_keeps_canonical_labels_context_and_choices_only(self):
         document = questions()
         result = render_questions(document)

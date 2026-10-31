@@ -73,7 +73,7 @@ class GradingPipeline:
         case = validate_case(case)
         started = time.monotonic()
         mode = grading_mode(case)
-        if generated_reference is not None and (mode != "reference_free" or not bounded_text(generated_reference)):
+        if generated_reference is not None and (mode != "reference_free" or not bounded_text(generated_reference, None)):
             raise HarnessError("A resumed reference must be nonempty generated text for a reference-free case.")
         result = {"question_id": case["question_id"], "mode": mode, "status": "failed",
                   "points": None, "max_points": None, "scores": [], "verdict": "unassessable",
@@ -144,7 +144,7 @@ class MajorityGradingPipeline:
     def grade(self, case: dict, *, generated_reference: str | None = None) -> dict:
         case = validate_case(case)
         mode = grading_mode(case)
-        if generated_reference is not None and (mode != "reference_free" or not bounded_text(generated_reference)):
+        if generated_reference is not None and (mode != "reference_free" or not bounded_text(generated_reference, None)):
             raise HarnessError("A resumed reference must be nonempty generated text for a reference-free case.")
         reference = generated_reference if generated_reference is not None else case["reference_solution"]
         metadata = {"status": "not_needed", "reason": "The case supplies grading material.",

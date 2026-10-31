@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -15,8 +14,6 @@ import sys
 from diagram_assets import DiagramError, MAX_IMAGE_BYTES, no_symlinks, validate_png
 
 
-MAX_REQUEST_BYTES = 32 * 1024 * 1024
-MAX_MARKDOWN_BYTES = 8 * 1024 * 1024
 DEFAULT_EXAMS_DIR = Path(__file__).resolve().parent / "exams"
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 EXAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
@@ -135,9 +132,6 @@ def _messages(raw: bytes, number: int) -> list[dict]:
     ]
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": content}]
-    # Leave room for the model ID and the client's request settings.
-    if len(json.dumps({"messages": messages}, ensure_ascii=False).encode()) > MAX_REQUEST_BYTES - 4096:
-        raise ExtractionError("One PNG page exceeds the 32 MiB request limit. Use a smaller PNG.")
     return messages
 
 
@@ -164,8 +158,7 @@ def _markdown(completion, page_number: int) -> str:
     if not isinstance(text, str) or not text.strip() or "\x00" in text:
         raise ExtractionError("Extraction returned no usable Markdown.")
     try:
-        if len(text.encode("utf-8")) > MAX_MARKDOWN_BYTES:
-            raise ExtractionError("Extracted Markdown exceeds the 8 MiB output limit.")
+        text.encode("utf-8")
     except UnicodeError:
         raise ExtractionError("Extracted Markdown is not valid UTF-8 text.") from None
     text = text.strip()
@@ -237,9 +230,8 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
         if len(set(paths)) != len(paths):
             raise ExtractionError("Select each PNG page only once.")
         hashes = []
-        for number, path in enumerate(paths, 1):
+        for path in paths:
             raw = _read_page(path)
-            _messages(raw, number)  # Validate all inputs and request sizes before credentials.
             hashes.append(hashlib.sha256(raw).digest())
         client = (client_factory or _default_client)()
         parts = []
@@ -256,8 +248,6 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
                 raise ExtractionError("Extraction API request failed; provider details suppressed. No retry was attempted.") from None
             markdown = _markdown(completion, number)
             chunk = (("\n" if completed else "") + markdown).encode("utf-8")
-            if output_size + len(chunk) > MAX_MARKDOWN_BYTES:
-                raise ExtractionError("Combined Markdown exceeds the 8 MiB output limit. This page was not saved.")
             if fd is None:
                 _destination(output)
                 output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -110,7 +110,7 @@ def validate_voting_result(result: dict, case: dict) -> dict:
                 (not isinstance(voting["winner"], str) or voting["winner"] not in SUBSTANTIVE))
             or not isinstance(voting["ballots"], list)
             or len(voting["ballots"]) not in {0, 3}
-            or not bounded_text(result["reference_solution"], empty=True)
+            or not bounded_text(result["reference_solution"], None, empty=True)
             or type(result["reference_reused"]) is not bool):
         raise HarnessError("Invalid majority voting metadata.")
     if "concurrency" in voting and (type(voting["concurrency"]) is not int
@@ -121,7 +121,7 @@ def validate_voting_result(result: dict, case: dict) -> dict:
             or set(reference) - REFERENCE_FIELDS - {"error"}
             or not isinstance(reference["status"], str)
             or reference["status"] not in {"not_needed", "generated", "reused", "unassessable", "failed"}
-            or not bounded_text(reference["reason"], 10_000)
+            or not bounded_text(reference["reason"], None)
             or type(reference["api_calls"]) is not int or reference["api_calls"] not in {0, 1}
             or not finite_number(reference["latency_seconds"]) or reference["latency_seconds"] < 0
             or not isinstance(reference["usage"], dict)

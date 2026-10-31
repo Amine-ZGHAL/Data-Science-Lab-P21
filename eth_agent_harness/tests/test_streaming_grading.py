@@ -127,25 +127,30 @@ class StreamingGradingTests(unittest.TestCase):
 
     def test_solution_stop_validator_requires_complete_valid_assessment(self):
         valid = assessment()
+        valid.update(reason="Invented grading evidence. " * 1000,
+                     review_reason="Invented review detail. " * 1000)
         probes = [{"verdict": "incorrect"}, [], {**valid, "extra": True}]
         for field, value in [("verdict", "guess"), ("verdict", None), ("reason", ""),
-                             ("reason", "x" * 10001), ("reason", "bad\x00text"),
+                             ("reason", "bad\x00text"),
                              ("review_required", 0), ("review_reason", None),
-                             ("review_reason", "x" * 10001)]:
+                             ("review_reason", "bad\x00text")]:
             probes.append({**valid, field: value})
         probes.extend([{**valid, "review_required": True, "review_reason": ""},
                        {**valid, "verdict": "unassessable", "review_required": False}])
         client = StreamingClient(stream_response(valid, probes=probes))
         result = GradingPipeline(client).grade(case())
         self.assertEqual(result["verdict"], "incorrect")
+        self.assertEqual(result["reason"], valid["reason"])
+        self.assertEqual(result["review_reason"], valid["review_reason"])
         self.assertEqual(client.accepted_invalid, [])
 
     def test_reference_stop_validator_checks_meaningful_reference_and_flags(self):
         valid = reference()
+        valid.update(reference_solution="Invented independent solution. " * 5000,
+                     reason="Invented reference evidence. " * 1000)
         probes = [{"reference_solution": "five"}, [], {**valid, "extra": "unexpected"}]
         for field, value in [("assessable", 1), ("reference_solution", ""),
-                             ("reference_solution", "x" * 100001), ("reference_solution", "bad\x00text"),
-                             ("reason", ""), ("reason", "x" * 10001)]:
+                             ("reference_solution", "bad\x00text"), ("reason", "")]:
             probes.append({**valid, field: value})
         client = StreamingClient(stream_response(valid, probes=probes),
                                  *(stream_response(assessment()) for _ in range(3)))
@@ -153,20 +158,22 @@ class StreamingGradingTests(unittest.TestCase):
         self.assertEqual(client.accepted_invalid, [])
         self.assertEqual(result["verdict"], "incorrect")
         self.assertEqual(result["api_calls"], 4)
+        self.assertEqual(result["reference_solution"], valid["reference_solution"])
         self.assertNotIn("CANDIDATE_ONLY", json.dumps(client.calls[0]))
         self.assertEqual(set(json.loads(client.calls[0][0][1]["content"])), {"question", "context"})
 
     def test_rubric_stop_validator_checks_all_criteria_bounds_and_reasons(self):
         valid = rubric_response()
+        valid["scores"][0]["reason"] = "Invented rubric evidence. " * 1000
+        valid["review_reason"] = "Invented review detail. " * 1000
         probes = [{"scores": valid["scores"]}, [], {**valid, "extra": "unexpected"},
                   {**valid, "scores": valid["scores"][:1]},
                   {**valid, "scores": valid["scores"] * 2},
                   {**valid, "review_required": True, "review_reason": ""},
-                  {**valid, "review_required": 1},
-                  {**valid, "review_reason": "x" * 10001}]
+                  {**valid, "review_required": 1}]
         for field, value in [("criterion_id", "unknown"), ("points", -1), ("points", 3),
                              ("points", True), ("points", math.nan), ("points", math.inf),
-                             ("reason", ""), ("reason", "x" * 10001), ("reason", "bad\x00text")]:
+                             ("reason", ""), ("reason", "bad\x00text")]:
             invalid = deepcopy(valid)
             invalid["scores"][0][field] = value
             probes.append(invalid)
@@ -175,6 +182,8 @@ class StreamingGradingTests(unittest.TestCase):
                               case("rubric")["answer"], {"rubric": case("rubric")["rubric"]})
         self.assertEqual(result["points"], 0)
         self.assertEqual(result["max_points"], 3)
+        self.assertEqual(result["scores"][0]["reason"], valid["scores"][0]["reason"])
+        self.assertEqual(result["review_reason"], valid["review_reason"])
         self.assertEqual(client.accepted_invalid, [])
         self.assertEqual(client.complete_calls, 0)
 

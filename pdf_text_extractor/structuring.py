@@ -15,9 +15,6 @@ import time
 
 
 PROMPT_VERSION = "structuring-v2-images"
-MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
-MAX_OUTPUT_BYTES = 8 * 1024 * 1024
-MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_QUESTIONS = 500
 EXAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 QUESTION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.():-]{0,79}\Z")
@@ -117,8 +114,9 @@ def validate_exam_id(exam_id: object) -> str:
     return exam_id
 
 
-def _text(value, limit=100_000, *, empty=False, label=False):
-    if not isinstance(value, str) or len(value) > limit or (not empty and not value.strip()) or "\x00" in value:
+def _text(value, limit=None, *, empty=False, label=False):
+    if (not isinstance(value, str) or (limit is not None and len(value) > limit)
+            or (not empty and not value.strip()) or "\x00" in value):
         return False
     if label and any(ord(char) < 32 or ord(char) == 127 for char in value):
         return False
@@ -138,11 +136,9 @@ def _positive(value, maximum=None):
 
 
 def _document(text):
-    if not _text(text, MAX_DOCUMENT_BYTES):
+    if not _text(text):
         raise StructuringError("Source Markdown must be nonempty UTF-8 text without null bytes.")
     raw = text.encode("utf-8")
-    if len(raw) > MAX_DOCUMENT_BYTES:
-        raise StructuringError("Each source document must be at most 4 MiB.")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -154,8 +150,8 @@ def _encoded(value):
 
 
 def _object(text):
-    if not _text(text, MAX_OUTPUT_BYTES) or len(text.encode("utf-8")) > MAX_OUTPUT_BYTES:
-        raise StructuringError("Structuring response is missing or exceeds its size limit.")
+    if not _text(text):
+        raise StructuringError("Structuring response is missing or is not valid UTF-8 text.")
     text = text.strip()
     if text.startswith("```json\n") and text.endswith("\n```"):
         text = text[8:-4]
@@ -191,10 +187,6 @@ class _Requests:
     def complete(self, system, payload):
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": _encoded(payload).decode("utf-8")}]
-        # Match the real client's 32 MiB JSON request boundary; leave 4 KiB for
-        # model/settings metadata, never silently shorten source documents.
-        if len(_encoded({"messages": messages})) > MAX_REQUEST_BYTES - 4096:
-            raise StructuringError("Combined structuring request exceeds the API request size limit.")
         self.calls += 1
         try:
             completion = self.client.complete(messages, max_tokens=None)
@@ -212,7 +204,7 @@ class _Requests:
 
 
 def _warnings(items):
-    if not isinstance(items, list) or len(items) > 100 or any(not _text(item, 2000) for item in items):
+    if not isinstance(items, list) or len(items) > 100 or any(not _text(item) for item in items):
         raise StructuringError("Invalid structuring warnings.")
     return list(dict.fromkeys(items))
 
@@ -268,7 +260,7 @@ def _questions(response, markdown, image_inventory=None):
         for choice in item["choices"]:
             if (not isinstance(choice, dict) or set(choice) != {"label", "text"}
                     or not _text(choice["label"], 80, label=True) or "," in choice["label"]
-                    or choice["label"].strip() in labels or not _text(choice["text"], 10_000)):
+                    or choice["label"].strip() in labels or not _text(choice["text"])):
                 raise StructuringError("Invalid or duplicate multiple-choice option.")
             labels.add(choice["label"].strip())
             choices.append({"label": choice["label"].strip(), "text": choice["text"]})
@@ -323,7 +315,7 @@ def _references(response, questions, solutions_markdown, rubric_markdown):
         for criterion in item["criteria"]:
             if (not isinstance(criterion, dict) or set(criterion) != {"id", "description", "max_points"}
                     or not isinstance(criterion["id"], str) or not CRITERION_ID.fullmatch(criterion["id"])
-                    or criterion["id"] in ids or not _text(criterion["description"], 10_000)
+                    or criterion["id"] in ids or not _text(criterion["description"])
                     or not _positive(criterion["max_points"], 1000)):
                 raise StructuringError("A rubric criterion is invalid or lacks positive explicit marks.")
             ids.add(criterion["id"])
@@ -401,9 +393,6 @@ def structure_documents(client, exam_markdown: str, *, exam_id: str,
             solutions_doc = {**base, "solutions": solutions, "warnings": warnings}
         if rubrics:
             rubric_doc = {**base, "rubrics": rubrics, "warnings": warnings}
-    for document in (question_doc, solutions_doc, rubric_doc):
-        if document is not None and len(_encoded(document)) > MAX_OUTPUT_BYTES:
-            raise StructuringError("A structured document exceeds the output size limit.")
     return {"questions": question_doc, "solutions": solutions_doc, "rubric": rubric_doc,
             "metadata": {"prompt_version": PROMPT_VERSION, "model": model,
                          "usage": requests.usage, "api_calls": requests.calls,

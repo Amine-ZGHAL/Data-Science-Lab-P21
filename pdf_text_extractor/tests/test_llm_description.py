@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 import llm_description as describer
+from diagram_assets import Figure
 
 
 def completion(description="Synthetic figure.", *, finish="stop"):
@@ -24,7 +25,7 @@ class DescriptionTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.exam_id = "Exam_999"
         self.source = self.root / "Exam_999.paddle.md"
         self.sidecar = self.root / "Exam_999.paddle.images.json"
@@ -198,19 +199,34 @@ class DescriptionTests(unittest.TestCase):
         self.assertEqual(self.output.read_text(), "existing described export")
         self.factory.assert_not_called()
 
-    def test_request_and_source_size_checked_before_client(self):
-        for name, limit in (("MAX_SOURCE_BYTES", 1), ("MAX_REQUEST_BYTES", 4096)):
-            with patch.object(describer, name, limit), self.assertRaises(describer.DescriptionError):
-                self.run_description()
+    def test_markdown_source_larger_than_former_limit_is_read_completely(self):
+        markdown = "<!-- PDF page 1 -->\n" + "x" * (4 * 1024 * 1024 + 1)
+        self.source.write_text(markdown)
+        self.assertEqual(describer._read_markdown(self.source), markdown)
+        self.factory.assert_not_called()
+
+    def test_request_larger_than_former_limit_preserves_context(self):
+        markdown = self.markdown + "x" * (32 * 1024 * 1024 + 1)
+        figure = Figure(self.entries[0]["id"], self.entries[0]["source_page"], self.pngs[0])
+        target = describer.Target(figure, self.entries[0]["path"], ())
+        messages = describer._messages(markdown, target)
+        payload = json.loads(messages[1]["content"][1]["text"])
+        self.assertEqual(payload["exam_markdown"], markdown)
+        self.assertEqual(payload["target_image"]["id"], self.entries[0]["id"])
         self.factory.assert_not_called()
 
     def test_description_content_is_validated_without_requiring_metadata(self):
         for value in ("", None, "\x00", "<div>Triangle.</div>", "<!-- PDF page 3 -->",
-                      describer.FIGURE_PLACEHOLDER, "![image](remote.png)", "\ud800", "x" * 100_001):
+                      describer.FIGURE_PLACEHOLDER, "![image](remote.png)", "\ud800"):
             self.client.complete.side_effect = [completion(value)]
             with self.assertRaises(describer.DescriptionError):
                 self.run_description()
             self.assertFalse(self.output.exists())
+
+    def test_plain_and_wrapped_descriptions_exceeding_former_limit_are_accepted(self):
+        text = "x" * 100_001
+        self.assertEqual(describer._description(completion(text)), text)
+        self.assertEqual(describer._description(completion(json.dumps({"description": text}))), text)
 
     def test_optional_json_metadata_is_ignored_and_cannot_redirect_placement(self):
         wrapped = completion(json.dumps({"image_id": self.entries[2]["id"], "source_page": 999,
@@ -271,11 +287,15 @@ class DescriptionTests(unittest.TestCase):
         self.factory.assert_not_called()
         self.assertIn("no retained image crop", progress[0])
 
-    def test_output_growth_limit_publishes_nothing(self):
-        self.client.complete.side_effect = [completion("x" * 1000)]
-        with patch.object(describer, "MAX_MARKDOWN_BYTES", 1500), self.assertRaises(describer.DescriptionError):
-            self.run_description()
-        self.assertFalse(self.output.exists())
+    def test_combined_markdown_exceeding_former_limit_is_saved(self):
+        text = "x" * (4 * 1024 * 1024 + 1)
+        self.client.complete.side_effect = [completion(text), completion(), completion()]
+        actual = self.run_description()
+        self.assertGreater(len(actual.encode()), 8 * 1024 * 1024)
+        self.assertEqual(self.output.read_bytes(), actual.encode())
+        self.assertEqual(self.source.read_bytes(), self.markdown.encode())
+        for call in self.client.complete.call_args_list:
+            self.assertIsNone(call.kwargs["max_tokens"])
 
     def test_output_created_during_inference_is_not_overwritten(self):
         results = iter([completion(), completion(), None])

@@ -178,11 +178,11 @@ class ClientDiagnosticTests(unittest.TestCase):
         self.response.read.assert_not_called()
         self.assert_one_request()
 
-    def test_bounded_response_limit_has_a_separate_diagnostic(self):
-        self.headers["Content-Length"] = str(1 << 30)
+    def test_negative_declared_length_remains_an_invalid_header_diagnostic(self):
+        self.headers["Content-Length"] = "-1"
         with self.assertRaises(ClientError) as caught:
             self.complete()
-        self.assert_diagnostic(caught.exception, "response_too_large")
+        self.assert_diagnostic(caught.exception, "invalid_fields")
         self.response.read.assert_not_called()
         self.assert_one_request()
 

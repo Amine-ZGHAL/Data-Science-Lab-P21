@@ -24,11 +24,9 @@ from urllib.parse import urlsplit
 
 BASE_URL = "https://api.swissai.svc.cscs.ch/v1"
 API_HOST = "api.swissai.svc.cscs.ch"
-MAX_REQUEST_BYTES = 32 * 1024 * 1024
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MACOS_CA_FILE = "/etc/ssl/cert.pem"
-DEFAULT_CONNECT_TIMEOUT = 30
-DEFAULT_RESPONSE_TIMEOUT = 3600
+DEFAULT_CONNECT_TIMEOUT = None
+DEFAULT_RESPONSE_TIMEOUT = None
 
 
 class ClientError(ValueError):
@@ -208,9 +206,9 @@ class SwissClient:
         api_key: str,
         model: str,
         temperature: float = 0.0,
-        timeout: float = DEFAULT_RESPONSE_TIMEOUT,
+        timeout: float | None = DEFAULT_RESPONSE_TIMEOUT,
         *,
-        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        connect_timeout: float | None = DEFAULT_CONNECT_TIMEOUT,
         reasoning_effort: str | None = None,
     ) -> None:
         if (
@@ -252,10 +250,10 @@ class SwissClient:
             raise ClientError("Select a model ID returned by the model listing.", code="request_error")
         if not _finite_number(temperature) or not 0 <= temperature <= 2:
             raise ClientError("Temperature must be a finite number from 0 to 2.", code="request_error")
-        if not _finite_number(timeout) or not 0 < timeout <= 3600:
-            raise ClientError("Response timeout must be a finite number greater than 0 and at most 3600 seconds.", code="request_error")
-        if not _finite_number(connect_timeout) or not 0 < connect_timeout <= 120:
-            raise ClientError("Connection timeout must be a finite number greater than 0 and at most 120 seconds.", code="request_error")
+        if timeout is not None and (not _finite_number(timeout) or timeout <= 0):
+            raise ClientError("Response timeout must be a finite positive number or omitted.", code="request_error")
+        if connect_timeout is not None and (not _finite_number(connect_timeout) or connect_timeout <= 0):
+            raise ClientError("Connection timeout must be a finite positive number or omitted.", code="request_error")
         if reasoning_effort not in (None, "low", "high", "max"):
             raise ClientError("Reasoning effort must be low, high, max, or unspecified.", code="request_error")
         if reasoning_effort is not None and model.rsplit("/", 1)[-1].casefold() != "glm-5.3":
@@ -264,8 +262,8 @@ class SwissClient:
         self._api_key = api_key
         self.model = model
         self.temperature = float(temperature)
-        self.timeout = float(timeout)
-        self.connect_timeout = float(connect_timeout)
+        self.timeout = None if timeout is None else float(timeout)
+        self.connect_timeout = None if connect_timeout is None else float(connect_timeout)
         self.reasoning_effort = reasoning_effort
 
     def __repr__(self) -> str:
@@ -281,19 +279,17 @@ class SwissClient:
                 body = json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
             except (ValueError, TypeError, UnicodeError, OverflowError):
                 raise ClientError("Request must contain valid JSON data.", code="request_error") from None
-            if len(body) > MAX_REQUEST_BYTES:
-                raise ClientError("Request is too large; reduce question or image size.", code="request_error")
         connection = None
         response = None
-        response_timeout = min(self.timeout, DEFAULT_CONNECT_TIMEOUT) if method == "GET" and path == "models" else self.timeout
+        response_timeout = self.timeout
         timeout_limit = self.connect_timeout
         timeout_phase = "establishing HTTPS"
         try:
             connection = http.client.HTTPSConnection(
                 API_HOST, port=443, timeout=self.connect_timeout, context=verified_ssl_context()
             )
-            # Complete DNS/TCP/TLS setup before sending credentials. The longer
-            # inference limit applies only to the connected socket's I/O waits.
+            # Complete DNS/TCP/TLS setup before sending credentials. None keeps
+            # the socket unbounded; explicit timeouts remain caller controlled.
             connection.connect()
             connection.sock.settimeout(response_timeout)
             timeout_limit = response_timeout
@@ -318,12 +314,9 @@ class SwissClient:
                 raise ClientError(f"API request failed (HTTP {response.status}); no retry was attempted.", code="rate_limit" if response.status == 429 else "http_error", http_status=response.status)
             declared_length = response.getheader("Content-Length")
             if declared_length is not None:
-                try:
-                    length = int(declared_length)
-                except (ValueError, TypeError):
-                    raise ClientError("API returned invalid response headers.", code="invalid_fields") from None
-                if not 0 <= length <= MAX_RESPONSE_BYTES:
-                    raise ClientError("API response exceeds the size limit.", code="response_too_large")
+                if (not isinstance(declared_length, str) or not declared_length.isascii()
+                        or not declared_length.isdecimal()):
+                    raise ClientError("API returned invalid response headers.", code="invalid_fields")
             yield response
         except ClientError:
             raise
@@ -336,8 +329,9 @@ class SwissClient:
             raise ClientError("Cannot resolve the Swiss AI API hostname. Check internet access and DNS. "
                               "No retry was attempted.", code="connection_error") from None
         except TimeoutError:
-            raise ClientError(f"The Swiss AI request timed out while {timeout_phase} "
-                              f"({timeout_limit:g}-second socket limit). No retry was attempted.", code="timeout") from None
+            limit_detail = "" if timeout_limit is None else f" ({timeout_limit:g}-second socket limit)"
+            raise ClientError(f"The Swiss AI request timed out while {timeout_phase}"
+                              f"{limit_detail}. No retry was attempted.", code="timeout") from None
         except (OSError, http.client.HTTPException, ValueError, UnicodeError):
             raise ClientError("API connection failed; no retry was attempted.", code="connection_error") from None
         finally:
@@ -350,9 +344,7 @@ class SwissClient:
                         pass
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         with self._response(method, path, payload) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise ClientError("API response exceeds the size limit.", code="response_too_large")
+            raw = response.read()
         try:
             data = json.loads(raw, parse_constant=_reject_constant)
         except (ValueError, UnicodeError, RecursionError):
@@ -580,15 +572,11 @@ class SwissClient:
 
     @staticmethod
     def _stream_events(response):
-        """Read bounded UTF-8 SSE events, including comments and multiline data."""
-        total = 0
+        """Read UTF-8 SSE events, including comments and multiline data."""
         data: list[str] = []
         event_type = ""
         while True:
-            line = response.readline(MAX_RESPONSE_BYTES - total + 1)
-            total += len(line)
-            if total > MAX_RESPONSE_BYTES:
-                raise ClientError("API response exceeds the size limit.", code="response_too_large")
+            line = response.readline()
             if not line:
                 return
             try:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 
@@ -11,9 +10,10 @@ from .storage import HarnessError, finite_number, valid_id
 
 
 MAX_ITEMS = 500
-MAX_TEXT = 100_000
-MAX_CONTEXT_BYTES = 4 * 1024 * 1024
-MAX_MATERIAL_BYTES = 4 * 1024 * 1024
+# Retain these names for callers importing older contracts; free-form text is uncapped.
+MAX_TEXT = None
+MAX_CONTEXT_BYTES = None
+MAX_MATERIAL_BYTES = None
 QUESTION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.():-]{0,79}\Z")
 CASE_FIELDS = {"question_id", "question", "context", "answer", "rubric", "reference_solution"}
 MATERIAL_FIELDS = {"answer_id", "question", "rubric", "reference_solution"}
@@ -28,8 +28,9 @@ def valid_question_id(value: object) -> bool:
     return isinstance(value, str) and QUESTION_ID.fullmatch(value) is not None
 
 
-def bounded_text(value: object, limit: int = MAX_TEXT, *, empty: bool = False) -> bool:
-    if not isinstance(value, str) or len(value) > limit or (not empty and not value.strip()):
+def bounded_text(value: object, limit: int | None = MAX_TEXT, *, empty: bool = False) -> bool:
+    if (not isinstance(value, str) or (limit is not None and len(value) > limit)
+            or (not empty and not value.strip())):
         return False
     try:
         value.encode("utf-8")
@@ -47,7 +48,7 @@ def validate_rubric(rubric: object) -> list[dict]:
         if (not isinstance(criterion, dict)
                 or set(criterion) != {"id", "description", "max_points"}
                 or not valid_id(criterion["id"]) or criterion["id"] in seen
-                or not bounded_text(criterion["description"], 10_000)
+                or not bounded_text(criterion["description"], None)
                 or not finite_number(criterion["max_points"])
                 or not 0 < criterion["max_points"] <= 1000):
             raise HarnessError("Invalid or duplicate rubric criterion.")
@@ -65,14 +66,12 @@ def validate_materials(items: object) -> list[dict]:
         if (not isinstance(item, dict) or set(item) != MATERIAL_FIELDS
                 or not valid_question_id(item["answer_id"]) or item["answer_id"] in seen
                 or not bounded_text(item["question"], empty=True)
-                or not bounded_text(item["reference_solution"], empty=True)):
+                or not bounded_text(item["reference_solution"], None, empty=True)):
             raise HarnessError("Invalid or duplicate grading material.")
         seen.add(item["answer_id"])
         normalized.append({"answer_id": item["answer_id"], "question": item["question"],
                            "rubric": validate_rubric(item["rubric"]),
                            "reference_solution": item["reference_solution"]})
-    if len(json.dumps(normalized, ensure_ascii=False).encode("utf-8")) > MAX_MATERIAL_BYTES:
-        raise HarnessError("Grading materials exceed the local size limit.")
     return normalized
 
 
@@ -86,13 +85,12 @@ def validate_case(case: object) -> dict:
             or set(case) - CASE_FIELDS - {"images", "reference_images"}
             or not valid_question_id(case["question_id"])
             or not bounded_text(case["question"])
-            or not bounded_text(case["context"], MAX_CONTEXT_BYTES, empty=True)
-            or len(case["context"].encode("utf-8")) > MAX_CONTEXT_BYTES
-            or not bounded_text(case["reference_solution"], empty=True)):
+            or not bounded_text(case["context"], empty=True)
+            or not bounded_text(case["reference_solution"], None, empty=True)):
         raise HarnessError("Invalid normalized grading case.")
     answer = case["answer"]
     if (not isinstance(answer, dict) or set(answer) != {"text", "selected_option"}
-            or not bounded_text(answer["text"])
+            or not bounded_text(answer["text"], None)
             or (answer["selected_option"] is not None
                 and not bounded_text(answer["selected_option"], 100))):
         raise HarnessError("Invalid normalized candidate answer.")
@@ -140,9 +138,9 @@ def validate_result(result: object, case: object) -> dict:
             or not isinstance(result["verdict"], str)
             or result["verdict"] not in {"correct", "partially_correct", "incorrect", "unassessable"}
             or result["review_required"] is not True
-            or not bounded_text(result["reason"], 10_000)
-            or not bounded_text(result["review_reason"], 20_000)
-            or not bounded_text(result["reference_solution"], empty=True)
+            or not bounded_text(result["reason"], None)
+            or not bounded_text(result["review_reason"], None)
+            or not bounded_text(result["reference_solution"], None, empty=True)
             or type(result["reference_reused"]) is not bool
             or type(result["api_calls"]) is not int
             or not 0 <= result["api_calls"] <= (2 if mode == "reference_free" and not result["reference_reused"] else 1)
@@ -179,7 +177,7 @@ def validate_result(result: object, case: object) -> dict:
                         or not isinstance(item["criterion_id"], str) or item["criterion_id"] not in limits
                         or item["criterion_id"] in scores
                         or not finite_number(item["points"]) or not 0 <= item["points"] <= limits[item["criterion_id"]]
-                        or not bounded_text(item["reason"], 10_000)):
+                        or not bounded_text(item["reason"], None)):
                     raise HarnessError("Invalid grading criterion result.")
                 scores[item["criterion_id"]] = item
             if (set(scores) != set(limits) or not finite_number(result["points"])

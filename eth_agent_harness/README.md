@@ -9,7 +9,10 @@ model score, with optional human review kept separate.
 Solver and grader requests omit `max_tokens` by default. The service selects its
 default allowance and still enforces its output and context limits; omitting
 the field does not mean unlimited generation. There are no token-budget controls
-in the UI. Timeouts are configured separately.
+in the UI. Model requests and model listing have no local socket timeout or
+response-size cap. The provider can still close or reject a request.
+Extracted questions, choices, context, solutions and rubric text have no local
+length cap. Extractor documents and grading materials are read without byte caps.
 
 **Harness: placeholder. Comparison: placeholder.** The earlier harness prototype
 is retained for later work and reading historical results, but new harness and
@@ -111,8 +114,13 @@ IDs are assigned locally. Shared instruction pages may occur in several groups.
 Repeated problem/subpart labels across groups are flagged rather than counted
 twice. A failure preserves completed answers and does not stop the other groups; requests
 are not automatically retried and have no app-set output-token ceiling.
-Each request keeps the same timeout as before; parallelism does not shorten
-an individual model response or bypass provider limits.
+Failed requests have a **Retry this page group** button. It sends only that group's
+saved question pages with the original model and reasoning setting; solution
+pages remain grading-only. Completed groups are copied into a new run, with the
+original run kept in history. Manual marks on unchanged answers are preserved;
+marks for replaced answers are cleared. No PDF rendering or extraction repeats.
+Requests have no local socket timeout or response-size cap; parallelism does not
+shorten an individual model response or bypass provider limits.
 
 Solution pages are rendered and saved separately, and **never enter solver
 requests**. Select a vision-capable grader to assess each subpart against its
@@ -269,13 +277,21 @@ question inventory has per-answer assessments only, with no model exam percentag
 
 History records the model, prompt version, frozen input and per-part
 results separately from solver runs and manual grades. A failed assessment has
-no score. **Retry failed / unfinished** creates a new history entry and reuses
+no score. **Retry this grade** repeats only that answer's assessment, reusing its
+saved question, materials and printed-point reading. Other successful and failed
+grades stay unchanged in the new history entry. The three votes for the selected
+answer run afresh; no other answer is sent to the grader.
+**Retry failed / unfinished** creates a new history entry and reuses
 successful results; an already generated reference is reused if only its
 comparison failed. A retried majority assessment collects three fresh votes
 for each failed or unfinished answer. Historical single-call assessments keep
 their original method on retry. No automatic retries occur. Saved progress can be retried
 after a server interruption. The provisional model score and any human-reviewed
 score remain separate.
+For runs solved one question at a time, **Retry this question** uses only the
+saved target question, context and diagrams. It creates a new solver run while
+preserving the other answers and their manual marks. Original runs and their
+assessments remain in history; old whole-exam requests cannot be retried by part.
 New UI runs and retries record `budget: null`; older records retain their original
 budgets. Retrying an older assessment removes its cap for newly requested parts
 while keeping the parent record and completed results unchanged.
@@ -315,15 +331,13 @@ Code boundaries are deliberately small:
 - `ui_server.py` and `web/`: local actions and display. The offline demo disables
   live assessment; tests use invented cases and fake model responses.
 
-Model requests wait up to 3600 seconds (one hour) of socket inactivity for
-a response by default. Connection establishment and model listing have separate
-30-second limits. An existing `SWISSAI_TIMEOUT_SECONDS` setting in `.env` overrides
-the default; set it to `3600` locally for one hour, then restart the UI server.
-Accepted values are greater than 0 and at most 3600 seconds; when omitted, the
-default is 3600 seconds.
-Timeouts distinguish a connection failure from waiting for an answer. Requests
-are never automatically retried; a timeout does not prove the provider stopped
-processing the exam.
+Model requests and model listing have no application socket timeout or response-size
+cap, including streaming responses. An existing `SWISSAI_TIMEOUT_SECONDS` entry
+is accepted for compatibility but ignored, so no private configuration edits are
+needed. Restart the UI server after updating the application. Swiss AI, its proxy
+and the operating system can still end a connection or enforce their own limits.
+Requests are never automatically retried; a disconnected request does not prove
+the provider stopped processing the exam.
 
 For GLM-5.3, Run settings also offers explicit `low`, `high` or `max` reasoning
 effort. Provider default omits that parameter and preserves the existing

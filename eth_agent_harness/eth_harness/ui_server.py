@@ -30,7 +30,6 @@ from .solver import HARNESS_PLACEHOLDER_MESSAGE
 from .storage import (HarnessError, confined, load_answers, load_questions, local_area,
                       read_jsonl, read_record, strict_json, valid_id, write_new)
 
-MAX_BODY = 24 * 1024 * 1024
 MAX_ACTIVE_JOBS = 4
 WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
              "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -111,10 +110,22 @@ class UIApp:
         on_start = (lambda: self._stage(job_id, "Waiting for model response")) if job_id else None
         return RateLimitedClient(client, self._request_limiter, on_wait=on_wait, on_start=on_start)
 
-    def _start(self, worker, *, kind="legacy", exam_id=None, run_id=None, model=None):
+    def _start(self, worker, *, kind="legacy", exam_id=None, run_id=None, model=None,
+               source_run_id=None, retry_part=None, assessment_id=None, source_running=False):
         with self._lock:
             if len(self._active) >= MAX_ACTIVE_JOBS:
                 raise HarnessError("Four experiments are already running. Wait for one to finish before starting another.")
+            active = [self._jobs[identifier] for identifier in self._active]
+            if source_run_id is not None:
+                if any(job.get("source_run_id") == source_run_id and job.get("retry_part") == retry_part
+                       for job in active):
+                    raise HarnessError("This part already has a retry in progress.")
+                if source_running and any(job.get("exam_id") == exam_id and job.get("kind") in {"exam", "pdf", "demo"}
+                                          for job in active):
+                    raise HarnessError("Wait for the current solver run to finish before retrying its parts.")
+            if assessment_id is not None and any(job.get("kind") == "assessment" and job.get("run_id") == run_id
+                                                 for job in active):
+                raise HarnessError("Wait for the current assessment of this run to finish before retrying a grade.")
             # Keep only a bounded amount of job metadata; saved runs live on disk.
             if len(self._jobs) >= 50:
                 finished = next((identifier for identifier, job in self._jobs.items()
@@ -124,6 +135,10 @@ class UIApp:
             job_id = secrets.token_hex(16)
             self._jobs[job_id] = {"id": job_id, "kind": kind, "exam_id": exam_id, "model": model,
                                   "status": "running", "stage": "Preparing experiment", "run_id": run_id}
+            for key, value in (("source_run_id", source_run_id), ("retry_part", retry_part),
+                               ("assessment_id", assessment_id)):
+                if value is not None:
+                    self._jobs[job_id][key] = value
             self._active[job_id] = None
 
         def perform():
@@ -219,7 +234,7 @@ class UIApp:
         plan, warnings = None, []
         if path.exists():
             try:
-                saved = strict_json(_read_text(path, 1024 * 1024))
+                saved = strict_json(_read_text(path, None))
                 plan = validate_plan(saved["plan"])
                 if plan["document_id"] != identifier:
                     raise HarnessError("Saved PDF page groups belong to another document.")
@@ -361,23 +376,55 @@ class UIApp:
     def retry_exam_assessment(self, payload):
         if self.demo_only:
             raise HarnessError("Live assessment is disabled in the synthetic demo.")
-        if not isinstance(payload, dict) or set(payload) != {"assessment_id"}:
+        if (not isinstance(payload, dict) or "assessment_id" not in payload
+                or set(payload) - {"assessment_id", "question_id"}):
             raise HarnessError("Select one saved assessment to retry.")
-        parent = self.assessment_store.retryable(payload["assessment_id"])
+        options = {"question_id": payload["question_id"]} if "question_id" in payload else {}
+        if "question_id" in payload and not isinstance(payload["question_id"], str):
+            raise HarnessError("Select one failed answer to grade again.")
+        parent = self.assessment_store.retryable(payload["assessment_id"], **options)
         # Confirm its solver snapshot remains available for the results screen.
         self.exam_store.run(parent["run_id"])
 
         def worker(job_id):
             from .__main__ import make_client
-            self._stage(job_id, "Preparing failed or unfinished answers for retry")
+            self._stage(job_id, "Retrying only grade " + options["question_id"] if options
+                        else "Preparing failed or unfinished answers for retry")
             client = self._limited_client(make_client(self.root, "grader", model=parent["model"]), job_id)
             pipeline_class = MajorityGradingPipeline if parent["prompt_version"] == MAJORITY_PROMPT_VERSION else GradingPipeline
             pipeline = pipeline_class(client)
             self.assessment_store.retry(parent["id"], pipeline,
-                                       progress=lambda stage: self._stage(job_id, stage))
+                                       progress=lambda stage: self._stage(job_id, stage), **options)
             return parent["run_id"]
 
-        return self._start(worker, kind="assessment", exam_id=parent["exam_id"], run_id=parent["run_id"], model=parent["model"])
+        return self._start(worker, kind="assessment", exam_id=parent["exam_id"], run_id=parent["run_id"],
+                           model=parent["model"], assessment_id=parent["id"], retry_part=options or None)
+
+    def retry_exam_run(self, payload):
+        if self.demo_only:
+            raise HarnessError("Live solver retries are disabled in the synthetic demo.")
+        if (not isinstance(payload, dict)
+                or set(payload) not in ({"run_id", "question_id"}, {"run_id", "batch_id"})):
+            raise HarnessError("Select one saved run and one failed question or page group to retry.")
+        field = "question_id" if "question_id" in payload else "batch_id"
+        if not isinstance(payload[field], str):
+            raise HarnessError("Select one failed question or page group to retry.")
+        part = {field: payload[field]}
+        parent = self.exam_store.retryable_run(payload["run_id"], **part)
+
+        def worker(job_id):
+            from .__main__ import make_client
+            self._stage(job_id, "Preparing the saved question for retry" if field == "question_id"
+                        else "Preparing the saved page group for retry")
+            options = {"reasoning_effort": parent["reasoning_effort"]} if parent.get("reasoning_effort") else {}
+            client = self._limited_client(make_client(self.root, "solver", model=parent["model"], **options), job_id)
+            identifier = self.exam_store.retry_run(parent["id"], client,
+                                                  progress=lambda stage: self._stage(job_id, stage), **part)
+            return {"run_id": identifier, "exam_id": parent["exam_id"]}
+
+        return self._start(worker, kind="pdf" if field == "batch_id" else "exam", exam_id=parent["exam_id"],
+                           run_id=parent["id"], model=parent["model"], source_run_id=parent["id"],
+                           retry_part=part, source_running=parent["status"] == "running")
 
     def start_exam_run(self, payload):
         if self.demo_only:
@@ -544,8 +591,8 @@ class UIApp:
             raise HarnessError("Run requests may contain questions and settings only, never reference answers or rubrics.")
         question, mode, model = (payload[k] for k in ("question", "mode", "model"))
         budget = payload.get("budget")
-        if not isinstance(question, str) or not 1 <= len(question.strip()) <= 100000:
-            raise HarnessError("Enter a question of up to 100,000 characters.")
+        if not isinstance(question, str) or not question.strip():
+            raise HarnessError("Enter a nonempty question.")
         if mode != "baseline":
             raise HarnessError(HARNESS_PLACEHOLDER_MESSAGE)
         if not isinstance(model, str) or len(model) > 512:
@@ -758,8 +805,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     length = int(self.headers.get("Content-Length", ""))
                 except ValueError:
                     raise HarnessError("Invalid request length.") from None
-                if not 0 < length <= MAX_BODY:
-                    raise HarnessError("Request exceeds 24 MB. Use fewer or smaller figures.")
+                if length <= 0:
+                    raise HarnessError("Invalid request length.")
                 data = self.rfile.read(length)
                 if len(data) != length:
                     raise HarnessError("Incomplete request.")
@@ -774,6 +821,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     result = app.start_pdf_run(payload)
                 elif self.path == "/api/exam-run":
                     result = app.start_exam_run(payload)
+                elif self.path == "/api/exam-run-retry":
+                    result = app.retry_exam_run(payload)
                 elif self.path == "/api/manual-grade":
                     result = app.manual_grade(payload)
                 elif self.path == "/api/exam-assess":

@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from eth_harness.assessment_store import AssessmentStore, _inflate_images, _pack_images
 from eth_harness.storage import HarnessError
@@ -79,17 +78,13 @@ class AssessmentImageStorageTests(unittest.TestCase):
         record, _ = self.assess()
         self.assertEqual(self.store.get(record["id"])["input_sha256"], record["input_sha256"])
 
-    def test_disk_size_limit_is_applied_after_deduplication(self):
+    def test_deduplicated_snapshots_round_trip_without_a_disk_size_ceiling(self):
         record, _ = self.assess(10)
         packed_size = len((json.dumps(_pack_images(record), ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode())
         inline_size = len((json.dumps(record, ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode())
         self.assertGreater(inline_size, packed_size)
-        with patch("eth_harness.assessment_store.MAX_RECORD_BYTES", packed_size):
-            self.store._write(record)
-            self.assertEqual(self.store.get(record["id"]), record)
-        with patch("eth_harness.assessment_store.MAX_RECORD_BYTES", 2):
-            with self.assertRaises(HarnessError):
-                self.store._write(record)
+        self.store._write(record)
+        self.assertEqual(self.store.get(record["id"]), record)
 
     def test_helpers_do_not_mutate_records_or_shared_snapshot_objects(self):
         record, _ = self.assess()

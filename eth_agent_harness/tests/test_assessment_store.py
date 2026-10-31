@@ -191,12 +191,13 @@ class AssessmentStoreTests(unittest.TestCase):
         self.assertFalse(pipeline.calls)
         self.assertFalse(list(outside.iterdir()))
 
-    def test_oversized_snapshot_rejected_before_calls(self):
+    def test_saved_assessment_has_no_application_byte_ceiling(self):
         pipeline = FakePipeline()
-        with patch("eth_harness.assessment_store.MAX_RECORD_BYTES", 1):
-            with self.assertRaises(HarnessError):
-                self.store.assess(self.run, materials(), pipeline)
-        self.assertFalse(pipeline.calls)
+        record = self.store.assess(self.run, materials(), pipeline)
+        self.assertEqual(len(pipeline.calls), 2)
+        with patch("eth_harness.exams.os.fstat", return_value=type("LargeRegularFile", (), {
+                "st_mode": 0o100600, "st_size": 129 * 1024 * 1024})()):
+            self.assertEqual(self.store.get(record["id"]), record)
 
 
 if __name__ == "__main__":

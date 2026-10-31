@@ -208,7 +208,7 @@ class StreamingClientTests(unittest.TestCase):
                 self.assertNotIn("private", repr(caught.exception))
                 self.assert_closed_once()
 
-    def test_requires_sse_content_type_and_bounds_entire_response_and_lines(self):
+    def test_requires_sse_content_type(self):
         for mime in (None, "application/json", "text/plain", "text/event-stream-bad"):
             with self.subTest(mime=mime):
                 self.factory.reset_mock()
@@ -217,14 +217,27 @@ class StreamingClientTests(unittest.TestCase):
                     self.complete()
                 self.response.readline.assert_not_called()
                 self.assert_closed_once()
-        self.headers["Content-Type"] = "text/event-stream"
-        for body in (b":" + b"x" * 32, b":x\n\n" * 10):
-            self.factory.reset_mock()
-            self.set_stream(body)
-            with patch("eth_harness.client.MAX_RESPONSE_BYTES", 32):
-                with self.assertRaisesRegex(ClientError, "size limit"):
-                    self.complete()
-            self.assert_closed_once()
+
+    def test_accepts_stream_longer_than_previous_eight_mib_cap_without_retaining_reasoning(self):
+        reasoning_event = event(chunk(reasoning_content="synthetic reasoning " * 400))
+        metadata = reasoning_event * (8 * 1024 * 1024 // len(reasoning_event) + 1)
+        self.assertGreater(len(metadata), 8 * 1024 * 1024)
+        accepted = metadata + event(chunk('{"score":1}'))
+        self.set_stream(accepted + event({"error": "must not consume trailing events"}))
+        result = self.complete()
+        self.assertEqual(result.content, '{"score":1}')
+        self.assertEqual(self.body.tell(), len(accepted))
+        self.assertNotIn("synthetic reasoning", result.content)
+        self.assertNotIn("synthetic reasoning", repr(result))
+        self.assertTrue(all(item == unittest.mock.call() for item in self.response.readline.call_args_list))
+        self.assert_closed_once()
+
+    def test_accepts_single_sse_line_longer_than_previous_response_cap(self):
+        reasoning = "synthetic reasoning " * (8 * 1024 * 1024 // 19 + 1)
+        self.set_stream(event(chunk(reasoning_content=reasoning)) + event(chunk('{"score":1}')))
+        self.assertGreater(len(reasoning), 8 * 1024 * 1024)
+        self.assertEqual(self.complete().content, '{"score":1}')
+        self.assert_closed_once()
 
     def test_explicit_budget_and_reasoning_effort_preserve_wire_settings(self):
         self.client = SwissClient(BASE_URL, "synthetic-test-key", "CSCS-Inference/zai-org/GLM-5.3",

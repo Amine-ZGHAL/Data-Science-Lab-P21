@@ -286,6 +286,49 @@ def run_pages(store, prepared, client, *, progress=None, concurrency=MAX_SOLVER_
     return record["id"]
 
 
+def retry_page_group(store, record, client, *, batch_id, progress=None):
+    """Replace one page-group response using saved pixels, preserving all others."""
+    batch = next(item for item in record["pdf_batches"] if item["id"] == batch_id)
+    previous_items = record["grading"]["items"]
+    reset_ids = {answer["id"] for item in record["batch_results"] if item["batch_id"] == batch_id for answer in item["answers"]}
+    if progress:
+        progress("Retrying only page group " + batch["label"])
+    started = time.monotonic()
+    data = {"page_group": batch["label"], "exam_pages": batch["pages"]}
+    content = multimodal_content(json.dumps(data, ensure_ascii=False), record["pdf_batch_images"][batch_id])
+    request = _request(client, [{"role": "system", "content": PDF_BATCH_SYSTEM},
+                                {"role": "user", "content": content}], None)
+    # Normalize only the replacement. Reprocessing all raw responses could change
+    # a successful later group when this retry introduces a duplicate label.
+    result = _completed_results([batch], {batch_id: request})[0]
+    preserved = [item for item in record["batch_results"] if item["batch_id"] != batch_id]
+    if result["answers"]:
+        labels = {_answer_label(answer) for item in preserved for answer in item["answers"]}
+        replacement_labels = {_answer_label(answer) for answer in result["answers"]}
+        inventory_size = len(result["answers"]) + sum(
+            max(1, len(next((item["answers"] for item in preserved if item["batch_id"] == other["id"]), [])))
+            for other in record["pdf_batches"] if other["id"] != batch_id)
+        if labels & replacement_labels or inventory_size > 500:
+            result.update(status="invalid_output", answers=[],
+                          error="The retried page-group response repeats another group's labels or exceeds the inventory limit. Other saved answers were preserved.")
+    by_id = {item["batch_id"]: item for item in preserved}
+    by_id[batch_id] = result
+    record["batch_results"] = [by_id[item["id"]] for item in record["pdf_batches"] if item["id"] in by_id]
+    record["answers"] = [answer for item in record["batch_results"] for answer in item["answers"]]
+    refresh_inventory(record)
+    reset_ids.update(answer["id"] for answer in result["answers"])
+    store._reset_retry_grades(record, previous_items=previous_items, reset_ids=reset_ids)
+    record.update(request_totals(None, record["batch_results"]))
+    incomplete = len(record["pdf_batches"]) - sum(item["status"] == "ok" for item in record["batch_results"])
+    record.update(status="ok" if not incomplete else "truncated" if record["answers"] else "failed",
+                  error=f"{incomplete} page group(s) remain failed or unattempted. Other answers were preserved." if incomplete else None,
+                  latency_seconds=round(record["latency_seconds"] + time.monotonic() - started, 4))
+    store._write(record)
+    if progress:
+        progress("Retried page group saved; other groups were not requested")
+    return record["id"]
+
+
 def validate_pdf_run(record):
     if record.get("source_mode") != "pdf_pages" or record.get("execution_mode") != "page_batches":
         raise HarnessError("Invalid PDF page execution mode.")
@@ -344,8 +387,8 @@ def validate_pdf_run(record):
             or ("question_images" in record and record["question_images"] != expected[1])):
         raise HarnessError("The PDF question inventory or image mapping is damaged.")
     if record["status"] != "running":
-        status = "ok" if results and all(item["status"] == "ok" for item in results) else "truncated" if answers else "failed"
-        if len(results) != len(plan["batches"]) or record["status"] != status:
+        status = "ok" if results and len(results) == len(plan["batches"]) and all(item["status"] == "ok" for item in results) else "truncated" if answers else "failed"
+        if (len(results) != len(plan["batches"]) and "parent_id" not in record) or record["status"] != status:
             raise HarnessError("The saved PDF run is incomplete.")
 
 

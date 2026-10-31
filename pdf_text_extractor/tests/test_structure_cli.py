@@ -123,6 +123,24 @@ class StructureCLITests(unittest.TestCase):
         self.assertTrue((self.output / "solutions.json").is_file())
         self.assertFalse((self.output / "rubric.json").exists())
 
+    def test_structured_export_can_exceed_former_thirty_two_mib_cap(self):
+        response = deepcopy(QUESTION_RESPONSE)
+        # ASCII escaping expands this valid generated text beyond the old export cap.
+        response["context"] = "\u20ac" * (6 * 1024 * 1024)
+        result, _ = self.run_structure(ScriptedStructurer([response]))
+        exported = self.output / "questions.json"
+        self.assertGreater(exported.stat().st_size, 32 * 1024 * 1024)
+        self.assertEqual(json.loads(exported.read_text())["context"], response["context"])
+        self.assertEqual(result["questions"]["context"], response["context"])
+
+    def test_markdown_source_above_former_four_mib_limit_reaches_structuring_unchanged(self):
+        text = EXAM + "é" * (3 * 1024 * 1024)
+        self.exam.write_text(text, encoding="utf-8")
+        client = ScriptedStructurer([QUESTION_RESPONSE])
+        result, _ = self.run_structure(client)
+        self.assertEqual(json.loads(client.calls[0]["messages"][1]["content"])["exam_markdown"], text)
+        self.assertEqual(result["questions"]["questions"], QUESTION_RESPONSE["questions"])
+
     def test_rubric_without_solution_does_not_invent_solution_file(self):
         response = deepcopy(REFERENCE_RESPONSE)
         response["solutions"] = []

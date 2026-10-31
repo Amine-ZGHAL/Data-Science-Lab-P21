@@ -7,10 +7,10 @@ import os
 from pathlib import Path
 import sys
 
-from .client import BASE_URL, DEFAULT_RESPONSE_TIMEOUT, ClientError, Completion, SwissClient
+from .client import BASE_URL, ClientError, Completion, SwissClient
 from .experiment import evaluate_run, run_experiment
 from .solver import HARNESS_PLACEHOLDER_MESSAGE
-from .storage import HarnessError, confined, finite_number, load_answers, load_env, load_questions, local_area, valid_id
+from .storage import HarnessError, confined, load_answers, load_env, load_questions, local_area, valid_id
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,14 +21,10 @@ def make_client(root: Path, role: str, model: str | None = None, temperature=0.0
     chosen = model or env.get("SWISSAI_" + role.upper() + "_MODEL", "")
     if not key or "REPLACE" in key or not chosen or "REPLACE" in chosen:
         raise HarnessError("Set the API key and the selected model locally in .env; never paste keys into chat.")
-    try:
-        timeout = float(env.get("SWISSAI_TIMEOUT_SECONDS", DEFAULT_RESPONSE_TIMEOUT))
-    except (TypeError, ValueError, OverflowError):
-        raise HarnessError("SWISSAI_TIMEOUT_SECONDS must be a number greater than 0 and at most 3600.") from None
-    if not finite_number(timeout) or not 0 < timeout <= 3600:
-        raise HarnessError("SWISSAI_TIMEOUT_SECONDS must be a number greater than 0 and at most 3600.")
+    # Keep the legacy env key readable without imposing its old timeout on live runs.
     return SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen,
-                       temperature=temperature, timeout=timeout, reasoning_effort=reasoning_effort)
+                       temperature=temperature, timeout=None, connect_timeout=None,
+                       reasoning_effort=reasoning_effort)
 
 
 def initialize(root: Path):

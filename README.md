@@ -43,8 +43,8 @@ Each completed group is saved with separate answers for its subparts.
 Solution pages go **only to the grader**. No OCR or extractor output is
 required. Choose vision-capable solver and grader models. Page groups are saved
 locally for later models; smaller groups reduce input size but cannot guarantee
-that a provider request will avoid timing out. Each request keeps its existing
-timeout; no automatic retries or output-token cap are added.
+that a provider request will avoid timing out. Requests have no local socket timeout,
+response-size cap or automatic retries.
 
 PDF grading first reads printed subpart maxima and marking instructions from the
 saved exam pages, using one extra grader request per page group, sequentially
@@ -73,10 +73,17 @@ extractions retain diagram crops. Structured questions link images through their
 to assign diagrams during question preparation. Older outputs need re-extraction
 to recover omitted figures. Saved runs and grades retain the exact image bytes.
 
-Solver and grader requests have no app-set output-token cap. Swiss AI's default
-allowance and model limits still apply.
+Solver and grader requests have no app-set output-token cap, response-size cap or
+socket timeout. Existing `SWISSAI_TIMEOUT_SECONDS` settings are ignored; no local
+configuration edits are needed. Swiss AI's default allowance, context limits and
+server timeouts still apply.
+Extracted exam text, structured JSON and grading materials also have no local
+text-length or file-size cap.
 Grading streams responses and closes each request as soon as its complete JSON
 result passes validation. Solver requests keep their existing response format.
+Use **Retry this question**, **Retry this page group**, or **Retry this grade**
+beside a failed result to repeat only that part. Retries reuse the original model
+and saved inputs, preserve other results, and create a new history entry.
 New grading failures show safe cause details for each vote, such as an API error,
 timeout, incomplete stream or invalid response. Older saved failures cannot recover
 details that were not recorded. These diagnostics do not fix provider/model failures.

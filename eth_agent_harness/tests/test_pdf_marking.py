@@ -126,10 +126,12 @@ class PrintedMarkingTests(unittest.TestCase):
         self.assertEqual([item["max_points"] for item in result["inventory"]], [2, 3])
         self.assertTrue(any("missing subparts" in warning for warning in result["marking"]["warnings"]))
 
-    def test_maximum_length_unsupported_reason_cannot_break_saved_warning_validation(self):
+    def test_long_unsupported_reason_is_saved_without_truncating_warning(self):
+        reason = "Invented marking explanation. " * 1000
         result = prepare_pdf_marking(*prepared(), StreamingClient(response(
-            question("b1_a", 2), question("b1_b", 8), supported=False, reason="x" * 2000)))
-        self.assertLessEqual(len(result["marking"]["warnings"][0]), 2000)
+            question("b1_a", 2), question("b1_b", 8), supported=False, reason=reason)))
+        self.assertTrue(result["marking"]["warnings"][0].endswith(reason))
+        self.assertEqual(result["marking"]["batches"][0]["reason"], reason)
         self.assertEqual(result["marking"]["batches"][0]["status"], "needs_review")
 
     def test_missing_saved_images_fails_without_a_network_attempt(self):

@@ -21,7 +21,7 @@ class LLMExtractorTests(unittest.TestCase):
     def setUp(self):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name).resolve()
         self.first = self.root / "page_10.png"
         self.second = self.root / "page_2.png"
         Image.new("RGB", (8, 8), "white").save(self.first)
@@ -117,10 +117,13 @@ class LLMExtractorTests(unittest.TestCase):
                 self.run_extract()
         self.factory.assert_not_called()
 
-    def test_request_size_rejected_before_credentials_or_api(self):
-        with patch.object(extractor, "MAX_REQUEST_BYTES", 4096):
-            with self.assertRaisesRegex(extractor.ExtractionError, "request limit"):
-                self.run_extract()
+    def test_page_request_can_exceed_former_request_size_cap(self):
+        # Page decoding is covered separately; exercise only request construction.
+        messages = extractor._messages(b"x" * (25 * 1024 * 1024), 2)
+        images = [part for part in messages[1]["content"] if part["type"] == "image_url"]
+        self.assertEqual(len(images), 1)
+        self.assertGreater(sum(len(part["image_url"]["url"]) for part in images), 32 * 1024 * 1024)
+        self.assertEqual(messages[1]["content"][1]["text"], "PDF page 2")
         self.factory.assert_not_called()
 
     def test_page_byte_limit_rejected_before_client(self):
@@ -215,25 +218,27 @@ class LLMExtractorTests(unittest.TestCase):
                 self.run_extract([self.first, self.second])
         self.assertEqual(self.output.read_text(), completion().content + "\n")
 
-    def test_total_output_limit_preserves_previous_page(self):
-        first = completion("<!-- PDF page 1 -->\n" + "a" * 100)
-        second = completion("<!-- PDF page 2 -->\n" + "b" * 100)
+    def test_combined_markdown_can_exceed_former_eight_mib_cap(self):
+        first = completion("<!-- PDF page 1 -->\n" + "a" * (4 * 1024 * 1024))
+        second = completion("<!-- PDF page 2 -->\n" + "b" * (4 * 1024 * 1024))
         self.client.complete.side_effect = [first, second]
-        with patch.object(extractor, "MAX_MARKDOWN_BYTES", 200):
-            with self.assertRaisesRegex(extractor.ExtractionError, "Combined Markdown"):
-                self.run_extract([self.first, self.second])
-        self.assertEqual(self.output.read_text(), first.content + "\n")
+        expected = first.content + "\n\n" + second.content + "\n"
+        self.assertGreater(len(expected.encode("utf-8")), 8 * 1024 * 1024)
+        self.assertEqual(self.run_extract([self.first, self.second]), expected)
+        self.assertEqual(self.output.read_text(), expected)
+        self.assertEqual(self.client.complete.call_count, 2)
 
     def test_outer_markdown_fence_removed(self):
         text = "<!-- PDF page 1 -->\nInvented exam."
         self.client.complete.return_value = completion("```markdown\n" + text + "\n```")
         self.assertEqual(self.run_extract(), text + "\n")
 
-    def test_oversized_markdown_not_saved(self):
-        with patch.object(extractor, "MAX_MARKDOWN_BYTES", 1):
-            with self.assertRaises(extractor.ExtractionError):
-                self.run_extract()
-        self.assertFalse(self.output.exists())
+    def test_generated_markdown_can_exceed_former_eight_mib_cap(self):
+        text = "<!-- PDF page 1 -->\n" + "x" * (8 * 1024 * 1024 + 1)
+        self.client.complete.return_value = completion(text)
+        self.assertEqual(self.run_extract(), text + "\n")
+        self.assertEqual(self.output.read_text(), text + "\n")
+        self.client.complete.assert_called_once()
 
     def test_file_created_during_request_is_not_overwritten(self):
         def competing_writer(*args, **kwargs):

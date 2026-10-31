@@ -87,7 +87,7 @@ def _rubric_response(response: dict, criteria: list[dict]) -> dict:
     if (not isinstance(response, dict)
             or set(response) != {"scores", "review_required", "review_reason"}
             or type(response["review_required"]) is not bool
-            or not bounded_text(response["review_reason"], 10_000, empty=True)
+            or not bounded_text(response["review_reason"], None, empty=True)
             or not isinstance(response["scores"], list)
             or (response["review_required"] and not response["review_reason"].strip())):
         raise GradingDiagnosticError("invalid_fields")
@@ -99,7 +99,7 @@ def _rubric_response(response: dict, criteria: list[dict]) -> dict:
                 or item["criterion_id"] not in limits or item["criterion_id"] in scored
                 or not finite_number(item["points"])
                 or not 0 <= item["points"] <= limits[item["criterion_id"]]
-                or not bounded_text(item["reason"], 10_000)):
+                or not bounded_text(item["reason"], None)):
             raise GradingDiagnosticError("invalid_fields")
         scored[item["criterion_id"]] = item
     if set(scored) != set(limits):

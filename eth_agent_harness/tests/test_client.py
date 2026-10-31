@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, call, patch
 
 from eth_harness.client import (
     API_HOST, BASE_URL, DEFAULT_CONNECT_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT,
-    MACOS_CA_FILE, MAX_RESPONSE_BYTES, ClientError, EmptyAnswerError,
+    MACOS_CA_FILE, ClientError, EmptyAnswerError,
     SwissClient, verified_ssl_context,
 )
 
@@ -96,19 +96,19 @@ class SwissClientTests(unittest.TestCase):
         self.assertFalse(payload["stream"])
         self.assertNotIn("reasoning_effort", payload)
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer synthetic-test-key")
-        self.response.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
+        self.response.read.assert_called_once_with()
         self.connection.close.assert_called_once()
 
-    def test_default_inference_wait_is_longer_than_connection_setup(self):
+    def test_default_connection_and_response_waits_are_unlimited(self):
         self.complete()
-        self.assertEqual(DEFAULT_CONNECT_TIMEOUT, 30)
-        self.assertEqual(DEFAULT_RESPONSE_TIMEOUT, 3600)
-        self.assertEqual(self.factory.call_args.kwargs["timeout"], 30)
+        self.assertIsNone(DEFAULT_CONNECT_TIMEOUT)
+        self.assertIsNone(DEFAULT_RESPONSE_TIMEOUT)
+        self.assertIsNone(self.factory.call_args.kwargs["timeout"])
         self.connection.connect.assert_called_once_with()
-        self.connection.sock.settimeout.assert_called_once_with(3600)
+        self.connection.sock.settimeout.assert_called_once_with(None)
         events = self.connection.mock_calls
-        self.assertLess(events.index(call.connect()), events.index(call.sock.settimeout(3600)))
-        self.assertLess(events.index(call.sock.settimeout(3600)),
+        self.assertLess(events.index(call.connect()), events.index(call.sock.settimeout(None)))
+        self.assertLess(events.index(call.sock.settimeout(None)),
                         next(i for i, event in enumerate(events) if event[0] == "request"))
 
     def test_output_budget_has_no_app_ceiling_and_is_sent_unchanged_once(self):
@@ -179,7 +179,25 @@ class SwissClientTests(unittest.TestCase):
         self.assertEqual(self.factory.call_args.kwargs["timeout"], 12)
         self.connection.sock.settimeout.assert_called_once_with(1200)
 
+    def test_explicit_timeout_values_have_no_local_ceiling(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model",
+                                  timeout=86400, connect_timeout=7200)
+        self.complete()
+        self.assertEqual(self.factory.call_args.kwargs["timeout"], 7200)
+        self.connection.sock.settimeout.assert_called_once_with(86400)
+
+    def test_upstream_timeout_with_unlimited_local_wait_is_safe(self):
+        self.response.read.side_effect = TimeoutError("synthetic-test-key private prompt")
+        with self.assertRaisesRegex(ClientError, "timed out while waiting for the response") as caught:
+            self.complete()
+        self.assertNotIn("socket limit", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(caught.exception.code, "timeout")
+        self.connection.request.assert_called_once()
+        self.connection.close.assert_called_once()
+
     def test_connect_timeout_stops_before_credentials_and_never_retries(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", connect_timeout=30)
         self.connection.connect.side_effect = TimeoutError("synthetic-test-key private prompt")
         with self.assertRaisesRegex(ClientError, "establishing HTTPS.*30-second socket limit") as caught:
             self.complete()
@@ -195,6 +213,7 @@ class SwissClientTests(unittest.TestCase):
         self.connection.close.assert_called_once()
 
     def test_send_and_response_timeouts_identify_phase_without_retry_or_private_details(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", timeout=3600)
         for method, phase in ((self.connection.request, "sending the request"),
                               (self.connection.getresponse, "waiting for the response"),
                               (self.response.read, "waiting for the response")):
@@ -305,18 +324,38 @@ class SwissClientTests(unittest.TestCase):
         self.factory.assert_not_called()
         self.connection.request.assert_not_called()
 
-    def test_declared_large_response_is_not_read(self):
-        self.response.getheader.return_value = str(MAX_RESPONSE_BYTES + 1)
-        with self.assertRaisesRegex(ClientError, "size limit"):
-            self.complete()
-        self.response.read.assert_not_called()
+    def test_declared_response_size_has_no_local_ceiling(self):
+        for length in (str(1 << 30), "9" * 10000):
+            with self.subTest(header_digits=len(length)):
+                self.factory.reset_mock()
+                self.response.getheader.return_value = length
+                self.assertEqual(self.complete().content, "Synthetic answer: 4.")
+                self.response.read.assert_called_once_with()
 
-    def test_actual_large_response_is_rejected(self):
-        with patch("eth_harness.client.MAX_RESPONSE_BYTES", 8):
-            self.response.read.return_value = b"123456789"
-            with self.assertRaisesRegex(ClientError, "size limit"):
-                self.complete()
-            self.response.read.assert_called_once_with(9)
+    def test_response_larger_than_previous_eight_mib_cap_is_accepted(self):
+        content = "x" * (8 * 1024 * 1024 + 1)
+        value = completion_response()
+        value["choices"][0]["message"]["content"] = content
+        self.set_response(value)
+        self.assertEqual(self.complete().content, content)
+        self.response.read.assert_called_once_with()
+
+    def test_request_larger_than_previous_thirty_two_mib_cap_is_sent_once(self):
+        content = "x" * (32 * 1024 * 1024 + 1)
+        self.client.complete([{"role": "user", "content": content}])
+        body = self.connection.request.call_args.kwargs["body"]
+        self.assertGreater(len(body), 32 * 1024 * 1024)
+        self.assertEqual(json.loads(body)["messages"][0]["content"], content)
+        self.connection.request.assert_called_once()
+
+    def test_malformed_or_negative_content_length_is_still_rejected(self):
+        for length in ("-1", "not-a-length", "", "1.5", "+1", "1_000", " 1", "١"):
+            with self.subTest(length=length):
+                self.factory.reset_mock()
+                self.response.getheader.return_value = length
+                with self.assertRaisesRegex(ClientError, "invalid response headers"):
+                    self.complete()
+                self.response.read.assert_not_called()
 
     def test_invalid_json_and_error_payloads_are_sanitized(self):
         for raw in (b"private contents not json", b'{"x":NaN}', b'[]', b'{"error":"private contents"}'):
@@ -494,7 +533,13 @@ class SwissClientTests(unittest.TestCase):
         self.assertEqual(args, ("GET", "/v1/models"))
         self.assertIsNone(kwargs["body"])
         self.assertIn("Authorization", kwargs["headers"])
-        self.connection.sock.settimeout.assert_called_once_with(30)
+        self.connection.sock.settimeout.assert_called_once_with(None)
+
+    def test_model_listing_does_not_shorten_configured_response_wait(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", timeout=7200)
+        self.set_response({"data": [{"id": "synthetic-model"}]})
+        self.assertEqual(self.client.list_models(), ["synthetic-model"])
+        self.connection.sock.settimeout.assert_called_once_with(7200)
 
     def test_model_listing_preserves_shorter_configured_waits_and_reports_its_limit(self):
         self.client = SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", timeout=2.5)
@@ -529,10 +574,10 @@ class SwissClientTests(unittest.TestCase):
         for temperature in (True, float("nan"), float("inf"), -1, 3, 10**1000):
             with self.subTest(temperature_type=type(temperature).__name__), self.assertRaises(ClientError):
                 SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", temperature=temperature)
-        for timeout in (0, -1, True, float("inf"), float("nan"), 3601, "600", 10**1000):
+        for timeout in (0, -1, True, float("inf"), float("nan"), "600", 10**1000):
             with self.subTest(timeout=timeout), self.assertRaises(ClientError):
                 SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", timeout=timeout)
-        for connect_timeout in (0, -1, True, float("inf"), float("nan"), 121, "30", 10**1000):
+        for connect_timeout in (0, -1, True, float("inf"), float("nan"), "30", 10**1000):
             with self.subTest(connect_timeout=connect_timeout), self.assertRaises(ClientError):
                 SwissClient(BASE_URL, "synthetic-test-key", "synthetic-model", connect_timeout=connect_timeout)
         for count in (True, 0, -1, 2.5):

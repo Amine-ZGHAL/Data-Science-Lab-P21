@@ -109,9 +109,9 @@ def _assessment(response: dict) -> dict:
             or set(response) != {"verdict", "reason", "review_required", "review_reason"}
             or not isinstance(response["verdict"], str)
             or response["verdict"] not in {"correct", "partially_correct", "incorrect", "unassessable"}
-            or not bounded_text(response["reason"], 10_000)
+            or not bounded_text(response["reason"], None)
             or type(response["review_required"]) is not bool
-            or not bounded_text(response["review_reason"], 10_000, empty=True)
+            or not bounded_text(response["review_reason"], None, empty=True)
             or (response["review_required"] and not response["review_reason"].strip())
             or (response["verdict"] == "unassessable" and not response["review_required"])):
         raise GradingDiagnosticError("invalid_fields")
@@ -122,8 +122,8 @@ def _reference(response: dict) -> dict:
     if (not isinstance(response, dict)
             or set(response) != {"reference_solution", "assessable", "reason"}
             or type(response["assessable"]) is not bool
-            or not bounded_text(response["reference_solution"], empty=not response["assessable"])
-            or not bounded_text(response["reason"], 10_000)):
+            or not bounded_text(response["reference_solution"], None, empty=not response["assessable"])
+            or not bounded_text(response["reason"], None)):
         raise GradingDiagnosticError("invalid_fields")
     return response
 
@@ -155,8 +155,8 @@ class RubricStrategy:
         content = _grading_content(content, case.get("images"), case.get("reference_images"))
         question = {"_content": [{"type": "text", "text": content}] if isinstance(content, str) else content}
         graded = grade_rubric(client, question, case["answer"], reference, max_tokens=budget)
-        if (not bounded_text(graded["review_reason"], 10_000, empty=True)
-                or any(not bounded_text(item["reason"], 10_000) for item in graded["scores"])):
+        if (not bounded_text(graded["review_reason"], None, empty=True)
+                or any(not bounded_text(item["reason"], None) for item in graded["scores"])):
             raise GradingDiagnosticError("invalid_fields")
         verdict = ("correct" if graded["points"] == graded["max_points"] else
                    "incorrect" if graded["points"] == 0 else "partially_correct")

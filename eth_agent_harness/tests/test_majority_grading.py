@@ -60,6 +60,18 @@ def scripted_majority(client, budget=None):
 
 
 class MajorityGradingTests(unittest.TestCase):
+    def test_long_generated_and_reused_reference_survives_voting_validation(self):
+        long_text = "Invented independent reference. " * 5000
+        client = FakeClient(reference(text=long_text), verdict(), verdict(), verdict())
+        result = scripted_majority(client).grade(case("reference_free"))
+        self.assertEqual(result["verdict"], "incorrect")
+        self.assertEqual(result["reference_solution"], long_text)
+        self.assertEqual(validate_result(result, case("reference_free")), result)
+        resumed = scripted_majority(FakeClient(verdict(), verdict(), verdict())).grade(
+            case("reference_free"), generated_reference=long_text)
+        self.assertEqual(resumed["api_calls"], 3)
+        self.assertEqual(resumed["reference_solution"], long_text)
+
     def test_wrong_answers_have_majority_incorrect_in_each_mode(self):
         # Fake judgements test the application policy, not a real model's accuracy.
         for mode in ("solution", "rubric", "reference_free"):
@@ -246,7 +258,7 @@ class MajorityGradingTests(unittest.TestCase):
         client = FakeClient()
         pipeline = scripted_majority(client)
         for mode, text in [("solution", "generated"), ("rubric", "generated"),
-                           ("reference_free", ""), ("reference_free", "x" * 100001)]:
+                           ("reference_free", ""), ("reference_free", "\ud800")]:
             with self.subTest(mode=mode), self.assertRaises(HarnessError):
                 pipeline.grade(case(mode), generated_reference=text)
         self.assertEqual(client.calls, [])

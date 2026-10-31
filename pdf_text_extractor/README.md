@@ -32,31 +32,33 @@ uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_te
 
 ## Direct LLM extraction from PNG pages
 
-`llm_extractor.py` is an alternative to local Paddle OCR. It sends all explicitly
-selected PNG pages together in one Swiss AI request and saves Markdown with
+`llm_extractor.py` is an alternative to local Paddle OCR. It sends one PNG page
+per Swiss AI request and saves Markdown with
 textual descriptions of figures at their positions in the exam. No PDF rendering,
 diagram crops, or image inventory are created by this command.
 
 Configure `SWISSAI_EXTRACTOR_MODEL` in `eth_agent_harness/.env` with a
 vision-capable model ID, alongside the existing `SWISSAI_API_KEY`. This uses the
-existing local credential loader, endpoint restrictions, and timeout setting.
+existing local credential loader and endpoint restrictions, with no local socket timeout.
 From the repository root:
 
 ```bash
 uv run --locked --no-env-file python pdf_text_extractor/llm_extractor.py \
-  path/to/page_001.png path/to/page_002.png path/to/page_003.png \
-  --output pdf_text_extractor/output/my_exam.llm.md
+  Exam_123
 ```
 
-List every page in reading order: the command preserves argument order and does
-not scan folders or sort filenames. It labels pages starting at 1 and requires
-the response to include matching `<!-- PDF page N -->` markers with nonempty
-page sections. Blank or unreadable pages must be explicitly marked by the model.
-Each PNG must be at most 8 MiB; the combined JSON request, including Base64 image
-data, must fit the client's 32 MiB limit. The selected model may impose additional
-image-count and context limits. Pages are never split into separate requests,
-and failed requests are not retried automatically. No output-token cap is added;
-truncated responses are rejected. The Markdown destination must be new.
+Put that exam's PNG pages in `pdf_text_extractor/exams/Exam_123_png/`, named
+`Exam_123_page_001.png`, `Exam_123_page_002.png`, and so on. The command reads only
+that exam's folder, sorts page numbers numerically, and requires consecutive
+numbering from 001. It writes `pdf_text_extractor/output/Exam_123.llm.md`.
+Each response must include its matching `<!-- PDF page N -->` marker and a
+nonempty page section. Blank or unreadable pages must be explicitly marked by the model.
+Each PNG must be at most 8 MiB. There is no combined request-size or generated
+Markdown size cap. The selected model may impose image-count and context limits.
+Each completed page is saved before the next request. If a later page fails,
+completed pages remain saved; failed requests are not retried automatically.
+No output-token cap, response-size cap or socket timeout is added; truncated
+responses are rejected. The Markdown destination must be new.
 
 This is a live API operation that sends full page images, including anything
 printed on them. Imports and `--help` do not read credentials or make requests.
@@ -65,6 +67,19 @@ does not establish accuracy or completeness. Descriptions replace the diagrams
 in this export: subsequent solving uses those descriptions rather than the
 original pixels. Use the Paddle pipeline when you want retained diagram crops.
 The resulting Markdown can also be passed to `structure_exam.py` below.
+
+To describe figures in an existing Paddle export, run:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/llm_description.py Exam_123
+```
+
+This reads `output/Exam_123.paddle.md` and its retained image inventory. Each
+inventoried crop receives its own model request with the original exam text as
+context. Descriptions replace the matching image links in a new
+`output/Exam_123.paddle.llm.md`; other text and page markers stay intact. Source
+paths are relative to `pdf_text_extractor/`. No source-text, description-length,
+request-size or output-size cap is imposed, and the original export is preserved.
 
 ## How extraction works
 
@@ -196,8 +211,10 @@ dependency. All commands use the repository's shared uv environment.
 only through the existing client restricted to the Swiss AI endpoint. The
 question-structuring request never receives the reference documents. Separate
 requests align supplied solutions and marking criteria to the question labels.
-No output-token cap or automatic retry is added; provider defaults and limits
-still apply. Without `--structure`, extraction remains local and key-free.
+No output-token, response-size, generated-text or export-size cap is added, and
+requests have no local socket timeout or automatic retry. Source-file validation
+still applies; provider defaults and limits remain outside the app's control.
+Without `--structure`, extraction remains local and key-free.
 
 The fresh bundle contains:
 

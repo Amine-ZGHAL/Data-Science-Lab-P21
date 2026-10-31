@@ -18,7 +18,7 @@ import uuid
 from .exams import EXAM_ID, RUN_ID, MAX_RUN_BYTES, _no_symlinks, _read_text
 from .grading_adapters import build_cases
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, grading_mode,
-                                validate_case, validate_materials, validate_result)
+                                valid_question_id, validate_case, validate_materials, validate_result)
 from .grading_pipeline import MAJORITY_PROMPT_VERSION, PROMPT_VERSION
 from .grading_diagnostics import error_diagnostic
 from .exam_scoring import build_exam_score, validate_inventory
@@ -222,8 +222,6 @@ class AssessmentStore:
         self._validate(record, record["id"])
         path = self._path(record["id"])
         raw = (json.dumps(_pack_images(record), ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
-        if len(raw) > MAX_RECORD_BYTES:
-            raise HarnessError("This assessment exceeds the local storage limit. Select fewer answers.")
         temporary = self.area / ("." + uuid.uuid4().hex + ".tmp")
         try:
             self.area.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -322,17 +320,26 @@ class AssessmentStore:
             record["printed_marking"] = validate_marking(printed_marking)
         return self._execute(record, pipeline, progress, concurrency=concurrency)
 
-    def retryable(self, identifier):
+    def retryable(self, identifier, *, question_id=None):
         record = self.get(identifier)
         if record["status"] == "complete":
             raise HarnessError("This assessment has no failed or unfinished answers to retry.")
         if record["prompt_version"] not in {PROMPT_VERSION, MAJORITY_PROMPT_VERSION}:
             raise HarnessError("The grading method has changed. Start a new assessment instead.")
+        if question_id is not None:
+            if (not valid_question_id(question_id)
+                    or question_id not in {case["question_id"] for case in record["cases"]}):
+                raise HarnessError("Select a failed or unfinished answer from this assessment.")
+            previous = next((item for item in record["results"]
+                             if item["question_id"] == question_id), None)
+            if previous is not None and previous["status"] != "failed":
+                raise HarnessError("This answer already has a completed assessment.")
         return record
 
-    def retry(self, identifier, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY):
+    def retry(self, identifier, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY,
+              question_id=None):
         self._validate_concurrency(concurrency)
-        parent = self.retryable(identifier)
+        parent = self.retryable(identifier, question_id=question_id)
         if parent["prompt_version"] != getattr(pipeline, "prompt_version", PROMPT_VERSION):
             raise HarnessError("Retries must use the original grading method.")
         if (parent["model"] != pipeline.client.model or
@@ -345,16 +352,19 @@ class AssessmentStore:
         # Keep failed checkpoints until replaced, including an independent
         # reference already generated before a failed comparison request.
         record["summary"] = _summary(record["cases"], record["results"])
-        return self._execute(record, pipeline, progress, concurrency=concurrency)
+        return self._execute(record, pipeline, progress, concurrency=concurrency,
+                             question_id=question_id)
 
     @staticmethod
     def _validate_concurrency(concurrency):
         if type(concurrency) is not int or not 1 <= concurrency <= MAX_ANSWER_CONCURRENCY:
             raise HarnessError("Choose one to four simultaneous answer assessments.")
 
-    def _execute(self, record, pipeline, progress, *, concurrency=MAX_ANSWER_CONCURRENCY):
+    def _execute(self, record, pipeline, progress, *, concurrency=MAX_ANSWER_CONCURRENCY,
+                 question_id=None):
         completed = {item["question_id"] for item in record["results"] if item["status"] != "failed"}
-        todo = [case for case in record["cases"] if case["question_id"] not in completed]
+        todo = [case for case in record["cases"] if case["question_id"] not in completed
+                and (question_id is None or case["question_id"] == question_id)]
         workers = min(concurrency, len(todo)) if todo else 1
         record["answer_concurrency"] = workers
         self._write(record)  # Freeze grading inputs and any point readings before voting.
@@ -373,7 +383,7 @@ class AssessmentStore:
                 # Never persist provider exceptions, credentials or response bodies.
                 return _failed(case, reference, exc)
 
-        pending, next_case, finished = {}, 0, len(completed)
+        pending, next_case, finished = {}, 0, len(record["cases"]) - len(todo)
 
         def announce():
             if progress:
@@ -403,6 +413,14 @@ class AssessmentStore:
                         self._write(record)
                         fill_slots()
                         announce()
+        # An interrupted parent may have other answers with no checkpoint yet.
+        # Preserve their lack of a grade without silently sending more requests;
+        # a terminal child needs an ungraded result for every frozen case.
+        for case in record["cases"]:
+            if case["question_id"] not in by_id:
+                by_id[case["question_id"]] = _failed(case)
+        record["results"] = [by_id[case["question_id"]] for case in record["cases"]]
+        record["summary"] = _summary(record["cases"], record["results"])
         record["status"] = ("complete" if record["summary"]["failed"] == 0 else
                             "failed" if record["summary"]["completed"] == 0 else "partial")
         self._write(record)

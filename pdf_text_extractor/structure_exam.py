@@ -13,9 +13,6 @@ import sys
 from structuring import StructuringError, structure_documents, validate_exam_id
 from diagram_assets import DiagramError, bundle_markdown, load_inventory, validate_figures
 
-MAX_SOURCE_BYTES = 4 * 1024 * 1024
-MAX_EXPORT_BYTES = 32 * 1024 * 1024
-
 
 def _no_symlinks(path: Path) -> None:
     if any(item.is_symlink() for item in (path, *path.parents)):
@@ -54,8 +51,8 @@ def _validate_markdown(path: Path) -> Path:
         raise StructuringError("Structuring sources must be explicitly selected local .md files.")
     try:
         info = source.stat()
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOURCE_BYTES:
-            raise StructuringError("Each Markdown source must be a nonempty regular file of at most 4 MiB.")
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise StructuringError("Each Markdown source must be a nonempty regular file.")
     except OSError:
         raise StructuringError("Cannot open a selected Markdown source.") from None
     return source
@@ -68,9 +65,7 @@ def _read_markdown(path: Path) -> str:
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise StructuringError("Markdown sources must be regular files.")
-            raw = stream.read(MAX_SOURCE_BYTES + 1)
-        if len(raw) > MAX_SOURCE_BYTES:
-            raise StructuringError("A selected Markdown source exceeds 4 MiB.")
+            raw = stream.read()
         text = raw.decode("utf-8")
     except (OSError, UnicodeError):
         raise StructuringError("Cannot read a selected source as UTF-8 Markdown.") from None
@@ -82,8 +77,7 @@ def _validate_text(text) -> None:
     if not isinstance(text, str) or not text.strip() or "\x00" in text:
         raise StructuringError("Each supplied transcription must contain nonempty text.")
     try:
-        if len(text.encode("utf-8")) > MAX_SOURCE_BYTES:
-            raise StructuringError("A supplied transcription exceeds 4 MiB.")
+        text.encode("utf-8")
     except UnicodeError:
         raise StructuringError("A supplied transcription is not valid UTF-8 text.") from None
 
@@ -138,8 +132,6 @@ def _publish_bundle(destination: Path, bundle: dict, exam_id: str, *, figures=()
         raise StructuringError("The validated structure could not be serialized.") from None
     # The exact referenced crops are written before any question document.
     encoded = {**{path: available[path].png for path in sorted(linked)}, **encoded}
-    if sum(map(len, encoded.values())) > MAX_EXPORT_BYTES:
-        raise StructuringError("The structured export exceeds the local storage limit.")
     # Reserve the directory exclusively only after all model results validate.
     # questions.json is the UI discovery barrier: publish it atomically last,
     # after assets, references and the manifest are completely written.

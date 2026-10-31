@@ -14,15 +14,12 @@ import sys
 
 from diagram_assets import (DiagramError, Figure, inventory_path, load_inventory,
                             no_symlinks, raw_asset_prefix)
-from llm_extractor import (ExtractionError, MAX_MARKDOWN_BYTES, MAX_REQUEST_BYTES,
-                           _default_client, _destination, _write)
+from llm_extractor import ExtractionError, _default_client, _destination, _write
 
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 EXAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 FIGURE_PLACEHOLDER = "[FIGURE OMITTED: consult the original PDF if this question depends on it.]"
-MAX_SOURCE_BYTES = 4 * 1024 * 1024
-MAX_DESCRIPTION_BYTES = 100_000
 PAGE_MARKER = re.compile(r"<!--\s*PDF page ([1-9]\d{0,5})\s*-->", re.I)
 IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(([^)\r\n]+)\)")
 HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*|/?)>")
@@ -87,11 +84,9 @@ def _read_markdown(path: Path) -> str:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOURCE_BYTES:
-                raise DescriptionError("Paddle Markdown must be a nonempty regular file of at most 4 MiB.")
-            raw = stream.read(MAX_SOURCE_BYTES + 1)
-        if len(raw) > MAX_SOURCE_BYTES:
-            raise DescriptionError("The Paddle Markdown source exceeds 4 MiB.")
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                raise DescriptionError("Paddle Markdown must be a nonempty regular file.")
+            raw = stream.read()
         text = raw.decode("utf-8")
     except (OSError, UnicodeError):
         raise DescriptionError("Cannot read the exam's .paddle.md file as UTF-8.") from None
@@ -122,7 +117,6 @@ def _prepare(source: Path, markdown: str, figures: tuple[Figure, ...]) -> list[T
         if not spans or bounds is None or any(not bounds[0] <= start < end <= bounds[1] for start, end in spans):
             raise DescriptionError("An inventoried image is not linked on its stated Markdown page.")
         target = Target(figure, path, spans)
-        _messages(markdown, target)  # Check every request size before loading credentials.
         targets.append(target)
     return sorted(targets, key=lambda target: target.spans[0][0])
 
@@ -136,8 +130,6 @@ def _messages(markdown: str, target: Target) -> list[dict]:
         {"type": "image_url", "image_url": {
             "url": "data:image/png;base64," + base64.b64encode(target.figure.png).decode("ascii")}},
     ]}]
-    if len(json.dumps({"messages": messages}, ensure_ascii=False).encode()) > MAX_REQUEST_BYTES - 4096:
-        raise DescriptionError("The Markdown and one inventoried crop exceed the 32 MiB request limit.")
     return messages
 
 
@@ -149,8 +141,7 @@ def _description(completion) -> str:
         raise DescriptionError("An image response contains no usable description.")
 
     try:
-        if len(text.encode("utf-8")) > MAX_DESCRIPTION_BYTES:
-            raise DescriptionError("An image description exceeds the 100,000-byte limit. No Markdown was saved.")
+        text.encode("utf-8")
         text = text.strip()
         lines = text.splitlines()
         if lines[0].lower() in ("```", "```markdown", "```md", "```json") and lines[-1] == "```":
@@ -165,8 +156,7 @@ def _description(completion) -> str:
                 raise DescriptionError("The model returned an invalid JSON wrapper. It should return only description text. No Markdown was saved.") from None
         if not isinstance(text, str) or not text.strip() or "\x00" in text:
             raise DescriptionError("An image response contains no usable description.")
-        if len(text.encode("utf-8")) > MAX_DESCRIPTION_BYTES:
-            raise DescriptionError("An image description exceeds the 100,000-byte limit. No Markdown was saved.")
+        text.encode("utf-8")
         if HTML_TAG.search(text):
             raise DescriptionError("An image description contains HTML tags. Markdown and LaTeX are required. No Markdown was saved.")
         if FIGURE_PLACEHOLDER in text or "<!--" in text or "![" in text:
@@ -193,7 +183,6 @@ def run_description(exam_id: str, *, output_dir: Path | None = None,
             progress("Some omission placeholders have no retained image crop; those placeholders will remain unchanged.")
         client = (client_factory or _default_client)() if targets else None
         replacements = []
-        output_size = len(markdown.encode("utf-8"))
         for index, target in enumerate(targets, 1):
             if progress:
                 progress(f"Describing {target.figure.id}, PDF page {target.figure.source_page} ({index}/{len(targets)} images).")
@@ -204,9 +193,6 @@ def run_description(exam_id: str, *, output_dir: Path | None = None,
             description = _description(completion)
             replacement = "> **Figure description:** " + description.replace("\n", "\n> ")
             for start, end in target.spans:
-                output_size += len(replacement.encode("utf-8")) - len(markdown[start:end].encode("utf-8"))
-                if output_size > MAX_MARKDOWN_BYTES:
-                    raise DescriptionError("The described Markdown exceeds the 8 MiB output limit. No Markdown was saved.")
                 replacements.append((start, end, replacement))
         # All replacements refer to the original source; preserve text and markers.
         for start, end, replacement in sorted(replacements, reverse=True):

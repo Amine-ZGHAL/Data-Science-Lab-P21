@@ -84,7 +84,7 @@ def _request(client, messages, budget):
     try:
         completion = client.complete(messages, max_tokens=budget)
         usage = {"input_tokens": completion.input_tokens, "output_tokens": completion.output_tokens}
-        if (not bounded_text(completion.content, 8 * 1024 * 1024, empty=True)
+        if (not bounded_text(completion.content, None, empty=True)
                 or (completion.finish_reason is not None and not bounded_text(completion.finish_reason, 100))
                 or any(value is not None and (type(value) is not int or value < 0) for value in usage.values())):
             raise ValueError
@@ -114,9 +114,8 @@ def prepare_questions(client, markdown: str, *, exam_id: str, budget=None,
                       image_inventory: list[dict] | None = None) -> tuple[dict | None, dict]:
     """One question-only structuring call; no solve fallback on preparation failure."""
     _budget(budget)
-    if (not bounded_text(markdown, 4 * 1024 * 1024)
-            or len(markdown.encode("utf-8")) > 4 * 1024 * 1024):
-        raise HarnessError("The exam transcription is empty or too large.")
+    if not bounded_text(markdown, None):
+        raise HarnessError("The exam transcription must contain valid nonempty text.")
     inventory = image_inventory or []
     content = markdown
     if inventory:
@@ -173,7 +172,7 @@ def solve_question(client, question: dict, *, shared_context: str = "", budget=N
         try:
             parsed = _object(result["raw_response"])
             if (set(parsed) != {"answer", "selected_option"}
-                    or not bounded_text(parsed["answer"])
+                    or not bounded_text(parsed["answer"], None)
                     or (parsed["selected_option"] is not None and not bounded_text(parsed["selected_option"], 100))):
                 raise HarnessError("Invalid isolated answer.")
             result["answer"] = {"id": question["question_id"], "problem": question["problem"],
@@ -198,7 +197,7 @@ def validate_request_record(item, *, fields):
             or item["status"] not in ("ok", "invalid_output", "truncated", "failed")
             or (item["error"] is not None and not bounded_text(item["error"], 10_000))
             or (item["status"] == "ok") != (item["error"] is None)
-            or not bounded_text(item["raw_response"], 8 * 1024 * 1024, empty=True)
+            or not bounded_text(item["raw_response"], None, empty=True)
             or not isinstance(item["usage"], dict) or set(item["usage"]) != {"input_tokens", "output_tokens"}
             or any(value is not None and (type(value) is not int or value < 0) for value in item["usage"].values())
             or not finite_number(item["latency_seconds"]) or item["latency_seconds"] < 0

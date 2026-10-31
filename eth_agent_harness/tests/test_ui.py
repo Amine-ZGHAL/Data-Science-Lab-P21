@@ -18,7 +18,7 @@ from eth_harness.__main__ import DemoClient, dispatch, parser
 from eth_harness.client import Completion
 from eth_harness.experiment import run_experiment
 from eth_harness.storage import HarnessError, load_questions
-from eth_harness.ui_server import MAX_BODY, UIApp, make_server, serve
+from eth_harness.ui_server import UIApp, make_server, serve
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -353,14 +353,24 @@ class UIHTTPTests(UITestCase):
                 self.assertGreaterEqual(status, 400)
                 self.assertNotIn(b"SYNTHETIC-PRIVATE-FILE", body)
 
-    def test_post_body_types_limits_and_duplicate_json_are_rejected(self):
+    def test_post_body_protocol_and_duplicate_json_are_rejected(self):
         cases = [({"Content-Type": "text/plain"}, b"{}"), ({"Content-Length": "0"}, b"{}"),
-                 ({"Content-Length": str(MAX_BODY + 1)}, b"{}"), ({"Transfer-Encoding": "chunked"}, b"{}"),
+                 ({"Content-Length": "-1"}, b"{}"), ({"Transfer-Encoding": "chunked"}, b"{}"),
                  ({"Content-Encoding": "gzip"}, b"{}"), ({"Content-Length": "20"}, b"{}"),
                  ({}, b'{"question":1,"question":2}'), ({}, b'{"number":NaN}')]
         for headers, body in cases:
             with self.subTest(headers=headers, body=body):
                 self.assertEqual(self.request("/api/demo", "POST", headers=headers, body=body)[0], 400)
+
+    def test_question_payload_can_exceed_former_twenty_four_mib_body_limit(self):
+        payload = self.payload(question="Synthetic question. " * (24 * 1024 * 1024 // 20 + 1))
+        body = json.dumps(payload).encode()
+        self.assertGreater(len(body), 24 * 1024 * 1024)
+        with patch.object(self.app, "start_run", return_value={"job_id": "synthetic-job"}) as start:
+            status, _, response = self.request("/api/run", "POST", body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(response), {"job_id": "synthetic-job"})
+        start.assert_called_once_with(payload)
 
     def test_http_demo_job_detail_and_xss_remain_json_data(self):
         status, _, body = self.request("/api/demo", "POST")

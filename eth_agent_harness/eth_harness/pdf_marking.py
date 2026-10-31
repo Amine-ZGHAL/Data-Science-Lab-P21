@@ -47,8 +47,7 @@ if printed rules require negative marks, cross-question deductions, bonus marks
 outside those maxima, or another scoring rule that this representation cannot
 faithfully apply. Do not silently simulate unsupported rules. Otherwise set
 supported=true. Question and whole-problem maxima must be null or positive
-numbers at most 1000. Evidence, instructions and reason are at most 2000
-characters each. Return only one JSON object with exactly these keys:
+numbers at most 1000. Return only one JSON object with exactly these keys:
 {"questions": [{"question_id": "exact supplied ID", "max_points": null,
  "evidence": "exact printed evidence, or empty", "marking_instructions": ""}],
  "problem_max_points": null, "problem_evidence": "",
@@ -64,18 +63,18 @@ def _response(value, expected=None):
     if (not isinstance(value, dict) or set(value) != RESPONSE_FIELDS
             or not isinstance(value["questions"], list) or not 1 <= len(value["questions"]) <= 500
             or not _maximum(value["problem_max_points"])
-            or not bounded_text(value["problem_evidence"], 2000, empty=value["problem_max_points"] is None)
-            or not bounded_text(value["marking_instructions"], 2000, empty=True)
+            or not bounded_text(value["problem_evidence"], None, empty=value["problem_max_points"] is None)
+            or not bounded_text(value["marking_instructions"], None, empty=True)
             or type(value["supported"]) is not bool
-            or not bounded_text(value["reason"], 2000, empty=value["supported"])):
+            or not bounded_text(value["reason"], None, empty=value["supported"])):
         raise HarnessError("Invalid printed marking information.")
     seen = set()
     for question in value["questions"]:
         if (not isinstance(question, dict) or set(question) != QUESTION_FIELDS
                 or not valid_question_id(question["question_id"]) or question["question_id"] in seen
                 or not _maximum(question["max_points"])
-                or not bounded_text(question["evidence"], 2000, empty=question["max_points"] is None)
-                or not bounded_text(question["marking_instructions"], 2000, empty=True)):
+                or not bounded_text(question["evidence"], None, empty=question["max_points"] is None)
+                or not bounded_text(question["marking_instructions"], None, empty=True)):
             raise HarnessError("Invalid printed question points.")
         seen.add(question["question_id"])
     if expected is not None and seen != set(expected):
@@ -89,7 +88,7 @@ def validate_marking(marking):
             or marking["policy"] != POLICY or not isinstance(marking["batches"], list)
             or not 1 <= len(marking["batches"]) <= 500
             or not isinstance(marking["warnings"], list) or len(marking["warnings"]) > 1501
-            or any(not bounded_text(warning, 2000) for warning in marking["warnings"])):
+            or any(not bounded_text(warning, None) for warning in marking["warnings"])):
         raise HarnessError("Invalid saved printed marking information.")
     batches, questions = set(), set()
     for batch in marking["batches"]:
@@ -198,7 +197,7 @@ def prepare_pdf_marking(run, materials, cases, inventory, client, *, progress=No
                  "latency_seconds": round(time.monotonic() - started, 4)}
         marking["batches"].append(saved)
         if not response["supported"]:
-            marking["warnings"].append((batch["label"] + ": " + response["reason"])[:2000])
+            marking["warnings"].append(batch["label"] + ": " + response["reason"])
         maxima = [question["max_points"] for question in response["questions"]]
         parent_maximum = response["problem_max_points"]
         if parent_maximum is not None and all(value is None for value in maxima):

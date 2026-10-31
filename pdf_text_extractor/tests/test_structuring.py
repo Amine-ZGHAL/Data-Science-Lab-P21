@@ -5,7 +5,6 @@ import hashlib
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 import structuring
 from structuring import StructuringError, structure_documents, validate_exam_id
@@ -167,12 +166,12 @@ class StructuringTests(unittest.TestCase):
         self.assertTrue(any("no OCR text" in warning for warning in bundle["metadata"]["reference_warnings"]))
         self.assertNotIn("REFERENCE-ONLY-WARNING-SENTINEL", json.dumps(bundle["questions"]))
 
-    def test_input_limits_and_exam_id_fail_before_calls(self):
+    def test_invalid_source_text_and_exam_id_fail_before_calls(self):
         for identifier in ("../escape", "bad/name", "", ".", "a" * 81, None, "a\n"):
             with self.subTest(identifier=identifier), self.assertRaises(StructuringError):
                 validate_exam_id(identifier)
         self.assertEqual(validate_exam_id("ETH-2026_exam.1"), "ETH-2026_exam.1")
-        variants = [None, "", " ", "x\x00", "\ud800", "é" * (3 * 1024 * 1024)]
+        variants = [None, "", " ", "x\x00", "\ud800"]
         for text in variants:
             client = FakeClient()
             with self.subTest(kind=type(text)), self.assertRaises(StructuringError):
@@ -184,22 +183,57 @@ class StructuringTests(unittest.TestCase):
                 structure_documents(client, EXAM, exam_id="test", **{name: ""})
             self.assertFalse(client.calls)
 
-    def test_combined_request_bound_checked_before_reference_call(self):
-        client = FakeClient(completion(question_response()))
-        with patch.object(structuring, "MAX_REQUEST_BYTES", 12_000), self.assertRaises(StructuringError):
-            structure_documents(client, EXAM, exam_id="test", solutions_markdown="x" * 20_000)
-        self.assertEqual(len(client.calls), 1)
+    def test_source_documents_can_exceed_former_four_mib_limit(self):
+        padding = "é" * (3 * 1024 * 1024)
+        exam, solutions, rubric = (text + padding for text in (EXAM, SOLUTIONS, RUBRIC))
+        client = FakeClient(completion(question_response()), completion(reference_response()))
+        bundle = structure_documents(client, exam, exam_id="test", solutions_markdown=solutions,
+                                     rubric_markdown=rubric)
+        first = json.loads(client.calls[0][0][1]["content"])
+        second = json.loads(client.calls[1][0][1]["content"])
+        self.assertEqual(first["exam_markdown"], exam)
+        self.assertEqual(second["solutions_markdown"], solutions)
+        self.assertEqual(second["rubric_markdown"], rubric)
+        self.assertEqual(bundle["metadata"]["source_sha256"], {
+            name: hashlib.sha256(text.encode()).hexdigest()
+            for name, text in (("exam", exam), ("solutions", solutions), ("rubric", rubric))})
 
-    def test_output_size_limit_and_bad_model_id(self):
+    def test_combined_request_can_exceed_former_thirty_two_mib_cap(self):
+        payload = {"context": "x" * (32 * 1024 * 1024 + 1)}
         client = FakeClient(completion(question_response()))
-        with patch.object(structuring, "MAX_OUTPUT_BYTES", 10), self.assertRaises(StructuringError):
-            structure_documents(client, EXAM, exam_id="test")
+        response = structuring._Requests(client).complete("Invented structuring instructions", payload)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(response, question_response())
+        self.assertEqual(json.loads(client.calls[0][0][1]["content"]), payload)
+        self.assertIsNone(client.calls[0][1])
+
+    def test_generated_question_text_can_exceed_former_output_caps(self):
+        response = question_response()
+        response["context"] = "x" * (8 * 1024 * 1024 + 1)
+        response["questions"][0]["question"] = "q" * 100_001
+        response["questions"][0]["choices"][0]["text"] = "c" * 10_001
+        response["warnings"] = ["w" * 2001]
+        bundle = structure_documents(FakeClient(completion(response)), EXAM, exam_id="test")
+        self.assertEqual(bundle["questions"]["context"], response["context"])
+        self.assertEqual(bundle["questions"]["questions"], response["questions"])
+        self.assertIn(response["warnings"][0], bundle["questions"]["warnings"])
+
+    def test_bad_model_id_rejected_before_calls(self):
         for model in (None, "", "m\n", "m" * 513):
             client = FakeClient()
             client.model = model
             with self.subTest(model=model), self.assertRaises(StructuringError):
                 structure_documents(client, EXAM, exam_id="test")
             self.assertFalse(client.calls)
+
+    def test_generated_reference_text_has_no_length_ceiling(self):
+        response = reference_response()
+        response["solutions"][0]["solution"] = "s" * 100_001
+        response["rubrics"][0]["criteria"][0]["description"] = "r" * 10_001
+        client = FakeClient(completion(question_response()), completion(response))
+        bundle = structure_documents(client, EXAM, exam_id="test", solutions_markdown=SOLUTIONS, rubric_markdown=RUBRIC)
+        self.assertEqual(bundle["solutions"]["solutions"], response["solutions"])
+        self.assertEqual(bundle["rubric"]["rubrics"], response["rubrics"])
 
     def test_invalid_question_schema_and_labels_rejected(self):
         variants = []

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .grading_adapters import StructuredAnswerAdapter, build_cases
-from .grading_contracts import (MAX_CONTEXT_BYTES, MAX_ITEMS, bounded_text,
+from .grading_contracts import (MAX_ITEMS, bounded_text,
                                 valid_question_id, validate_materials, validate_rubric)
 from .storage import HarnessError, finite_number
 from .image_assets import image_paths, validate_image_snapshots
@@ -24,7 +24,7 @@ def _header(document, fields, exam_id=None):
             or (exam_id is not None and document["exam_id"] != exam_id)
             or type(document["review_required"]) is not bool
             or not isinstance(document["warnings"], list) or len(document["warnings"]) > 200
-            or any(not bounded_text(warning, 2000) for warning in document["warnings"])):
+            or any(not bounded_text(warning) for warning in document["warnings"])):
         raise HarnessError("Invalid structured document or mismatched exam ID.")
     return {"schema_version": 1, "exam_id": document["exam_id"],
             "review_required": document["review_required"], "warnings": list(document["warnings"])}
@@ -48,8 +48,6 @@ def _question_text(question):
     if question["choices"]:
         text += "\n\nChoices:\n" + "\n".join(
             choice["label"] + ". " + choice["text"] for choice in question["choices"])
-    if not bounded_text(text):
-        raise HarnessError("A structured question with its choices exceeds the grading text limit.")
     return text
 
 
@@ -74,7 +72,7 @@ def validate_questions(document: object) -> dict:
         for choice in item["choices"]:
             if (not isinstance(choice, dict) or set(choice) != {"label", "text"}
                     or not _label(choice["label"]) or "," in choice["label"]
-                    or choice["label"].strip() in labels or not bounded_text(choice["text"], 10_000)):
+                    or choice["label"].strip() in labels or not bounded_text(choice["text"])):
                 raise HarnessError("Invalid or duplicate structured answer choice.")
             labels.add(choice["label"].strip())
             choices.append({"label": choice["label"].strip(), "text": choice["text"]})
@@ -91,8 +89,6 @@ def _reference_text(solution):
     text = solution["solution"]
     if solution["selected_option"] is not None:
         text += "\n\nSelected option: " + solution["selected_option"]
-    if not bounded_text(text):
-        raise HarnessError("A structured solution exceeds the grading text limit.")
     return text
 
 
@@ -115,7 +111,7 @@ def validate_documents(questions: object, solutions: object = None, rubric: obje
             if (not isinstance(item, dict)
                     or set(item) != {"question_id", "solution", "selected_option", "source_pages"}
                     or not isinstance(item["question_id"], str) or item["question_id"] not in inventory
-                    or item["question_id"] in seen or not bounded_text(item["solution"])
+                    or item["question_id"] in seen or not bounded_text(item["solution"], None)
                     or (item["selected_option"] is not None
                         and not bounded_text(item["selected_option"], 100))):
                 raise HarnessError("Invalid, unknown or duplicate structured solution.")
@@ -166,10 +162,7 @@ def render_questions(document: object) -> str:
         parts.append(_question_text(question))
         if question.get("images"):
             parts.append("Question diagrams:\n" + "\n".join(question["images"]))
-    rendered = "\n\n".join(parts) + "\n"
-    if len(rendered.encode("utf-8")) > MAX_CONTEXT_BYTES:
-        raise HarnessError("Rendered structured exam exceeds the exam input size limit.")
-    return rendered
+    return "\n\n".join(parts) + "\n"
 
 
 def _labels(item):

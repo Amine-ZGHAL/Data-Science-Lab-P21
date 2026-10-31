@@ -24,18 +24,18 @@ class ClientConfigurationTests(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
-    def test_existing_configuration_uses_long_exam_wait_without_file_edits(self):
+    def test_existing_configuration_has_no_local_socket_timeouts(self):
         with patch("eth_harness.__main__.load_env", return_value=self.config):
             client = make_client(Path("/synthetic-config-root"), "solver")
-        self.assertEqual(client.timeout, 3600)
-        self.assertEqual(client.connect_timeout, 30)
+        self.assertIsNone(client.timeout)
+        self.assertIsNone(client.connect_timeout)
 
-    def test_response_timeout_override_preserves_short_connection_limit(self):
+    def test_legacy_response_timeout_is_ignored_without_private_file_edits(self):
         self.config["SWISSAI_TIMEOUT_SECONDS"] = "1200"
         with patch("eth_harness.__main__.load_env", return_value=self.config):
             client = make_client(Path("/synthetic-config-root"), "solver", model="selected-model")
-        self.assertEqual(client.timeout, 1200)
-        self.assertEqual(client.connect_timeout, 30)
+        self.assertIsNone(client.timeout)
+        self.assertIsNone(client.connect_timeout)
         self.assertEqual(client.model, "selected-model")
 
     def test_extractor_role_uses_its_own_model(self):
@@ -54,9 +54,9 @@ class ClientConfigurationTests(unittest.TestCase):
             root = Path(directory)
             shutil.copyfile(SOURCE / ".env.example", root / ".env")
             config = load_env(root)
-        self.assertEqual(config["SWISSAI_TIMEOUT_SECONDS"], "3600")
+        self.assertNotIn("SWISSAI_TIMEOUT_SECONDS", config)
 
-    def test_timeout_from_file_and_environment_reaches_client(self):
+    def test_legacy_timeouts_from_file_and_environment_are_ignored(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text(
@@ -64,12 +64,13 @@ class ClientConfigurationTests(unittest.TestCase):
                 "SWISSAI_SOLVER_MODEL=invented-model\n"
                 "SWISSAI_TIMEOUT_SECONDS=600\n"
             )
-            for environment, expected in (({}, 600), ({"SWISSAI_TIMEOUT_SECONDS": "1200"}, 1200),
-                                          ({"SWISSAI_TIMEOUT_SECONDS": "3600"}, 3600)):
-                with self.subTest(timeout=expected), patch.dict("os.environ", environment, clear=True):
+            for environment in ({}, {"SWISSAI_TIMEOUT_SECONDS": "1200"},
+                                {"SWISSAI_TIMEOUT_SECONDS": "3600"},
+                                {"SWISSAI_TIMEOUT_SECONDS": "10000000"}):
+                with self.subTest(environment=environment), patch.dict("os.environ", environment, clear=True):
                     client = make_client(root, "solver")
-                self.assertEqual(client.timeout, expected)
-                self.assertEqual(client.connect_timeout, 30)
+                self.assertIsNone(client.timeout)
+                self.assertIsNone(client.connect_timeout)
 
     def test_unknown_or_malformed_env_settings_still_fail_without_echoing_content(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
@@ -80,15 +81,14 @@ class ClientConfigurationTests(unittest.TestCase):
                     load_env(root)
                 self.assertEqual(str(raised.exception), "Unsupported .env setting; use the supplied template.")
 
-    def test_bad_timeout_configuration_is_rejected_without_echoing_values(self):
+    def test_unused_legacy_timeout_values_do_not_block_requests(self):
         for value in ("", "invented-private-value", "nan", "inf", "-1", "0", "3601"):
             with self.subTest(value=value):
                 self.config["SWISSAI_TIMEOUT_SECONDS"] = value
-                with patch("eth_harness.__main__.load_env", return_value=self.config), self.assertRaises(HarnessError) as raised:
-                    make_client(Path("/synthetic-config-root"), "solver")
-                self.assertIn("SWISSAI_TIMEOUT_SECONDS", str(raised.exception))
-                self.assertNotIn("invented-private", str(raised.exception))
-                self.assertNotIn("invented-config-key", str(raised.exception))
+                with patch("eth_harness.__main__.load_env", return_value=self.config):
+                    client = make_client(Path("/synthetic-config-root"), "solver")
+                self.assertIsNone(client.timeout)
+                self.assertIsNone(client.connect_timeout)
 
     def test_explicit_glm_reasoning_effort_is_forwarded_from_ui_selection(self):
         with patch("eth_harness.__main__.load_env", return_value=self.config):

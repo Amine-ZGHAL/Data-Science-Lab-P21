@@ -78,6 +78,11 @@
   function atCapacity() { return state.jobs.size >= state.maxActiveJobs; }
   function startingBlocked() { return state.submitting || atCapacity(); }
   function currentAssessmentActive() { return [...state.jobs.values()].some((job) => job.kind === "assessment" && job.run_id === state.run?.id); }
+  function currentSolverActive() { return [...state.jobs.values()].some((job) => job.kind !== "assessment" && (job.source_run_id === state.run?.id || job.run_id === state.run?.id)); }
+  function solverRetryBlocked() { return !state.run || state.run.status === "running" || startingBlocked() || state.demoOnly || state.saving || currentSolverActive() || currentAssessmentActive(); }
+  function syncSolverRetryControls() {
+    document.querySelectorAll(".solver-part-retry").forEach((button) => { button.disabled = solverRetryBlocked(); });
+  }
   function renderJobs() {
     const jobs = [...state.jobs.values()]; state.busy = !!jobs.length;
     $("job-status").hidden = !jobs.length;
@@ -117,6 +122,7 @@
     $("connection-label").textContent = state.loading ? "Connecting locally…" : state.demoOnly ? "Local · Demo mode" : "Local · Swiss AI";
     $("demo-notice").hidden = !state.demoOnly || state.loading;
     syncAssessmentControls();
+    syncSolverRetryControls();
     syncPDFControls();
   }
   function renderExams() {
@@ -489,7 +495,7 @@
     return !!state.run && ["ok", "truncated"].includes(state.run.status) && !!state.run.answers?.length;
   }
   function syncAssessmentControls() {
-    const disabled = state.demoOnly || startingBlocked() || currentAssessmentActive() || state.saving || state.assessmentLoading || !assessmentAllowed();
+    const disabled = state.demoOnly || startingBlocked() || currentAssessmentActive() || currentSolverActive() || state.saving || state.assessmentLoading || !assessmentAllowed();
     $("assessment-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
     $("custom-test-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = disabled; });
     $("test-custom-answers").disabled = disabled || !state.customAnswers.some((item) => item.selected);
@@ -818,6 +824,11 @@
           const referenceLabel = generated ? `Generated reference${result.reference_reused ? " · reused from the previous assessment" : ""} · provisional, may contain errors` : "Reference used for this assessment";
           reference.append(element("summary", "", referenceLabel), element("pre", "markdown-source", result.reference_solution)); card.append(reference);
         }
+        if (failed) {
+          const retry = element("button", "secondary-button assessment-part-retry", "Retry this grade"); retry.type = "button"; retry.dataset.action = "retry"; retry.dataset.questionId = result.question_id;
+          retry.title = "Grade only this answer again, using the saved model and materials. Other results and the original assessment are preserved.";
+          retry.addEventListener("click", () => retryAssessment(assessment.id, result.question_id)); card.append(retry);
+        }
         if (!isTest && canUseMarks(result)) {
           const use = element("button", "secondary-button", "Use proposed marks"); use.type = "button"; use.dataset.action = "copy";
           use.title = "Replace this part’s marks in your manual draft. Notes are preserved; nothing is saved or finalized.";
@@ -879,15 +890,35 @@
       if (state.run?.id === runId && version === state.assessmentVersion) { state.assessmentLoading = false; renderModelScore(); }
     }
   }
-  async function retryAssessment(id) {
-    if (startingBlocked() || currentAssessmentActive() || state.demoOnly || state.saving || !assessmentAllowed()) return;
+  async function retryAssessment(id, questionId = null) {
+    if (startingBlocked() || currentAssessmentActive() || currentSolverActive() || state.demoOnly || state.saving || state.assessmentLoading || !assessmentAllowed()) return;
     const runId = state.run.id; const examId = state.exam?.id; const title = state.exam?.title;
     state.submitting = true; syncControls(); assessmentError();
     try {
-      const result = await api("/api/exam-assess-retry", {assessment_id: id});
-      trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, stage: "Retrying failed assessments…"});
+      const result = await api("/api/exam-assess-retry", {assessment_id: id, ...(questionId ? {question_id: questionId} : {})});
+      trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, stage: questionId ? "Retrying this grade…" : "Retrying failed assessments…"});
       if (state.run?.id === runId) await loadAssessments();
     } catch (error) { assessmentError(error.message); }
+    finally { state.submitting = false; syncControls(); }
+  }
+  function solverPartRetry(run, part, batch = false) {
+    const button = element("button", "secondary-button solver-part-retry", batch ? "Retry this page group" : "Retry this question"); button.type = "button";
+    button.dataset[batch ? "batchId" : "questionId"] = batch ? part.batch_id : part.question_id;
+    button.title = batch ? "Send only this page group again. All its subparts are replaced together; other groups and the original run are preserved." : "Solve only this question again, using the saved model and inputs. Other answers and the original run are preserved.";
+    button.disabled = solverRetryBlocked(); button.addEventListener("click", () => retrySolverPart(run, part, batch)); return button;
+  }
+  async function retrySolverPart(run, part, batch) {
+    if (state.run?.id !== run.id || solverRetryBlocked() || !(await canLeave())) return;
+    if (state.run?.id !== run.id || solverRetryBlocked()) return;
+    const version = state.viewVersion; const examId = state.exam?.id; const title = state.exam?.title;
+    const submittedDraft = JSON.stringify([state.draft, state.materials, state.customAnswers]);
+    state.submitting = true; syncControls(); errorAt("page-error");
+    try {
+      const result = await api("/api/exam-run-retry", {run_id: run.id, [batch ? "batch_id" : "question_id"]: batch ? part.batch_id : part.question_id});
+      if (version === state.viewVersion && state.run?.id === run.id && submittedDraft === JSON.stringify([state.draft, state.materials, state.customAnswers])) renderRun(run, true);
+      trackJob({id: result.job_id, exam_id: examId, run_id: run.id, source_run_id: run.id, kind: batch ? "pdf" : "exam", title, model: run.model, originVersion: version,
+        stage: batch ? "Retrying this page group…" : "Retrying this question…"});
+    } catch (error) { errorAt("page-error", error.message); }
     finally { state.submitting = false; syncControls(); }
   }
   function renderAnswers() {
@@ -966,7 +997,11 @@
         answerBlock.append(element("p", "answer-text question-answer-text", answer.answer || "No answer returned.")); body.append(answerBlock);
       });
       const raw = element("details", "assessment-reference"); raw.append(element("summary", "", "Original response"), element("pre", "markdown-source", item.raw_response || "No response was saved for this page group."));
-      body.append(raw); record.append(body); container.append(record);
+      body.append(raw);
+      if (["failed", "truncated", "invalid_output", "pending", "running", "missing"].includes(item.status)) {
+        body.append(solverPartRetry(run, item, true), element("p", "field-hint", "Only this page group is requested again. All its subparts are replaced together in a new run; other groups are reused."));
+      }
+      record.append(body); container.append(record);
     });
   }
   function renderQuestionResults(run, reset = false) {
@@ -1011,7 +1046,9 @@
       }
       const raw = element("details", "assessment-reference");
       raw.append(element("summary", "", "Original response"), element("pre", "markdown-source", item.raw_response || "No response was saved for this question."));
-      body.append(raw); record.append(body); container.append(record);
+      body.append(raw);
+      if (run.execution_mode === "per_question" && ["failed", "truncated", "invalid_output", "pending", "running", "missing"].includes(item.status)) body.append(solverPartRetry(run, item));
+      record.append(body); container.append(record);
     });
   }
   function renderRun(run, resetMaterials = false) {
@@ -1026,6 +1063,7 @@
     const diagnostics = run.response_diagnostics || {};
     $("run-meta").textContent = [
       datetime(run.created_at), executionLabel(run), `${quantity(run.latency_seconds)} s`,
+      run.parent_id ? "Partial retry · original run preserved" : null,
       tokens !== undefined ? `${quantity(tokens, 0)} output tokens` : null,
       reasoningLabel(run), run.finish_reason ? `Finish: ${run.finish_reason}` : null,
       typeof diagnostics.reasoning_tokens === "number" ? `${quantity(diagnostics.reasoning_tokens, 0)} reasoning tokens` : diagnostics.reasoning_present ? "Reasoning reported" : null,

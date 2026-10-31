@@ -67,6 +67,16 @@ class FakeClient:
 
 
 class ContractTests(unittest.TestCase):
+    def test_long_solver_answer_and_reference_are_valid_grading_material(self):
+        long_text = "Invented worked solution. " * 5000
+        run = example_run()
+        run["answers"][0]["answer"] = long_text
+        selected = materials()
+        selected[0]["reference_solution"] = long_text
+        case = build_cases(run, selected)[0]
+        self.assertEqual(case["answer"]["text"], long_text)
+        self.assertEqual(case["reference_solution"], long_text)
+
     def test_cases_and_materials_are_detached(self):
         case = example_case()
         case["rubric"] = rubric()
@@ -83,7 +93,7 @@ class ContractTests(unittest.TestCase):
     def test_materials_reject_extra_unknown_and_duplicate_fields(self):
         variants = [[], materials() * 501, materials() * 2]
         for field, value in [("answer_id", "../wrong"), ("question", None),
-                             ("reference_solution", "a" * 100001), ("rubric", {}),
+                             ("reference_solution", None), ("rubric", {}),
                              ("extra", "unexpected")]:
             item = materials()
             item[0][field] = value
@@ -106,15 +116,25 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(HarnessError):
             validate_materials(item)
 
-    def test_materials_total_size_is_bounded(self):
+    def test_materials_total_size_has_no_local_ceiling(self):
         items = [{**materials()[0], "answer_id": str(i), "question": "x" * 100_000}
                  for i in range(45)]
-        with self.assertRaises(HarnessError):
-            validate_materials(items)
+        self.assertGreater(len(json.dumps(items).encode("utf-8")), 4 * 1024 * 1024)
+        self.assertEqual(validate_materials(items), items)
+
+    def test_long_question_and_multibyte_context_pass_into_grading_unchanged(self):
+        run = example_run()
+        run["exam_markdown"] = "é" * (3 * 1024 * 1024)
+        selected = materials()
+        selected[0]["question"] = "Invented long question. " * 5000
+        case = build_cases(run, selected)[0]
+        self.assertEqual(case["context"], run["exam_markdown"])
+        self.assertEqual(case["question"], selected[0]["question"])
+        self.assertEqual(validate_case(case), case)
 
     def test_canonical_contract_rejects_metadata_and_bad_answer(self):
         variants = []
-        for field, value in [("question", ""), ("context", "é" * (3 * 1024 * 1024)),
+        for field, value in [("question", ""), ("context", "invalid\x00context"),
                              ("question_id", "wrong/name"), ("answer", "unstructured"),
                              ("model", "identity"), ("reference_solution", "\ud800")]:
             case = example_case()
@@ -188,6 +208,38 @@ class AdapterTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_long_generated_reference_and_grading_reasons_have_no_text_ceiling(self):
+        long_reference = "Invented independent solution. " * 5000
+        long_reason = "Invented grading evidence. " * 1000
+        long_review = "Invented review explanation. " * 1000
+        client = FakeClient(completion(reference(reference_solution=long_reference, reason=long_reason)),
+                            completion(assessment(reason=long_reason, review_required=True,
+                                                  review_reason=long_review)))
+        result = GradingPipeline(client).grade(example_case())
+        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(result["reference_solution"], long_reference)
+        self.assertEqual(result["reason"], long_reason)
+        self.assertTrue(result["review_reason"].endswith(long_review))
+        self.assertEqual(validate_result(result, example_case()), result)
+        resumed = GradingPipeline(FakeClient(completion(assessment()))).grade(
+            example_case(), generated_reference=long_reference)
+        self.assertEqual(resumed["api_calls"], 1)
+        self.assertEqual(resumed["reference_solution"], long_reference)
+
+    def test_long_rubric_evidence_and_review_have_no_text_ceiling(self):
+        case = example_case()
+        case["rubric"] = rubric()
+        evidence = "Invented criterion evidence. " * 1000
+        review = "Invented rubric review. " * 1000
+        response = {"scores": [{"criterion_id": criterion["id"], "points": criterion["max_points"],
+                                 "reason": evidence} for criterion in case["rubric"]],
+                    "review_required": True, "review_reason": review}
+        result = GradingPipeline(FakeClient(completion(response))).grade(case)
+        self.assertEqual(result["points"], 5)
+        self.assertEqual(result["review_reason"], review)
+        self.assertTrue(all(score["reason"] == evidence for score in result["scores"]))
+        self.assertEqual(validate_result(result, case), result)
+
     def test_rubric_scores_are_validated_summed_and_ordered_locally(self):
         case = example_case()
         case["rubric"] = rubric()
@@ -307,7 +359,7 @@ class PipelineTests(unittest.TestCase):
                     completion(assessment(), finish="length"), completion(assessment(points=10)),
                     completion(assessment(verdict="maybe")), completion(assessment(review_required="true")),
                     completion(assessment(review_required=True)), completion(assessment(verdict="unassessable")),
-                    completion(assessment(reason="")), completion(assessment(reason="x" * 10001)),
+                    completion(assessment(reason="")),
                     Completion('{"verdict":"correct","verdict":"incorrect"}', 1, 1, "stop")]
         for response in variants:
             client = FakeClient(response)
@@ -363,7 +415,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_reused_reference_requires_reference_free_mode_and_valid_text(self):
         client = FakeClient()
-        for reference_text in ("", " ", 5, "x" * 100001, "\ud800"):
+        for reference_text in ("", " ", 5, "\ud800"):
             with self.subTest(reference_text=type(reference_text)), self.assertRaises(HarnessError):
                 GradingPipeline(client).grade(example_case(), generated_reference=reference_text)
         for material in ("rubric", "reference_solution"):
