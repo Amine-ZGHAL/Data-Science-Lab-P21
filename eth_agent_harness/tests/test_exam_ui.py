@@ -210,4 +210,5 @@ class ExamHTTPTests(fixtures.UITestCase):
             status, _, body = self.request("/api/status")
         self.assertEqual(status, 200)
         self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job", "active_jobs",
-                                                "max_active_jobs", "rate_limit"})
+                                                "max_active_jobs", "rate_limit", "can_delete_runs"})
+        self.assertIs(json.loads(body)["can_delete_runs"], True)

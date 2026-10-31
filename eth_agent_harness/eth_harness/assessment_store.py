@@ -322,18 +322,14 @@ class AssessmentStore:
 
     def retryable(self, identifier, *, question_id=None):
         record = self.get(identifier)
-        if record["status"] == "complete":
+        if question_id is None and record["status"] == "complete":
             raise HarnessError("This assessment has no failed or unfinished answers to retry.")
         if record["prompt_version"] not in {PROMPT_VERSION, MAJORITY_PROMPT_VERSION}:
             raise HarnessError("The grading method has changed. Start a new assessment instead.")
         if question_id is not None:
             if (not valid_question_id(question_id)
                     or question_id not in {case["question_id"] for case in record["cases"]}):
-                raise HarnessError("Select a failed or unfinished answer from this assessment.")
-            previous = next((item for item in record["results"]
-                             if item["question_id"] == question_id), None)
-            if previous is not None and previous["status"] != "failed":
-                raise HarnessError("This answer already has a completed assessment.")
+                raise HarnessError("Select an answer from this assessment.")
         return record
 
     def retry(self, identifier, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY,
@@ -349,8 +345,8 @@ class AssessmentStore:
         record.update(id="assessment_" + uuid.uuid4().hex, parent_id=parent["id"],
                       created_at=datetime.now(timezone.utc).isoformat(), status="running",
                       budget=pipeline.budget)
-        # Keep failed checkpoints until replaced, including an independent
-        # reference already generated before a failed comparison request.
+        # Keep checkpoints until replaced, including a saved independent
+        # reference. An explicit selection requests a fresh grade at any status.
         record["summary"] = _summary(record["cases"], record["results"])
         return self._execute(record, pipeline, progress, concurrency=concurrency,
                              question_id=question_id)
@@ -363,8 +359,9 @@ class AssessmentStore:
     def _execute(self, record, pipeline, progress, *, concurrency=MAX_ANSWER_CONCURRENCY,
                  question_id=None):
         completed = {item["question_id"] for item in record["results"] if item["status"] != "failed"}
-        todo = [case for case in record["cases"] if case["question_id"] not in completed
-                and (question_id is None or case["question_id"] == question_id)]
+        todo = [case for case in record["cases"]
+                if (case["question_id"] == question_id if question_id is not None
+                    else case["question_id"] not in completed)]
         workers = min(concurrency, len(todo)) if todo else 1
         record["answer_concurrency"] = workers
         self._write(record)  # Freeze grading inputs and any point readings before voting.

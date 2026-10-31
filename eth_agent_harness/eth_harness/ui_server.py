@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .client import ClientError, Completion
 from .assessment_store import AssessmentStore, validate_settings
+from .run_deletion import delete_runs, validate_run_ids
 from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
 from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
@@ -86,6 +87,7 @@ class UIApp:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._active: dict[str, None] = {}
+        self._deleted_runs: set[str] = set()
         self._request_limiter = RequestLimiter()
         self.pdf_library = PdfLibrary(None if demo_only else pdf_folder)
         if demo_only:
@@ -113,6 +115,8 @@ class UIApp:
     def _start(self, worker, *, kind="legacy", exam_id=None, run_id=None, model=None,
                source_run_id=None, retry_part=None, assessment_id=None, source_running=False):
         with self._lock:
+            if run_id in self._deleted_runs or source_run_id in self._deleted_runs:
+                raise HarnessError("This saved run was deleted. Refresh the history before starting another action.")
             if len(self._active) >= MAX_ACTIVE_JOBS:
                 raise HarnessError("Four experiments are already running. Wait for one to finish before starting another.")
             active = [self._jobs[identifier] for identifier in self._active]
@@ -189,7 +193,7 @@ class UIApp:
     def status(self):
         """Operational metadata only; never reads catalog, results or credentials."""
         with self._lock:
-            return {"demo_only": self.demo_only, "busy": bool(self._active),
+            return {"demo_only": self.demo_only, "busy": bool(self._active), "can_delete_runs": True,
                     "active_job": next(iter(self._active), None),
                     "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
                     "max_active_jobs": MAX_ACTIVE_JOBS,
@@ -298,6 +302,34 @@ class UIApp:
     def exam_run_detail(self, identifier):
         return self.exam_store.run(identifier)
 
+    def delete_exam_runs(self, payload):
+        if not isinstance(payload, dict) or set(payload) != {"run_ids"}:
+            raise HarnessError("Select the saved exam runs to delete.")
+        identifiers = validate_run_ids(payload["run_ids"])
+        selected = set(identifiers)
+        # Serialize deletion with job admission and local manual grade saves.
+        # A queued action holding an older snapshot cannot recreate a deleted run.
+        with self._lock:
+            active = [self._jobs[identifier] for identifier in self._active]
+            if any(job.get("run_id") in selected or job.get("source_run_id") in selected for job in active):
+                raise HarnessError("Wait for the selected run's solving or grading to finish before deleting it.")
+            solver_jobs = [job for job in active if job.get("kind") in {"exam", "pdf", "demo"}]
+            if solver_jobs:
+                for identifier in identifiers:
+                    try:
+                        record = self.exam_store.run(identifier)
+                    except HarnessError:
+                        if any(job.get("run_id") is None for job in solver_jobs):
+                            raise HarnessError("Wait for the current solver run to finish before deleting an unreadable record.") from None
+                        continue
+                    if (record["status"] == "running"
+                            and any(job.get("exam_id") == record["exam_id"] for job in solver_jobs)):
+                        raise HarnessError("Wait for the selected run's solver to finish before deleting it.")
+            result = delete_runs(self.exam_store, self.assessment_store, identifiers)
+            self._deleted_runs.update(result["deleted_ids"])
+            return {"deleted_run_ids": result["deleted_ids"], "deleted_assessments": result["assessment_count"],
+                    "warnings": result.get("warnings", [])}
+
     def exam_assessments(self, identifier):
         run = self.exam_store.run(identifier)
         history = self.assessment_store.for_run(run)
@@ -381,7 +413,7 @@ class UIApp:
             raise HarnessError("Select one saved assessment to retry.")
         options = {"question_id": payload["question_id"]} if "question_id" in payload else {}
         if "question_id" in payload and not isinstance(payload["question_id"], str):
-            raise HarnessError("Select one failed answer to grade again.")
+            raise HarnessError("Select one answer to grade again.")
         parent = self.assessment_store.retryable(payload["assessment_id"], **options)
         # Confirm its solver snapshot remains available for the results screen.
         self.exam_store.run(parent["run_id"])
@@ -823,6 +855,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     result = app.start_exam_run(payload)
                 elif self.path == "/api/exam-run-retry":
                     result = app.retry_exam_run(payload)
+                elif self.path == "/api/exam-runs-delete":
+                    result = app.delete_exam_runs(payload)
                 elif self.path == "/api/manual-grade":
                     result = app.manual_grade(payload)
                 elif self.path == "/api/exam-assess":

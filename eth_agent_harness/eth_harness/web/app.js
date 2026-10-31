@@ -11,6 +11,7 @@
     assessmentVersion: 0, pendingMaterials: null, structured: null,
     customAnswers: [], customDirty: false, pendingTest: null,
     pdfMode: false,
+    selectedRuns: new Set(), deletingRuns: false, pendingDeleteRuns: [], canDeleteRuns: false,
     pdf: {documents: [], document: null, solution: null, batches: [], sequence: 0, loading: false, libraryLoaded: false, previewLoading: false, previewVersion: 0, images: [], previewPages: [], dirty: false},
   };
   function element(tag, className, text) {
@@ -60,7 +61,7 @@
     return {ok: "Baseline", failed: "Failed", truncated: "Truncated", invalid_output: "Review response", running: "Running"}[run?.status] || "Baseline";
   }
   async function canLeave(includePDF = false) {
-    if (state.saving) return false;
+    if (state.saving || state.deletingRuns) return false;
     if (!state.dirty && !state.materialsDirty && !state.customDirty && !(includePDF && state.pdf.dirty)) return true;
     if (state.leaveResolve) return false;
     $("unsaved-dialog").showModal();
@@ -76,9 +77,30 @@
     $("menu-button").setAttribute("aria-expanded", "false");
   }
   function atCapacity() { return state.jobs.size >= state.maxActiveJobs; }
-  function startingBlocked() { return state.submitting || atCapacity(); }
+  function startingBlocked() { return state.submitting || state.deletingRuns || atCapacity(); }
   function currentAssessmentActive() { return [...state.jobs.values()].some((job) => job.kind === "assessment" && job.run_id === state.run?.id); }
   function currentSolverActive() { return [...state.jobs.values()].some((job) => job.kind !== "assessment" && (job.source_run_id === state.run?.id || job.run_id === state.run?.id)); }
+  function runActive(run) {
+    return run.status === "running" || [...state.jobs.values()].some((job) => job.run_id === run.id || job.source_run_id === run.id
+      || (job.exam_id === state.exam?.id && !job.run_id && !job.source_run_id));
+  }
+  function runDeleteBlocked(run) { return !state.canDeleteRuns || state.deletingRuns || state.saving || state.submitting || runActive(run); }
+  function syncRunDeleteControls() {
+    const runs = state.exam?.runs || [];
+    document.querySelectorAll(".run-delete,.run-select").forEach((control) => {
+      const run = runs.find((item) => item.id === control.dataset.runId);
+      control.disabled = !run || runDeleteBlocked(run);
+    });
+    const selected = runs.filter((run) => state.selectedRuns.has(run.id));
+    $("delete-selected-runs").textContent = `Delete selected${selected.length ? ` (${selected.length})` : ""}`;
+    $("delete-selected-runs").disabled = !selected.length || selected.some(runDeleteBlocked);
+    const available = runs.filter((run) => !runDeleteBlocked(run));
+    $("select-history-runs").textContent = available.length && available.every((run) => state.selectedRuns.has(run.id)) ? "Clear selection" : "Select all runs";
+    $("select-history-runs").disabled = !runs.some((run) => !runDeleteBlocked(run));
+    $("delete-runs-unavailable").hidden = state.loading || state.canDeleteRuns;
+    $("confirm-delete-runs").disabled = state.deletingRuns;
+    $("cancel-delete-runs").disabled = state.deletingRuns;
+  }
   function solverRetryBlocked() { return !state.run || state.run.status === "running" || startingBlocked() || state.demoOnly || state.saving || currentSolverActive() || currentAssessmentActive(); }
   function syncSolverRetryControls() {
     document.querySelectorAll(".solver-part-retry").forEach((button) => { button.disabled = solverRetryBlocked(); });
@@ -124,6 +146,7 @@
     syncAssessmentControls();
     syncSolverRetryControls();
     syncPDFControls();
+    syncRunDeleteControls();
   }
   function renderExams() {
     const list = $("exam-list"); list.replaceChildren();
@@ -169,9 +192,14 @@
   function renderHistory() {
     const history = $("run-history"); history.replaceChildren();
     const runs = state.exam?.runs || [];
+    state.selectedRuns = new Set([...state.selectedRuns].filter((id) => runs.some((run) => run.id === id)));
     $("run-count").textContent = String(runs.length);
-    if (!runs.length) { history.append(element("div", "empty-history", "No runs yet. Choose a model above to create this exam’s first baseline.")); return; }
+    if (!runs.length) { history.append(element("div", "empty-history", "No runs yet. Choose a model above to create this exam’s first baseline.")); syncRunDeleteControls(); return; }
     runs.forEach((run) => {
+      const wrapper = element("div", "run-history-row"); wrapper.dataset.runId = run.id;
+      const select = element("input", "run-select"); select.type = "checkbox"; select.dataset.runId = run.id;
+      select.checked = state.selectedRuns.has(run.id); select.setAttribute("aria-label", `Select run ${run.model || "Baseline model"} from ${datetime(run.created_at)}`);
+      select.addEventListener("change", () => { if (select.checked) state.selectedRuns.add(run.id); else state.selectedRuns.delete(run.id); syncRunDeleteControls(); });
       const row = element("button", `run-history-item${state.run?.id === run.id ? " active" : ""}`);
       row.type = "button"; row.setAttribute("aria-pressed", String(state.run?.id === run.id));
       const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", `${datetime(run.created_at)} · ${executionLabel(run)} · ${reasoningLabel(run)}`));
@@ -179,8 +207,68 @@
       const summary = summaryOf(run); const finalized = isFinal(run);
       score.append(element("strong", finalized ? "final-mark" : "", markLabel(summary, finalized)), element("small", "", run.status !== "ok" ? `${runStatus(run)} · review output` : finalized ? "Finalized" : "Manual grading"));
       row.append(model, score, element("span", "history-arrow", "↗"));
-      row.addEventListener("click", () => selectRun(run.id)); history.append(row);
+      row.addEventListener("click", () => selectRun(run.id));
+      const remove = element("button", "text-button run-delete", "Delete"); remove.type = "button"; remove.dataset.runId = run.id;
+      remove.title = "Delete this run and its saved grades and assessments";
+      remove.setAttribute("aria-label", `Delete run ${run.model || "Baseline model"} from ${datetime(run.created_at)}`);
+      remove.addEventListener("click", () => requestRunDeletion([run.id]));
+      wrapper.append(select, row, remove); history.append(wrapper);
     });
+    syncRunDeleteControls();
+  }
+  function requestRunDeletion(ids) {
+    const runs = (state.exam?.runs || []).filter((run) => ids.includes(run.id));
+    if (!runs.length || runs.some(runDeleteBlocked)) return;
+    state.pendingDeleteRuns = runs.map((run) => run.id);
+    $("delete-runs-title").textContent = `Delete ${runs.length === 1 ? "this run" : `${runs.length} runs`}?`;
+    $("delete-runs-current-draft").hidden = !runs.some((run) => run.id === state.run?.id) || !(state.dirty || state.materialsDirty || state.customDirty);
+    $("delete-runs-list").replaceChildren(...runs.map((run) => element("li", "", `${run.model || "Baseline model"} · ${datetime(run.created_at)}`)));
+    errorAt("run-delete-error"); $("delete-runs-dialog").showModal();
+  }
+  function cancelRunDeletion() {
+    if (state.deletingRuns) return;
+    state.pendingDeleteRuns = []; $("delete-runs-dialog").close();
+  }
+  function clearRunView() {
+    state.run = null; state.draft = []; state.dirty = false; ++state.assessmentVersion;
+    resetAssessments();
+    for (const id of ["answer-list", "question-results", "assessment-history", "assessment-materials", "custom-test-history", "custom-test-answers", "score-summary", "model-score-summary", "grade-history"]) $(id).replaceChildren();
+    for (const id of ["run-title", "run-meta", "run-status", "raw-response", "snapshot-markdown", "save-status", "question-results-summary"]) $(id).textContent = "";
+    $("run-detail").hidden = true;
+  }
+  async function deleteRuns() {
+    const ids = state.pendingDeleteRuns.slice(); const runs = state.exam?.runs || [];
+    if (!ids.length || ids.some((id) => !runs.find((run) => run.id === id) || runDeleteBlocked(runs.find((run) => run.id === id)))) {
+      cancelRunDeletion(); errorAt("run-delete-error", "An active run cannot be deleted. Wait for it to finish."); return;
+    }
+    const examId = state.exam.id;
+    state.deletingRuns = true; ++state.viewVersion; syncControls(); errorAt("run-delete-error");
+    try {
+      const result = await api("/api/exam-runs-delete", {run_ids: ids});
+      const removed = new Set(result.deleted_run_ids || []);
+      const currentDeleted = removed.has(state.run?.id);
+      if (currentDeleted) clearRunView();
+      state.selectedRuns = new Set([...state.selectedRuns].filter((id) => !removed.has(id)));
+      state.finishedJobs = state.finishedJobs.filter((job) => !removed.has(job.run_id));
+      if (state.exam?.id === examId) state.exam.runs = state.exam.runs.filter((run) => !removed.has(run.id));
+      renderHistory(); renderJobs();
+      state.pendingDeleteRuns = []; $("delete-runs-dialog").close();
+      $("run-delete-status").textContent = `${removed.size} ${removed.size === 1 ? "run deleted" : "runs deleted"}.${(result.warnings || []).length ? ` ${result.warnings.join(" ")}` : ""}`;
+      await refreshState();
+      if (state.exam?.id === examId) {
+        if (state.exams.some((exam) => exam.id === examId)) {
+          const updated = await api(`/api/exams/${encodeURIComponent(examId)}`);
+          if (state.exam?.id === examId) {
+            state.exam = updated; renderExam();
+            if (currentDeleted && updated.runs?.length) await selectRun(updated.runs[0].id, false);
+          }
+        } else {
+          state.exam = null; state.selectedRuns.clear(); $("topbar-label").textContent = "Exam workspace";
+          renderExam(); renderExams();
+        }
+      }
+    } catch (error) { $("delete-runs-dialog").close(); errorAt("run-delete-error", error.message); }
+    finally { state.deletingRuns = false; syncControls(); }
   }
   function renderSummary() {
     const container = $("score-summary"); container.replaceChildren();
@@ -767,7 +855,7 @@
       const entry = element("details", "assessment-record"); entry.open = target.children.length === 0;
       const summary = element("summary");
       const title = element("span", "assessment-record-title");
-      title.append(element("strong", "", `${isTest ? "Custom-answer test · " : ""}${assessment.model || "Configured grader"}`), element("small", "", `${datetime(assessment.created_at)}${assessment.parent_id ? " · retry of failed answers" : ""}`));
+      title.append(element("strong", "", `${isTest ? "Custom-answer test · " : ""}${assessment.model || "Configured grader"}`), element("small", "", `${datetime(assessment.created_at)}${assessment.parent_id ? " · retry" : ""}`));
       const status = {running: "Running", complete: "Complete", partial: "Partially complete", failed: "Failed"}[assessment.status] || "Saved";
       summary.append(title, element("span", `tag${assessment.status === "failed" || assessment.status === "partial" ? " failed" : ""}`, status)); entry.append(summary);
       const body = element("div", "assessment-record-body");
@@ -824,11 +912,9 @@
           const referenceLabel = generated ? `Generated reference${result.reference_reused ? " · reused from the previous assessment" : ""} · provisional, may contain errors` : "Reference used for this assessment";
           reference.append(element("summary", "", referenceLabel), element("pre", "markdown-source", result.reference_solution)); card.append(reference);
         }
-        if (failed) {
-          const retry = element("button", "secondary-button assessment-part-retry", "Retry this grade"); retry.type = "button"; retry.dataset.action = "retry"; retry.dataset.questionId = result.question_id;
-          retry.title = "Grade only this answer again, using the saved model and materials. Other results and the original assessment are preserved.";
-          retry.addEventListener("click", () => retryAssessment(assessment.id, result.question_id)); card.append(retry);
-        }
+        const retry = element("button", "secondary-button assessment-part-retry", "Retry this grade"); retry.type = "button"; retry.dataset.action = "retry"; retry.dataset.questionId = result.question_id;
+        retry.title = "Grade only this answer again, using the saved model and materials. Other results and the original assessment are preserved.";
+        retry.addEventListener("click", () => retryAssessment(assessment.id, result.question_id)); card.append(retry);
         if (!isTest && canUseMarks(result)) {
           const use = element("button", "secondary-button", "Use proposed marks"); use.type = "button"; use.dataset.action = "copy";
           use.title = "Replace this part’s marks in your manual draft. Notes are preserved; nothing is saved or finalized.";
@@ -1106,6 +1192,7 @@
   async function refreshState() {
     const data = await api("/api/state");
     state.exams = data.exams || []; state.demoOnly = !!data.demo_only;
+    state.canDeleteRuns = data.can_delete_runs === true;
     if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
     if (Number.isInteger(data.rate_limit?.requests_per_minute)) state.rateLimit = data.rate_limit.requests_per_minute;
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
@@ -1126,7 +1213,8 @@
     try {
       const exam = await api(`/api/exams/${encodeURIComponent(id)}`);
       if (version !== state.viewVersion) return;
-      state.exam = exam; state.pdfMode = false; state.run = null; state.draft = []; state.dirty = false; resetAssessments();
+      state.exam = exam; state.pdfMode = false; state.run = null; state.draft = []; state.dirty = false; state.selectedRuns.clear(); resetAssessments();
+      $("run-delete-status").textContent = ""; errorAt("run-delete-error");
       $("run-detail").hidden = true; $("exam-preview").open = false;
       renderExam(); closeSidebar(); $("main-scroll").scrollTop = 0;
       if (exam.runs?.length) await selectRun(exam.runs[0].id, false);
@@ -1157,13 +1245,13 @@
     const assessmentJob = result.kind === "assessment" || !!job.assessment_id;
     if (currentExam) {
       const updated = await api(`/api/exams/${encodeURIComponent(currentExam)}`);
-      if (state.viewVersion === version && state.exam?.id === currentExam) { state.exam = updated; renderExam(); }
+      if (!state.deletingRuns && state.viewVersion === version && state.exam?.id === currentExam) { state.exam = updated; renderExam(); }
     }
     if (assessmentJob) {
       if (state.run?.id === result.run_id) await loadAssessments();
       return;
     }
-    const clean = !state.dirty && !state.materialsDirty && !state.customDirty && !state.pdf.dirty;
+    const clean = !state.deletingRuns && !state.dirty && !state.materialsDirty && !state.customDirty && !state.pdf.dirty;
     const unchanged = tracked.originVersion === state.viewVersion;
     let samePDF = false;
     try { samePDF = state.pdfMode && tracked.originPDF === state.pdf.document?.id && tracked.pdfSnapshot === JSON.stringify(pdfPayload()); } catch (_) {}
@@ -1350,6 +1438,16 @@
     dirty(); renderAnswers(); $("answer-list").lastElementChild?.querySelector("input")?.focus();
   });
   $("reload-run").addEventListener("click", () => { if (state.run) selectRun(state.run.id); });
+  $("delete-selected-runs").addEventListener("click", () => requestRunDeletion([...state.selectedRuns]));
+  $("select-history-runs").addEventListener("click", () => {
+    const available = (state.exam?.runs || []).filter((run) => !runDeleteBlocked(run));
+    const allSelected = available.every((run) => state.selectedRuns.has(run.id));
+    available.forEach((run) => { if (allSelected) state.selectedRuns.delete(run.id); else state.selectedRuns.add(run.id); });
+    renderHistory();
+  });
+  $("confirm-delete-runs").addEventListener("click", deleteRuns);
+  $("cancel-delete-runs").addEventListener("click", cancelRunDeletion);
+  $("delete-runs-dialog").addEventListener("cancel", (event) => { event.preventDefault(); cancelRunDeletion(); });
   $("refresh-exams").addEventListener("click", async () => {
     errorAt("page-error"); state.loading = true; syncControls();
     try {

@@ -51,6 +51,71 @@ class GraderPartRetryTests(unittest.TestCase):
         self.assertCountEqual([call["case"]["question_id"] for call in pipeline.calls], ["2", "3"])
         self.assertEqual(child["status"], "complete")
 
+    def test_completed_answer_can_be_regraded_and_recalculates_exam_score(self):
+        inventory = [{"question_id": str(index), "answer_id": str(index),
+                      "problem": str(index), "subproblem": "", "max_points": 1,
+                      "rubric_max_points": 1} for index in (1, 2, 3)]
+        parent = self.store.assess(run_with_answers(3), answer_materials(3),
+                                   ControlledPipeline(3), inventory=inventory)
+        frozen = deepcopy(parent)
+
+        class RevisedPipeline(ControlledPipeline):
+            def grade(self, case, **options):
+                result = super().grade(case, **options)
+                result.update(points=0, verdict="incorrect", reason="The invented result is wrong.")
+                result["scores"][0]["points"] = 0
+                return result
+
+        pipeline = RevisedPipeline(3)
+        self.assertEqual(self.store.retryable(parent["id"], question_id="2"), parent)
+        child = self.store.retry(parent["id"], pipeline, question_id="2")
+        self.assertEqual([call["case"]["question_id"] for call in pipeline.calls], ["2"])
+        self.assertEqual(child["parent_id"], parent["id"])
+        self.assertNotEqual(child["id"], parent["id"])
+        self.assertEqual(child["status"], "complete")
+        self.assertEqual(child["summary"]["points"], 2)
+        self.assertEqual(parent["exam_score"]["percent"], 100)
+        self.assertAlmostEqual(child["exam_score"]["percent"], 200 / 3)
+        for index in (0, 2):
+            self.assertEqual(child["results"][index], parent["results"][index])
+        for field in ("cases", "materials", "answer_labels", "input_sha256", "grading_context"):
+            self.assertEqual(child[field], parent[field])
+        self.assertEqual(self.store.get(parent["id"]), frozen)
+        self.assertEqual(self.store.get(child["id"]), child)
+
+    def test_successful_selection_in_partial_assessment_does_not_retry_failed_answers(self):
+        parent = self.failed_parent()
+        pipeline = ControlledPipeline(4)
+        child = self.store.retry(parent["id"], pipeline, question_id="1")
+        self.assertEqual([call["case"]["question_id"] for call in pipeline.calls], ["1"])
+        self.assertEqual(child["status"], "partial")
+        self.assertEqual(child["summary"]["failed"], 2)
+        self.assertEqual(child["results"][1:], parent["results"][1:])
+        self.assertEqual(self.store.get(parent["id"]), parent)
+
+    def test_default_retry_rejects_completed_assessment_without_calls_or_new_history(self):
+        parent = self.failed_parent(failed=())
+        pipeline = ControlledPipeline(4)
+        with self.assertRaisesRegex(HarnessError, "no failed or unfinished"):
+            self.store.retryable(parent["id"])
+        with self.assertRaisesRegex(HarnessError, "no failed or unfinished"):
+            self.store.retry(parent["id"], pipeline)
+        self.assertEqual(pipeline.calls, [])
+        self.assertEqual(self.store.for_run(run_with_answers(4))["assessments"], [parent])
+
+    def test_selected_completed_answer_failure_replaces_only_its_previous_grade(self):
+        parent = self.failed_parent(failed=())
+        pipeline = ControlledPipeline(4, failed={"2"})
+        child = self.store.retry(parent["id"], pipeline, question_id="2")
+        self.assertEqual([call["case"]["question_id"] for call in pipeline.calls], ["2"])
+        self.assertEqual(child["status"], "partial")
+        self.assertEqual(child["results"][1]["status"], "failed")
+        self.assertIsNone(child["results"][1]["points"])
+        self.assertEqual(child["summary"]["points"], 3)
+        for index in (0, 2, 3):
+            self.assertEqual(child["results"][index], parent["results"][index])
+        self.assertEqual(self.store.get(parent["id"]), parent)
+
     def test_a_selected_retry_can_fail_without_retrying_any_other_answer(self):
         parent = self.failed_parent()
         pipeline = ControlledPipeline(4, failed={"2"})
@@ -81,10 +146,10 @@ class GraderPartRetryTests(unittest.TestCase):
         self.assertEqual(self.store.get(child["id"]), child)
         self.assertEqual(self.store.get(parent["id"]), parent)
 
-    def test_unknown_malformed_and_successful_selections_are_rejected_before_calls(self):
+    def test_unknown_and_malformed_selections_are_rejected_before_calls(self):
         parent = self.failed_parent()
         count = len(self.store.for_run(run_with_answers(4))["assessments"])
-        for identifier in ("1", "4", "unknown", "../2", "", True, 2, [], {"id": "2"}):
+        for identifier in ("unknown", "../2", "", True, 2, [], {"id": "2"}):
             with self.subTest(question_id=identifier):
                 pipeline = ControlledPipeline(4)
                 with self.assertRaises(HarnessError):
@@ -140,27 +205,43 @@ class GraderPartRetryTests(unittest.TestCase):
         def failed():
             return ClientError("PRIVATE_SYNTHETIC_PROVIDER_DETAIL", code="timeout")
 
-        initial = Client([reference("1"), failed(), failed(), failed(),
-                          reference("2"), failed(), failed(), failed()])
-        parent = self.store.assess(run_with_answers(2), answer_materials(2, mode="reference_free"),
-                                   MajorityGradingPipeline(initial, vote_concurrency=1), concurrency=1)
-        self.assertEqual(parent["status"], "failed")
         reply = {"verdict": "correct", "reason": "The answer is correct.",
                  "review_required": False, "review_reason": ""}
-        client = Client([reply, reply, reply])
-        child = self.store.retry(parent["id"], MajorityGradingPipeline(client, vote_concurrency=1),
-                                 question_id="2")
-        self.assertEqual(len(client.calls), 3)
-        for messages, budget in client.calls:
-            self.assertIn("Independent reference for 2.", json.dumps(messages))
-            self.assertNotIn("Independent reference for 1.", json.dumps(messages))
-            self.assertIsNone(budget)
-        self.assertEqual(child["results"][0], parent["results"][0])
-        self.assertTrue(child["results"][1]["reference_reused"])
-        self.assertEqual(child["results"][1]["api_calls"], 3)
-        self.assertEqual(child["results"][1]["reference_solution"], parent["results"][1]["reference_solution"])
-        self.assertEqual(len(child["results"][1]["voting"]["ballots"]), 3)
-        self.assertEqual(self.store.get(parent["id"]), parent)
+        revised = {**reply, "verdict": "incorrect", "reason": "The invented result is wrong."}
+        inventory = [{"question_id": str(index), "answer_id": str(index),
+                      "problem": str(index), "subproblem": "", "max_points": None,
+                      "rubric_max_points": None} for index in (1, 2)]
+        for failed_comparison in (True, False):
+            with self.subTest(failed_comparison=failed_comparison):
+                votes = [failed() for _ in range(3)] if failed_comparison else [reply] * 3
+                initial = Client([reference("1"), *votes, reference("2"), *votes])
+                parent = self.store.assess(
+                    run_with_answers(2), answer_materials(2, mode="reference_free"),
+                    MajorityGradingPipeline(initial, vote_concurrency=1),
+                    inventory=inventory, concurrency=1)
+                self.assertEqual(parent["status"], "failed" if failed_comparison else "complete")
+                self.assertEqual(parent["results"][1]["status"],
+                                 "failed" if failed_comparison else "needs_review")
+                client = Client([revised, revised, revised])
+                child = self.store.retry(parent["id"], MajorityGradingPipeline(client, vote_concurrency=1),
+                                         question_id="2")
+                self.assertEqual(len(client.calls), 3)
+                for messages, budget in client.calls:
+                    self.assertIn("Independent reference for 2.", json.dumps(messages))
+                    self.assertNotIn("Independent reference for 1.", json.dumps(messages))
+                    self.assertIsNone(budget)
+                self.assertEqual(child["results"][0], parent["results"][0])
+                self.assertTrue(child["results"][1]["reference_reused"])
+                self.assertEqual(child["results"][1]["api_calls"], 3)
+                self.assertEqual(child["results"][1]["reference_solution"], parent["results"][1]["reference_solution"])
+                self.assertEqual(child["results"][1]["verdict"], "incorrect")
+                self.assertEqual(len(child["results"][1]["voting"]["ballots"]), 3)
+                if not failed_comparison:
+                    self.assertEqual(parent["exam_score"]["percent"], 100)
+                    self.assertEqual(child["exam_score"]["percent"], 50)
+                    self.assertEqual(child["results"][1]["status"], "needs_review")
+                self.assertEqual(self.store.get(parent["id"]), parent)
+                self.assertEqual(self.store.get(child["id"]), child)
 
 
 if __name__ == "__main__":

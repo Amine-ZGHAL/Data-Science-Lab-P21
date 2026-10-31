@@ -84,6 +84,8 @@ result passes validation. Solver requests keep their existing response format.
 Use **Retry this question**, **Retry this page group**, or **Retry this grade**
 beside a failed result to repeat only that part. Retries reuse the original model
 and saved inputs, preserve other results, and create a new history entry.
+In **Model history**, delete one run or select several and choose **Delete selected**.
+Confirmation removes their saved answers and grades; source exams stay untouched.
 New grading failures show safe cause details for each vote, such as an API error,
 timeout, incomplete stream or invalid response. Older saved failures cannot recover
 details that were not recorded. These diagnostics do not fix provider/model failures.

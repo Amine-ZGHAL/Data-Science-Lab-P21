@@ -49,6 +49,13 @@ Demo-only mode uses a synthetic exam catalog and does not discover real extracto
 outputs. Its scripted answers require no model, key or network access and do not
 measure model quality.
 
+In **Model history**, use a run's **Delete** button or select multiple runs and
+choose **Delete selected**. Confirmation permanently removes the chosen answers,
+manual marks and attached model assessments/custom-answer tests. Source PDFs,
+extractor exports, page-group plans and other runs are preserved. Active runs
+and runs currently being graded or retried cannot be deleted. Deleting a retry
+parent does not remove its independently saved child runs.
+
 For a real exam:
 
 1. Select a structured exam or a Markdown extraction. Structured inputs contain
@@ -277,7 +284,8 @@ question inventory has per-answer assessments only, with no model exam percentag
 
 History records the model, prompt version, frozen input and per-part
 results separately from solver runs and manual grades. A failed assessment has
-no score. **Retry this grade** repeats only that answer's assessment, reusing its
+no score. **Retry this grade** is available on every answer, including successful
+and review-required grades. It repeats only that answer's assessment, reusing its
 saved question, materials and printed-point reading. Other successful and failed
 grades stay unchanged in the new history entry. The three votes for the selected
 answer run afresh; no other answer is sent to the grader.
@@ -294,7 +302,7 @@ preserving the other answers and their manual marks. Original runs and their
 assessments remain in history; old whole-exam requests cannot be retried by part.
 New UI runs and retries record `budget: null`; older records retain their original
 budgets. Retrying an older assessment removes its cap for newly requested parts
-while keeping the parent record and completed results unchanged.
+while keeping the parent record and other results unchanged.
 **Human review** can prefill an untouched manual draft from the model exam score.
 **Use proposed marks** copies a rubric result into the draft while preserving
 notes. Saving or finalizing a manual version is optional.
