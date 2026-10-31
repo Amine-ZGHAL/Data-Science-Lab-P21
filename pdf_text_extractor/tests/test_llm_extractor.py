@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+import threading
 from unittest.mock import Mock, patch
 
 from PIL import Image
@@ -33,6 +34,8 @@ class LLMExtractorTests(unittest.TestCase):
         self.exam_pages.mkdir(parents=True)
         self.exam_page1 = self.exam_pages / "Exam_999_page_001.png"
         self.exam_page1.write_bytes(self.first.read_bytes())
+        self.pdf = self.exams / "Exam_999.pdf"
+        Image.new("RGB", (8, 8), "white").save(self.pdf, "PDF")
         self.cli_output_dir = self.root / "output"
         self.cli_output = self.cli_output_dir / "Exam_999.llm.md"
         self.client = Mock()
@@ -41,7 +44,7 @@ class LLMExtractorTests(unittest.TestCase):
 
     def run_extract(self, pages=None):
         return extractor.run_extraction(pages if pages is not None else [self.first],
-                                        self.output, client_factory=self.factory)
+                                        self.output, client_factory=self.factory, workers=1)
 
     def test_one_request_per_page_and_each_page_saved_before_the_next_request(self):
         texts = ["<!-- PDF page 1 -->\nInvented question with $x=2$.\n> **Figure description:** A labelled triangle.",
@@ -69,6 +72,47 @@ class LLMExtractorTests(unittest.TestCase):
             self.assertNotIn(str(self.root), str(messages))
         self.assertEqual(self.output.read_text(), expected)
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+
+    def test_four_concurrent_requests_save_out_of_order_responses_in_order(self):
+        barrier = threading.Barrier(4)
+        later_finished = threading.Event()
+        paths = []
+        for number in range(8):
+            path = self.root / f"parallel_{number}.png"
+            path.write_bytes(self.first.read_bytes())
+            paths.append(path)
+        def complete(messages, **kwargs):
+            number = int(messages[1]["content"][1]["text"].split()[-1])
+            if number <= 4:
+                barrier.wait(timeout=5)
+                if number == 1:
+                    self.assertTrue(later_finished.wait(timeout=5))
+                    self.assertFalse(self.output.exists())
+                else:
+                    later_finished.set()
+            return completion(f"<!-- PDF page {number} -->\nSynthetic page.")
+        self.client.complete.side_effect = complete
+        result = extractor.run_extraction(paths, self.output, client_factory=self.factory)
+        expected = "\n\n".join(f"<!-- PDF page {n} -->\nSynthetic page." for n in range(1, 9)) + "\n"
+        self.assertEqual(result, expected)
+        self.assertEqual(self.output.read_text(), expected)
+        self.assertEqual(self.client.complete.call_count, 8)
+
+    def test_parallel_invalid_page_preserves_valid_prefix(self):
+        def complete(messages, **kwargs):
+            number = int(messages[1]["content"][1]["text"].split()[-1])
+            return completion(f"<!-- PDF page {number} -->\nSynthetic page.",
+                              finish="length" if number == 2 else "stop")
+        self.client.complete.side_effect = complete
+        paths = []
+        for number in range(8):
+            path = self.root / f"failure_{number}.png"
+            path.write_bytes(self.first.read_bytes())
+            paths.append(path)
+        with self.assertRaisesRegex(extractor.ExtractionError, "PDF page 2:.*1 completed page"):
+            extractor.run_extraction(paths, self.output, client_factory=self.factory)
+        self.assertEqual(self.output.read_text(), "<!-- PDF page 1 -->\nSynthetic page.\n")
+        self.assertLessEqual(self.client.complete.call_count, 5)
 
     def test_default_factory_selects_extractor_role_without_loading_credentials(self):
         with patch("eth_harness.__main__.make_client", return_value=self.client) as make_client:
@@ -279,13 +323,10 @@ class LLMExtractorTests(unittest.TestCase):
         self.assertEqual(self.cli_output.read_text(), completion().content + "\n")
 
     def test_exam_id_cli_sends_one_request_per_page_in_numeric_order(self):
-        for number in range(11, 1, -1):
-            # Different padding makes lexical sorting incorrect; numbers remain authoritative.
-            digits = f"{number:04d}" if number == 2 else f"{number:03d}"
-            Image.new("RGB", (8, 8), (number, 0, 0)).save(self.exam_pages / f"Exam_999_page_{digits}.png")
-        (self.exam_pages / "notes.txt").write_text("Unrelated synthetic notes; not a page.")
+        images = [Image.new("RGB", (8, 8), (number * 20, 0, 0)) for number in range(1, 12)]
+        images[0].save(self.pdf, "PDF", save_all=True, append_images=images[1:])
         texts = [f"<!-- PDF page {number} -->\nSynthetic page." for number in range(1, 12)]
-        self.client.complete.side_effect = [completion(text) for text in texts]
+        self.client.complete.side_effect = lambda messages, **kwargs: completion(texts[int(messages[1]["content"][1]["text"].split()[-1]) - 1])
         with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams), \
                 patch.object(extractor, "DEFAULT_OUTPUT_DIR", self.cli_output_dir), \
                 patch.object(extractor, "_default_client", self.factory), \
@@ -293,14 +334,13 @@ class LLMExtractorTests(unittest.TestCase):
             status = extractor.main([self.exam_id])
         self.assertEqual(status, 0)
         self.assertEqual(self.client.complete.call_count, 11)
-        expected = [self.exam_page1] + [self.exam_pages / f"Exam_999_page_{number:04d}.png" if number == 2
-                                      else self.exam_pages / f"Exam_999_page_{number:03d}.png" for number in range(2, 12)]
-        for number, (call, path) in enumerate(zip(self.client.complete.call_args_list, expected), 1):
+        calls = sorted(self.client.complete.call_args_list, key=lambda call: int(call.args[0][1]["content"][1]["text"].split()[-1]))
+        for number, call in enumerate(calls, 1):
             messages = call.args[0]
             self.assertEqual(messages[0]["content"], extractor.SYSTEM_PROMPT)
             parts = messages[1]["content"]
             self.assertEqual(parts[1]["text"], f"PDF page {number}")
-            self.assertEqual(base64.b64decode(parts[2]["image_url"]["url"].split(",")[1]), path.read_bytes())
+            extractor.validate_png(base64.b64decode(parts[2]["image_url"]["url"].split(",")[1]))
             self.assertIsNone(call.kwargs["max_tokens"])
         self.assertEqual(self.cli_output.read_text(), "\n\n".join(texts) + "\n")
         self.assertIn("Saved PDF page 11/11", stderr.getvalue())
@@ -311,29 +351,37 @@ class LLMExtractorTests(unittest.TestCase):
                 with self.subTest(identifier=identifier), self.assertRaises(extractor.ExtractionError):
                     extractor.exam_inputs(identifier)
 
-    def test_exam_discovery_rejects_missing_duplicate_or_wrongly_named_pages(self):
+    def test_invalid_pdf_fails_before_client(self):
+        self.pdf.write_bytes(b"%PDF-invalid synthetic file")
+        with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams), \
+                patch.object(extractor, "DEFAULT_OUTPUT_DIR", self.cli_output_dir), \
+                patch.object(extractor, "_default_client", self.factory), redirect_stderr(io.StringIO()):
+            self.assertEqual(extractor.main([self.exam_id]), 1)
+        self.factory.assert_not_called()
+        self.assertFalse(self.cli_output.exists())
+
+    def test_exam_discovery_rejects_symlinked_pdf(self):
+        self.pdf.unlink()
+        self.pdf.symlink_to(self.first)
         with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams):
-            for name in ("Exam_999_page_003.png", "Exam_999_page_0001.png", "Exam_999_page_000.png", "Other_exam_page_002.png"):
-                extra = self.exam_pages / name
-                extra.write_bytes(self.first.read_bytes())
-                with self.subTest(name=name), self.assertRaises(extractor.ExtractionError):
-                    extractor.exam_inputs(self.exam_id)
-                extra.unlink()
-            self.exam_page1.unlink()
-            with self.assertRaisesRegex(extractor.ExtractionError, "no numbered PNG pages"):
+            with self.assertRaises(extractor.ExtractionError):
                 extractor.exam_inputs(self.exam_id)
 
-    def test_exam_discovery_rejects_symlinked_folder_or_page(self):
-        with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams):
-            self.exam_page1.unlink()
-            self.exam_page1.symlink_to(self.first)
-            with self.assertRaises(extractor.ExtractionError):
-                extractor.exam_inputs(self.exam_id)
-            self.exam_page1.unlink()
-            self.exam_pages.rmdir()
-            self.exam_pages.symlink_to(self.root, target_is_directory=True)
-            with self.assertRaises(extractor.ExtractionError):
-                extractor.exam_inputs(self.exam_id)
+    def test_temporary_pages_are_removed_after_request_failure(self):
+        paths = []
+        original = extractor.render_pdf
+        def render(source, directory):
+            pages = original(source, directory)
+            paths.extend(pages)
+            return pages
+        self.client.complete.side_effect = RuntimeError("synthetic failure")
+        with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams), \
+                patch.object(extractor, "DEFAULT_OUTPUT_DIR", self.cli_output_dir), \
+                patch.object(extractor, "render_pdf", side_effect=render), \
+                patch.object(extractor, "_default_client", self.factory), redirect_stderr(io.StringIO()):
+            self.assertEqual(extractor.main([self.exam_id]), 1)
+        self.assertTrue(paths)
+        self.assertTrue(all(not path.parent.exists() for path in paths))
 
     def test_exam_id_cli_preserves_existing_output_without_client(self):
         self.cli_output_dir.mkdir()

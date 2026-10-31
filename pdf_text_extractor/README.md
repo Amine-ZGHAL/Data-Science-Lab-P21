@@ -30,12 +30,12 @@ passed to it; it never scans `exams/`. Existing outputs are never overwritten.
 uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_text_extractor/exams/your-exam.pdf --output pdf_text_extractor/output/revised.paddle.md
 ```
 
-## Direct LLM extraction from PNG pages
+## Direct LLM extraction from PDF
 
 `llm_extractor.py` is an alternative to local Paddle OCR. It sends one PNG page
 per Swiss AI request and saves Markdown with
-textual descriptions of figures at their positions in the exam. No PDF rendering,
-diagram crops, or image inventory are created by this command.
+textual descriptions of figures at their positions in the exam. Pages are rendered at 144 DPI into private temporary PNGs that are removed
+on exit. No permanent page images, diagram crops, or image inventory are created.
 
 Configure `SWISSAI_EXTRACTOR_MODEL` in `eth_agent_harness/.env` with a
 vision-capable model ID, alongside the existing `SWISSAI_API_KEY`. This uses the
@@ -47,16 +47,18 @@ uv run --locked --no-env-file python pdf_text_extractor/llm_extractor.py \
   Exam_123
 ```
 
-Put that exam's PNG pages in `pdf_text_extractor/exams/Exam_123_png/`, named
-`Exam_123_page_001.png`, `Exam_123_page_002.png`, and so on. The command reads only
-that exam's folder, sorts page numbers numerically, and requires consecutive
-numbering from 001. It writes `pdf_text_extractor/output/Exam_123.llm.md`.
+Put the PDF at `pdf_text_extractor/exams/Exam_123.pdf`. The command reads only
+that PDF and renders its pages in source order before making API requests.
+It writes `pdf_text_extractor/output/Exam_123.llm.md`.
 Each response must include its matching `<!-- PDF page N -->` marker and a
 nonempty page section. Blank or unreadable pages must be explicitly marked by the model.
 Each PNG must be at most 8 MiB. There is no combined request-size or generated
 Markdown size cap. The selected model may impose image-count and context limits.
-Each completed page is saved before the next request. If a later page fails,
-completed pages remain saved; failed requests are not retried automatically.
+Up to four page requests run concurrently, with the same per-page validation.
+Markdown is appended in source order; early responses wait for preceding pages.
+If a page fails, only the completed contiguous prefix remains saved. Queued
+requests are cancelled; already running requests finish without being saved.
+Failed requests are not retried automatically.
 No output-token cap, response-size cap or socket timeout is added; truncated
 responses are rejected. The Markdown destination must be new.
 

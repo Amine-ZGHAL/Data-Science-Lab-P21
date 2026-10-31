@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract an exam's PNG pages one request at a time: llm_extractor.py Exam_246."""
+"""Render an exam PDF and extract one page at a time: llm_extractor.py Exam_246."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import stat
 import sys
+from tempfile import TemporaryDirectory
+from concurrent.futures import ThreadPoolExecutor
 
 from diagram_assets import DiagramError, MAX_IMAGE_BYTES, no_symlinks, validate_png
 
@@ -60,35 +62,48 @@ def _path(path: Path) -> Path:
     return Path(os.path.abspath(Path(path).expanduser()))
 
 
-def exam_inputs(exam_id: str) -> tuple[list[Path], Path]:
-    """Discover only this exam's page folder and preserve numeric page order."""
+def exam_inputs(exam_id: str) -> tuple[Path, Path]:
+    """Select only this exam's PDF."""
     if not isinstance(exam_id, str) or EXAM_ID.fullmatch(exam_id) is None:
-        raise ExtractionError("Use an exam ID of at most 80 letters, digits, periods, underscores or hyphens, starting with a letter or digit.")
-    directory = _path(DEFAULT_EXAMS_DIR / f"{exam_id}_png")
-    pattern = re.compile(re.escape(exam_id) + r"_page_([0-9]{3,6})\.png\Z")
-    numbered = []
+        raise ExtractionError("Use a valid exam ID of at most 80 characters.")
+    source = _path(DEFAULT_EXAMS_DIR / f"{exam_id}.pdf")
     try:
-        no_symlinks(directory)
-        if not directory.is_dir():
-            raise ExtractionError("The exam's PNG folder does not exist. Expected exams/<exam_id>_png/ beside this script.")
-        for page in directory.iterdir():
-            if page.suffix.lower() != ".png":
-                continue
-            match = pattern.fullmatch(page.name)
-            if match is None:
-                raise ExtractionError("PNG filenames must follow <exam_id>_page_001.png, <exam_id>_page_002.png, and so on.")
-            no_symlinks(page)
-            numbered.append((int(match.group(1)), page))
-    except DiagramError as exc:
+        no_symlinks(source)
+        if not source.is_file():
+            raise ExtractionError("The exam PDF does not exist. Expected exams/<exam_id>.pdf beside this script.")
+    except (DiagramError, OSError):
+        raise ExtractionError("Cannot access the exam PDF; symlinks are not allowed.") from None
+    return source, _path(DEFAULT_OUTPUT_DIR / f"{exam_id}.llm.md")
+
+
+def render_pdf(source: Path, directory: Path) -> list[Path]:
+    """Render a PDF snapshot into private temporary PNGs at 144 DPI."""
+    from eth_harness.pdf_pages import MAX_PDF_BYTES, _page_count, _render_pages
+    from eth_harness.storage import HarnessError
+
+    try:
+        no_symlinks(source)
+        fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_PDF_BYTES:
+                raise ExtractionError("Select a nonempty regular PDF file of at most 100 MiB.")
+            raw = stream.read(MAX_PDF_BYTES + 1)
+        if len(raw) > MAX_PDF_BYTES or not raw.startswith(b"%PDF-"):
+            raise ExtractionError("Select a valid PDF file of at most 100 MiB.")
+        paths = []
+        for number in range(1, _page_count(raw) + 1):
+            png = _render_pages(raw, [number], 144)[0]
+            validate_png(png)
+            path = directory / f"page_{number:04d}.png"
+            with path.open("xb") as stream:
+                stream.write(png)
+            paths.append(path)
+        return paths
+    except (DiagramError, HarnessError) as exc:
         raise ExtractionError(str(exc)) from None
     except OSError:
-        raise ExtractionError("Cannot list the exam's PNG page folder.") from None
-    numbered.sort(key=lambda item: item[0])
-    if not numbered:
-        raise ExtractionError("The exam's PNG folder contains no numbered PNG pages.")
-    if [number for number, _ in numbered] != list(range(1, len(numbered) + 1)):
-        raise ExtractionError("PNG pages must be numbered consecutively from 001, without missing or duplicate page numbers.")
-    return [page for _, page in numbered], _path(DEFAULT_OUTPUT_DIR / f"{exam_id}.llm.md")
+        raise ExtractionError("Cannot read the PDF or write temporary page images.") from None
 
 
 def _destination(output: Path) -> Path:
@@ -215,13 +230,15 @@ def _append_page(fd: int, raw: bytes) -> None:
         raise
 
 
-def run_extraction(pages: list[Path], output: Path, *, client_factory=None, progress=None) -> str:
-    """One fresh request per page; save each completed page before the next call."""
+def run_extraction(pages: list[Path], output: Path, *, client_factory=None, progress=None, workers=4) -> str:
+    """Run up to four requests concurrently; save validated pages in source order."""
     fd = None
     completed = 0
     identity = None
     current_page = 0
     output_size = 0
+    executor = None
+    pending = {}
     try:
         output = _destination(output)
         if not pages:
@@ -234,19 +251,32 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
             raw = _read_page(path)
             hashes.append(hashlib.sha256(raw).digest())
         client = (client_factory or _default_client)()
-        parts = []
-        for number, (path, expected_hash) in enumerate(zip(paths, hashes), 1):
-            current_page = number
-            raw = _read_page(path)
-            if hashlib.sha256(raw).digest() != expected_hash:
+        if type(workers) is not int or not 1 <= workers <= 4:
+            raise ExtractionError("Use between one and four page workers.")
+
+        def extract_page(number):
+            raw = _read_page(paths[number - 1])
+            if hashlib.sha256(raw).digest() != hashes[number - 1]:
                 raise ExtractionError("A selected PNG changed after validation.")
-            if progress:
-                progress(f"Extracting PDF page {number}/{len(paths)}.")
             try:
                 completion = client.complete(_messages(raw, number), max_tokens=None)
             except Exception:
                 raise ExtractionError("Extraction API request failed; provider details suppressed. No retry was attempted.") from None
-            markdown = _markdown(completion, number)
+            return _markdown(completion, number)
+
+        executor = ThreadPoolExecutor(max_workers=workers)
+
+        def submit(number):
+            if progress:
+                progress(f"Extracting PDF page {number}/{len(paths)}.")
+            pending[number] = executor.submit(extract_page, number)
+
+        for number in range(1, min(workers, len(paths)) + 1):
+            submit(number)
+        parts = []
+        for number in range(1, len(paths) + 1):
+            current_page = number
+            markdown = pending.pop(number).result()
             chunk = (("\n" if completed else "") + markdown).encode("utf-8")
             if fd is None:
                 _destination(output)
@@ -265,6 +295,8 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
             parts.append(markdown)
             if progress:
                 progress(f"Saved PDF page {number}/{len(paths)}.")
+            if number + workers <= len(paths):
+                submit(number + workers)
         return "\n".join(parts)
     except (DiagramError, ExtractionError, OSError) as exc:
         message = ("Cannot read a selected page or write the output." if isinstance(exc, OSError) else str(exc))
@@ -274,6 +306,8 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
             message += f" {completed} completed page(s) remain saved in {output}."
         raise ExtractionError(message) from None
     finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         if fd is not None:
             if not completed:
                 try:
@@ -288,11 +322,14 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("exam_id", help="Exam ID, e.g. Exam_246; reads exams/<ID>_png/<ID>_page_NNN.png and writes output/<ID>.llm.md")
+    parser.add_argument("exam_id", help="Exam ID, e.g. Exam_246; reads exams/<ID>.pdf and writes output/<ID>.llm.md")
     args = parser.parse_args(argv)
     try:
-        pages, output = exam_inputs(args.exam_id)
-        run_extraction(pages, output, progress=lambda message: print(message, file=sys.stderr, flush=True))
+        source, output = exam_inputs(args.exam_id)
+        _destination(output)
+        with TemporaryDirectory(prefix="exam-pages-") as temporary:
+            pages = render_pdf(source, Path(temporary))
+            run_extraction(pages, output, progress=lambda message: print(message, file=sys.stderr, flush=True))
     except ExtractionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
