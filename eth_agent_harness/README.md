@@ -201,6 +201,14 @@ question links locally because automatic diagram association can be imperfect.
 
 ## Model assessment
 
+Once a complete exam score is available, **Use grader score as final** accepts
+its full set of per-question marks and saves their combined total as the run's
+finalized score. The existing point allocations are preserved, including zero
+for missing answers. No model is called. The saved score records which assessment
+and grader supplied it, and stays labelled as an accepted model estimate rather
+than human-reviewed. Previous saved grades remain in history. Incomplete or
+unavailable totals and custom-answer tests cannot be accepted as an exam score.
+
 To add solution pages after solving, open **Solution PDF pages** on the saved run.
 Choose a PDF from the configured local exam folder, select the relevant pages for
 each problem using ranges or preview checkboxes, and press **Save solution pages**.

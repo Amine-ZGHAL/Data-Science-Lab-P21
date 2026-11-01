@@ -115,13 +115,15 @@ def _answer_id(value) -> bool:
 
 
 def parse_exam_answers(content: str) -> list[dict]:
-    """Strict answer shape; tolerate a conventional JSON fence only."""
+    """Validate answer entries from an answers object or a bare JSON array."""
     text = content.strip()
     if text.startswith("```json\n") and text.endswith("\n```"):
         text = text[8:-4]
     elif text.startswith("```\n") and text.endswith("\n```"):
         text = text[4:-4]
     data = strict_json(text)
+    if isinstance(data, list):
+        data = {"answers": data}
     if not isinstance(data, dict) or set(data) != {"answers"}:
         raise HarnessError("The response does not match the exam answer format.")
     return _validate_answers(data["answers"])
@@ -192,6 +194,25 @@ def _validate_grading(grading, answers: list[dict]) -> None:
     summary = _summary(grading["items"], grading["finalized"])
     if grading["summary"] != summary or (grading["finalized"] and not summary["complete"]):
         raise HarnessError("Invalid saved grading totals.")
+    if "source" in grading:
+        _validate_grading_source(grading["source"])
+        if not grading["finalized"]:
+            raise HarnessError("An accepted model score must be finalized.")
+
+
+def _validate_grading_source(source) -> None:
+    """Keep accepted model-score provenance separate from manual input fields."""
+    if (not isinstance(source, dict)
+            or set(source) != {"kind", "assessment_id", "model", "policy", "provisional"}
+            or source["kind"] != "model_assessment"
+            or not isinstance(source["assessment_id"], str)
+            or re.fullmatch(r"assessment_[0-9a-f]{32}", source["assessment_id"]) is None
+            or not isinstance(source["model"], str) or not source["model"].strip()
+            or len(source["model"]) > 512 or any(ord(char) < 32 for char in source["model"])
+            or not isinstance(source["policy"], str)
+            or source["policy"] not in {"provided_points", "equal_weight"}
+            or type(source["provisional"]) is not bool):
+        raise HarnessError("Invalid accepted model score source.")
 
 
 def _validate_linked_inventory(original: dict, linked: dict) -> None:
@@ -400,7 +421,8 @@ def _run_summary(record: dict) -> dict:
             "completed_count": len(record.get("question_results", record.get("batch_results", []))),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
-                        "summary": grading["summary"]}}
+                        "summary": grading["summary"],
+                        **({"source": deepcopy(grading["source"])} if "source" in grading else {})}}
 
 
 class ExamStore:
@@ -898,7 +920,7 @@ class ExamStore:
             except OSError:
                 raise HarnessError("Cannot lock the local grading record.") from None
 
-    def save_grades(self, run_id: str, payload: dict) -> dict:
+    def save_grades(self, run_id: str, payload: dict, *, source: dict | None = None) -> dict:
         with self._grading_lock():
             record = self.run(run_id)
             if (not isinstance(payload, dict) or set(payload) != {"revision", "finalized", "items"}
@@ -914,9 +936,15 @@ class ExamStore:
             summary = _summary(items, payload["finalized"])
             if payload["finalized"] and not summary["complete"]:
                 raise HarnessError("Grade every item and confirm exam coverage before finalizing.")
+            if source is not None:
+                _validate_grading_source(source)
+                if not payload["finalized"]:
+                    raise HarnessError("An accepted model score must be finalized.")
             record["grade_history"].append({"saved_at": _now(), "grading": record["grading"]})
             record["grading"] = {"revision": record["grading"]["revision"] + 1,
                                  "finalized": payload["finalized"], "items": items,
                                  "summary": summary, "updated_at": _now()}
+            if source is not None:
+                record["grading"]["source"] = deepcopy(source)
             self._write(record)
             return record

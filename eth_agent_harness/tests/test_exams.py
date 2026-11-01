@@ -500,18 +500,27 @@ class ExamStoreTests(unittest.TestCase):
 
 
 class ExamAnswerParsingTests(unittest.TestCase):
+    def test_bare_arrays_are_accepted_without_changing_answer_content(self):
+        payload = json.dumps(ANSWERS, ensure_ascii=False)
+        for content in (payload, "```json\n" + payload + "\n```", "```\n" + payload + "\n```"):
+            with self.subTest(content=content[:20]):
+                self.assertEqual(parse_exam_answers(content), ANSWERS)
+
     def test_json_fences_accepted(self):
         payload = json.dumps({"answers": ANSWERS})
         self.assertEqual(parse_exam_answers("```json\n" + payload + "\n```"), ANSWERS)
 
     def test_duplicate_ids_keys_empty_and_bad_types_rejected(self):
         samples = ["{}", '{"answers":[]}', '{"answers":[],"answers":[]}',
-                   json.dumps({"answers": ANSWERS + [ANSWERS[0]]})]
+                   json.dumps({"answers": ANSWERS + [ANSWERS[0]]}),
+                   "[]", "[null]", json.dumps(ANSWERS + [ANSWERS[0]]),
+                   json.dumps(ANSWERS[0])]
         for field, value in [("answer", ""), ("answer", None), ("id", "../bad"),
                              ("problem", 1), ("selected_option", 1), ("subproblem", None)]:
             answers = copy.deepcopy(ANSWERS)
             answers[0][field] = value
             samples.append(json.dumps({"answers": answers}))
+            samples.append(json.dumps(answers))
         for payload in samples:
             with self.subTest(payload=payload[:40]):
                 with self.assertRaises(HarnessError):

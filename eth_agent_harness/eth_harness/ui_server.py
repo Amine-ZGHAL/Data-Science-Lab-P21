@@ -18,6 +18,7 @@ from .client import ClientError, Completion
 from .assessment_store import AssessmentStore, validate_settings
 from .run_deletion import delete_runs, validate_run_ids
 from .run_solutions import RunSolutionStore
+from .grade_acceptance import accept_grader_score as accept_saved_grader_score
 from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
 from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
@@ -197,6 +198,7 @@ class UIApp:
         with self._lock:
             return {"demo_only": self.demo_only, "busy": bool(self._active), "can_delete_runs": True,
                     "can_attach_solution_pages": True,
+                    "can_accept_grader_score": True,
                     "active_job": next(iter(self._active), None),
                     "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
                     "max_active_jobs": MAX_ACTIVE_JOBS,
@@ -526,6 +528,26 @@ class UIApp:
             return self.exam_store.run_exam(identifier, ExamDemoClient())
 
         return self._start(worker, kind="demo", exam_id=identifier)
+
+    def accept_grader_score(self, payload):
+        if (not isinstance(payload, dict)
+                or set(payload) != {"run_id", "assessment_id", "revision"}
+                or not isinstance(payload["run_id"], str)
+                or not isinstance(payload["assessment_id"], str)
+                or type(payload["revision"]) is not int or payload["revision"] < 0):
+            raise HarnessError("Select a saved grader assessment and the current grading revision.")
+        with self._lock:
+            if payload["run_id"] in self._deleted_runs:
+                raise HarnessError("This saved run was deleted. Refresh the history before accepting a grader score.")
+            run = self.exam_store.run(payload["run_id"])
+            active = [self._jobs[identifier] for identifier in self._active]
+            if run["status"] == "running" or any(
+                    job.get("run_id") == run["id"] or job.get("source_run_id") == run["id"]
+                    for job in active):
+                raise HarnessError("Wait for this run's solving or grading to finish before accepting its score.")
+            # Only IDs and a revision cross the UI boundary. The saved assessment
+            # supplies every mark; accepting it makes no model or credential call.
+            return accept_saved_grader_score(self.exam_store, self.assessment_store, **payload)
 
     def manual_grade(self, payload):
         if not isinstance(payload, dict) or set(payload) != {"run_id", "revision", "finalized", "items"}:
@@ -887,6 +909,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     result = app.delete_exam_runs(payload)
                 elif self.path == "/api/manual-grade":
                     result = app.manual_grade(payload)
+                elif self.path == "/api/exam-assessment-accept":
+                    result = app.accept_grader_score(payload)
                 elif self.path == "/api/exam-assess":
                     result = app.start_exam_assessment(payload)
                 elif self.path == "/api/exam-assess-retry":

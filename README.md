@@ -70,6 +70,9 @@ only its question, MCQ choices, relevant shared context and linked diagram image
 Choose vision-capable solver and grader models for exams with diagrams.
 Then choose a grader and press **Grade exam** to see the model
 score and per-question results. **Human review** opens an optional manual draft.
+When the exam score is complete, **Use grader score as final** saves all its
+per-question marks as the finalized total, labelled as an accepted grader score.
+Earlier saved grades stay in history; this action makes no model request.
 Grading runs up to four answers at once, each with three independent concurrent
 calls to the selected grader and a two-of-three majority. All calls share the
 10 requests/minute queue. **Test custom answers** lets you try wrong answers without changing

@@ -12,6 +12,7 @@
     customAnswers: [], customDirty: false, pendingTest: null,
     pdfMode: false, canAttachSolutionPages: false, solutionPages: emptyRunSolutionPages(),
     selectedRuns: new Set(), deletingRuns: false, pendingDeleteRuns: [], canDeleteRuns: false,
+    canAcceptGraderScore: false, pendingAcceptedScore: null,
     pdf: {documents: [], document: null, solution: null, batches: [], sequence: 0, loading: false, libraryLoaded: false, previewLoading: false, previewVersion: 0, images: [], previewPages: [], dirty: false},
   };
   function element(tag, className, text) {
@@ -51,6 +52,8 @@
   }
   function summaryOf(run) { return run?.grading?.summary || run?.summary || run?.latest_score || {}; }
   function isFinal(run) { return run?.grading?.finalized === true || run?.finalized === true; }
+  function acceptedGraderSource(run = state.run) { return run?.grading?.source?.kind === "model_assessment" ? run.grading.source : null; }
+  function graderPolicyLabel(source) { return source?.policy === "equal_weight" ? "Equal weight per question" : "Provided point allocations"; }
   function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
   function assessmentConcurrencyLabel(assessment) { return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} answers graded simultaneously` : "Answers graded sequentially"; }
@@ -206,7 +209,8 @@
       const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", `${datetime(run.created_at)} · ${executionLabel(run)} · ${reasoningLabel(run)}`));
       const score = element("span", "history-grade");
       const summary = summaryOf(run); const finalized = isFinal(run);
-      score.append(element("strong", finalized ? "final-mark" : "", markLabel(summary, finalized)), element("small", "", run.status !== "ok" ? `${runStatus(run)} · review output` : finalized ? "Finalized" : "Manual grading"));
+      const scoreLabel = finalized ? acceptedGraderSource(run) ? "Finalized grader score" : "Finalized" : "Manual grading";
+      score.append(element("strong", finalized ? "final-mark" : "", markLabel(summary, finalized)), element("small", "", run.status !== "ok" ? `${runStatus(run)} · ${scoreLabel}` : scoreLabel));
       row.append(model, score, element("span", "history-arrow", "↗"));
       row.addEventListener("click", () => selectRun(run.id));
       const remove = element("button", "text-button run-delete", "Delete"); remove.type = "button"; remove.dataset.runId = run.id;
@@ -277,14 +281,24 @@
     const graded = state.draft.filter((item) => item.points !== null && item.points !== "" && Number.isFinite(Number(item.points))).length;
     const saved = state.run.grading || {};
     const finalized = saved.finalized && !state.dirty;
+    const accepted = finalized && acceptedGraderSource();
     const score = element("div", "score-primary");
-    score.append(element("span", "eyebrow", finalized ? "HUMAN-REVIEWED SCORE" : "MANUAL GRADING"));
+    score.append(element("span", "eyebrow", accepted ? "FINALIZED GRADER SCORE" : finalized ? "HUMAN-REVIEWED SCORE" : "MANUAL GRADING"));
     score.append(element("strong", "", finalized && typeof saved.summary?.percent === "number" ? `${quantity(saved.summary.percent)}%` : `${graded} / ${state.draft.length}`));
     score.append(element("small", "", finalized ? `${quantity(saved.summary?.points)} of ${quantity(saved.summary?.max_points)} points` : "parts graded · score not finalized"));
     const explanation = element("div", "score-explanation");
-    explanation.append(element("strong", "", state.dirty ? "Unsaved changes" : finalized ? "Manually reviewed" : "Optional human review"));
-    explanation.append(element("p", "", finalized ? "This score reflects the parts and maximum marks you confirmed for this exam." : "Edit marks if needed, then save your review. The automatic score remains separate."));
+    explanation.append(element("strong", "", state.dirty ? "Unsaved changes" : accepted ? "Accepted grader score" : finalized ? "Manually reviewed" : "Optional human review"));
+    explanation.append(element("p", "", accepted ? `All marks were combined from the saved model assessment. ${graderPolicyLabel(accepted)}.${accepted.provisional ? " This remains a provisional model estimate." : ""}` : finalized ? "This score reflects the parts and maximum marks you confirmed for this exam." : "Edit marks if needed, then save your review. The automatic score remains separate."));
     container.append(score, explanation);
+    renderAcceptedGraderScore();
+  }
+  function renderAcceptedGraderScore() {
+    const banner = $("finalized-grader-score"); banner.replaceChildren();
+    const source = acceptedGraderSource(); const summary = state.run?.grading?.summary;
+    banner.hidden = !source || !state.run?.grading?.finalized || state.dirty;
+    if (banner.hidden) return;
+    banner.append(element("strong", "", `Finalized grader score · ${quantity(summary?.percent)}% · ${quantity(summary?.points)} / ${quantity(summary?.max_points)} points`),
+      element("p", "", `${source.model || "Configured grader"} · ${graderPolicyLabel(source)}${source.provisional ? " · provisional model estimate" : ""}. Human review was not performed by accepting this score.`));
   }
   function dirty() {
     if (!state.dirty) errorAt("grade-error");
@@ -708,6 +722,87 @@
   function isTestAssessment(assessment) { return assessment?.kind === "test"; }
   function latestGrading() { return state.assessments.find((assessment) => !isTestAssessment(assessment)); }
   function latestExamScore() { return latestGrading()?.exam_score || null; }
+  function completeGraderScore(assessment = latestGrading()) {
+    const score = assessment?.exam_score;
+    return !!assessment && !isTestAssessment(assessment) && assessment.status === "complete" && score?.status === "complete"
+      && Number.isFinite(score.points) && Number.isFinite(score.max_points) && score.max_points > 0 && score.points >= 0 && score.points <= score.max_points
+      && Number.isFinite(score.percent) && score.percent >= 0 && score.percent <= 100
+      && Number.isInteger(score.total) && score.total > 0 && Array.isArray(score.items) && score.items.length === score.total
+      && score.items.every((item) => Number.isFinite(item.points) && Number.isFinite(item.max_points) && item.max_points > 0 && item.points >= 0 && item.points <= item.max_points);
+  }
+  function acceptGraderScoreBlocked() {
+    return !state.run || !state.canAcceptGraderScore || state.loading || state.saving || state.submitting || state.deletingRuns
+      || state.assessmentLoading || state.run.status === "running" || currentAssessmentActive() || currentSolverActive()
+      || solutionPagesPending() || !completeGraderScore();
+  }
+  function acceptedScoreContextMatches(pending) {
+    return pending && state.viewVersion === pending.version && state.run?.id === pending.runId
+      && (state.run.grading?.revision || 0) === pending.revision && latestGrading()?.id === pending.assessmentId
+      && JSON.stringify(state.draft) === pending.draftSnapshot && state.dirty === pending.dirty;
+  }
+  function syncAcceptedGraderScore() {
+    const assessment = latestGrading(); const score = assessment?.exam_score;
+    const accepted = !state.dirty && isFinal(state.run) && acceptedGraderSource()?.assessment_id === assessment?.id;
+    const button = $("accept-grader-score"); button.hidden = !assessment;
+    button.disabled = acceptGraderScoreBlocked() || accepted;
+    button.textContent = accepted ? "Grader score finalized" : "Use grader score as final";
+    const hint = $("accept-grader-score-hint"); hint.hidden = !assessment;
+    hint.textContent = !state.canAcceptGraderScore ? "Finalizing the grader score is available after the local server update loads. Refresh afterward."
+      : accepted ? "All marks from this assessment are saved as the final score. You can still edit them in Human review."
+      : !completeGraderScore() ? "A complete exam score is needed before it can be finalized. Retry any failed or unfinished grades first."
+      : solutionPagesPending() ? "Save or discard solution PDF page changes before finalizing the score."
+      : `${quantity(score.points)} / ${quantity(score.max_points)} points (${quantity(score.percent)}%) across all ${score.total} questions. Saves the combined score locally; no model request.`;
+    $("confirm-accept-grader-score").disabled = state.saving;
+    $("cancel-accept-grader-score").disabled = state.saving;
+  }
+  function requestAcceptGraderScore() {
+    if (acceptGraderScoreBlocked()) return;
+    const assessment = latestGrading(); const score = assessment.exam_score;
+    const pending = {runId: state.run.id, assessmentId: assessment.id, revision: state.run.grading?.revision || 0,
+      version: state.viewVersion, draftSnapshot: JSON.stringify(state.draft), dirty: state.dirty};
+    state.pendingAcceptedScore = pending; assessmentError();
+    const hasSavedMarks = !!state.run.grading?.revision || state.run.grading?.finalized
+      || (state.run.grading?.items || []).some((item) => item.points !== null && item.points !== undefined || item.notes?.trim());
+    if (state.dirty || hasSavedMarks) {
+      $("accept-grader-score-total").textContent = `${quantity(score.points)} / ${quantity(score.max_points)} points · ${quantity(score.percent)}% · all ${score.total} questions`;
+      $("accept-grader-score-copy").textContent = `${assessment.model || "Configured grader"} · ${graderPolicyLabel(score)}. This replaces your current marks with the grader’s combined marks. Saved notes and grading history are preserved.${state.dirty ? " Unsaved manual marks and notes will be discarded." : ""} Other assessment materials and selections stay as they are.`;
+      $("accept-grader-score-dialog").showModal();
+    } else return acceptGraderScore();
+  }
+  function cancelAcceptGraderScore() {
+    if (state.saving) return;
+    state.pendingAcceptedScore = null; $("accept-grader-score-dialog").close();
+  }
+  async function acceptGraderScore() {
+    const pending = state.pendingAcceptedScore;
+    if (!acceptedScoreContextMatches(pending) || acceptGraderScoreBlocked()) {
+      cancelAcceptGraderScore(); assessmentError("The run or assessment changed. Review the current score, then choose Use grader score as final again."); return;
+    }
+    const examId = state.exam?.id;
+    state.pendingAcceptedScore = null; $("accept-grader-score-dialog").close();
+    state.saving = true; syncControls(); assessmentError();
+    $("grade-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = true; });
+    try {
+      const run = await api("/api/exam-assessment-accept", {run_id: pending.runId, assessment_id: pending.assessmentId, revision: pending.revision});
+      if (state.viewVersion === pending.version && state.run?.id === pending.runId) {
+        renderRun(run); $("save-status").textContent = `Accepted grader score · revision ${run.grading?.revision || 0}`;
+        $("grade-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = true; });
+      }
+      if (examId) {
+        const exam = await api(`/api/exams/${encodeURIComponent(examId)}`);
+        if (state.viewVersion === pending.version && state.exam?.id === examId) { state.exam = exam; renderExam(); }
+      }
+      await refreshState();
+    } catch (error) {
+      if (state.viewVersion === pending.version && state.run?.id === pending.runId) {
+        assessmentError(error.message); $("reload-run").hidden = false;
+      }
+    } finally {
+      state.saving = false;
+      $("grade-form").querySelectorAll("input, textarea, button").forEach((node) => { node.disabled = false; });
+      syncControls();
+    }
+  }
   function renderModelScore() {
     const container = $("model-score-summary"); container.replaceChildren();
     if (!state.run) return;
@@ -804,6 +899,7 @@
       : "Only the answers listed below are assessed. Check for omitted questions separately before finalizing your reviewed score.";
     $("assessment-material-status").textContent = state.materialsDirty ? "Unsaved materials · saved when you start an assessment" : "Materials are saved when you start an assessment.";
     $("custom-test-status").textContent = state.customDirty ? "Unsaved custom answers · run a test to save selected answers" : "Custom answers are saved only when you run a test.";
+    syncAcceptedGraderScore();
   }
   function assessmentMode(item) {
     const pdfSolution = solutionPagesForAnswer(item.answer_id);
@@ -1373,15 +1469,17 @@
     $("raw-response-note").textContent = run.execution_mode === "page_batches" ? "Saved page-group outputs" : run.execution_mode === "per_question" ? "Saved question outputs" : "Original output";
     renderQuestionResults(run, newAssessmentView);
     $("finalize-grading").checked = !!run.grading?.finalized;
-    $("save-status").textContent = run.grading?.revision ? `Saved grading · revision ${run.grading.revision}` : "Manual grades stay local. No model request.";
+    $("save-status").textContent = run.grading?.revision ? `${acceptedGraderSource(run) ? "Accepted grader score" : "Saved grading"} · revision ${run.grading.revision}` : "Manual grades stay local. No model request.";
     $("reload-run").hidden = true; errorAt("grade-error");
     const history = run.grade_history || []; $("grade-history-panel").hidden = !history.length;
     $("grade-history").replaceChildren();
     history.slice().reverse().forEach((entry) => {
       const grading = entry.grading || entry;
       const row = element("div", "grade-history-row");
-      row.append(element("strong", "", `Revision ${grading.revision ?? "—"}${grading.finalized ? " · finalized" : " · draft"}`), element("span", "", datetime(grading.updated_at || entry.saved_at || entry.created_at || entry.timestamp)));
+      const accepted = grading.source?.kind === "model_assessment";
+      row.append(element("strong", "", `Revision ${grading.revision ?? "—"}${accepted ? " · accepted grader score" : grading.finalized ? " · finalized" : " · draft"}`), element("span", "", datetime(grading.updated_at || entry.saved_at || entry.created_at || entry.timestamp)));
       if (grading.summary) row.append(element("small", "", markLabel(grading.summary, grading.finalized)));
+      if (accepted) row.append(element("small", "", `${grading.source.model || "Configured grader"} · ${graderPolicyLabel(grading.source)}${grading.source.provisional ? " · provisional" : ""}`));
       $("grade-history").append(row);
     });
     renderAnswers(); renderSummary(); renderHistory(); renderModelScore();
@@ -1393,6 +1491,7 @@
     state.exams = data.exams || []; state.demoOnly = !!data.demo_only;
     state.canDeleteRuns = data.can_delete_runs === true;
     state.canAttachSolutionPages = data.can_attach_solution_pages === true;
+    state.canAcceptGraderScore = data.can_accept_grader_score === true;
     if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
     if (Number.isInteger(data.rate_limit?.requests_per_minute)) state.rateLimit = data.rate_limit.requests_per_minute;
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
@@ -1452,7 +1551,7 @@
       if (state.run?.id === result.run_id) await loadAssessments();
       return;
     }
-    const clean = !state.deletingRuns && !state.dirty && !state.materialsDirty && !state.customDirty && !state.pdf.dirty && !state.solutionPages.dirty && !state.solutionPages.saving && !state.solutionPages.loading && !state.solutionPages.documentLoading;
+    const clean = !state.saving && !state.deletingRuns && !state.dirty && !state.materialsDirty && !state.customDirty && !state.pdf.dirty && !state.solutionPages.dirty && !state.solutionPages.saving && !state.solutionPages.loading && !state.solutionPages.documentLoading;
     const unchanged = tracked.originVersion === state.viewVersion;
     let samePDF = false;
     try { samePDF = state.pdfMode && tracked.originPDF === state.pdf.document?.id && tracked.pdfSnapshot === JSON.stringify(pdfPayload()); } catch (_) {}
@@ -1600,6 +1699,10 @@
   $("refresh-tests").addEventListener("click", () => { errorAt("custom-test-error"); loadAssessments(); });
   $("grade-exam").addEventListener("click", () => startAssessment(true));
   $("human-review").addEventListener("click", () => openHumanReview());
+  $("accept-grader-score").addEventListener("click", requestAcceptGraderScore);
+  $("confirm-accept-grader-score").addEventListener("click", acceptGraderScore);
+  $("cancel-accept-grader-score").addEventListener("click", cancelAcceptGraderScore);
+  $("accept-grader-score-dialog").addEventListener("cancel", (event) => { event.preventDefault(); cancelAcceptGraderScore(); });
   $("human-review-panel").querySelector("summary").addEventListener("click", (event) => {
     event.preventDefault();
     if ($("human-review-panel").open) $("human-review-panel").open = false;

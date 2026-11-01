@@ -211,6 +211,7 @@ class ExamHTTPTests(fixtures.UITestCase):
         self.assertEqual(status, 200)
         self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job", "active_jobs",
                                                 "max_active_jobs", "rate_limit", "can_delete_runs",
-                                                "can_attach_solution_pages"})
+                                                "can_attach_solution_pages", "can_accept_grader_score"})
         self.assertIs(json.loads(body)["can_delete_runs"], True)
         self.assertIs(json.loads(body)["can_attach_solution_pages"], True)
+        self.assertIs(json.loads(body)["can_accept_grader_score"], True)

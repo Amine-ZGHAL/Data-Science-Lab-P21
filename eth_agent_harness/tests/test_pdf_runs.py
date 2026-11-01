@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from eth_harness.assessment_store import AssessmentStore
+from eth_harness.client import Completion
 from eth_harness.exams import ExamStore
 from eth_harness.grading_pipeline import MajorityGradingPipeline
 from eth_harness.pdf_pages import PdfLibrary
@@ -93,6 +94,32 @@ class PdfRunTests(PdfFixtures, unittest.TestCase):
                     self.assertNotIn(image["data_url"], repr(messages))
             self.assertNotIn(prepared["solution"]["filename"], repr(messages))
         self.assertNotIn("Synthetic worked answer a", repr(client.calls[1][0]))
+
+    def test_bare_answer_arrays_are_saved_verbatim_and_remain_separately_gradable(self):
+        first = response()["answers"]
+        first[0]["answer"] = "Synthetic calculation: v = √(2gh)."
+        second = response("2", ("",))["answers"]
+        raw = ["```json\n" + json.dumps(first, ensure_ascii=False) + "\n```",
+               json.dumps(second)]
+        run, client, _ = self.solve(*(Completion(text, 20, 10, "stop") for text in raw))
+
+        self.assertEqual(run["status"], "ok")
+        self.assertEqual(len(client.calls), 2)
+        self.assertTrue(all(item["status"] == "ok" for item in run["batch_results"]))
+        self.assertEqual([item["raw_response"] for item in run["batch_results"]], raw)
+        self.assertEqual([item["id"] for item in run["answers"]],
+                         ["batch_1_q_1", "batch_1_q_2", "batch_2_q_1"])
+        self.assertEqual([item["answer"] for item in run["answers"]],
+                         [item["answer"] for item in first + second])
+
+        reopened = ExamStore(self.root, self.base / "unused-extractor").run(run["id"])
+        self.assertEqual(reopened, run)
+        plan = prepare_grading(reopened, self.store.structured_bundle_for_run(reopened))
+        self.assertEqual([case["question_id"] for case in plan["cases"]],
+                         [item["id"] for item in run["answers"]])
+        self.assertEqual([case["answer"]["text"] for case in plan["cases"]],
+                         [item["answer"] for item in first + second])
+        self.assertTrue(all(case["reference_images"] for case in plan["cases"]))
 
     def test_grading_uses_frozen_exam_and_official_solution_pages_for_every_subpart(self):
         run, _, prepared = self.solve()
@@ -178,6 +205,15 @@ class PdfRunTests(PdfFixtures, unittest.TestCase):
         run, _, _ = self.solve(completed(response()), completed(response("01", ("(a)",))))
         self.assertEqual(len(run["answers"]), 2)
         self.assertEqual(run["batch_results"][1]["status"], "invalid_output")
+
+    def test_bare_answer_arrays_still_reject_repeated_labels_across_groups(self):
+        first, duplicate = response()["answers"], response("01", ("(a)",))["answers"]
+        run, _, _ = self.solve(completed(first), completed(duplicate))
+        self.assertEqual(run["status"], "truncated")
+        self.assertEqual(len(run["answers"]), 2)
+        self.assertEqual(run["batch_results"][0]["status"], "ok")
+        self.assertEqual(run["batch_results"][1]["status"], "invalid_output")
+        self.assertEqual(run["batch_results"][1]["answers"], [])
 
     def test_inventory_limit_counts_failed_group_placeholders_without_aborting_later_batches(self):
         self.plan["batches"].append({"id": "batch_3", "label": "Problem 3", "pages": [3], "solution_pages": []})
