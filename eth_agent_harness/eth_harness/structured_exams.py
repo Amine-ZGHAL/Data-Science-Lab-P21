@@ -251,6 +251,8 @@ def prepare_grading(run: dict, bundle: dict) -> dict:
                           "rubric_max_points": sum(item["max_points"] for item in criteria) if criteria else None})
         if run.get("source_mode") == "pdf_pages":
             inventory[-1]["solver_status"] = run["pdf_question_statuses"].get(identifier, "pending")
+        elif run.get("execution_mode") == "markdown_questions":
+            inventory[-1]["solver_status"] = run["markdown_question_statuses"].get(answer_id or identifier, "pending")
         elif solver_results is not None:
             solved = solver_results.get(answer_id or identifier)
             if solved is not None and _labels(solved) != _labels(question):

@@ -330,15 +330,20 @@ def _validate_record(record, run_id: str) -> None:
         raise HarnessError("Invalid saved run fields.")
     if "parent_id" in record or "retried_part" in record:
         parent, part = record.get("parent_id"), record.get("retried_part")
-        field = {"per_question": "question_id", "page_batches": "batch_id"}.get(record.get("execution_mode"))
+        field = {"per_question": "question_id", "markdown_questions": "question_id",
+                 "page_batches": "batch_id"}.get(record.get("execution_mode"))
         if (not isinstance(parent, str) or RUN_ID.fullmatch(parent) is None or parent == run_id
                 or field is None or not isinstance(part, dict) or set(part) != {field}
                 or not isinstance(part[field], str) or not part[field]):
             raise HarnessError("Invalid saved solver retry metadata.")
         try:
-            identifiers = ([question["question_id"] for question in
-                            (record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", [])]
-                           if field == "question_id" else [batch["id"] for batch in record.get("pdf_batches", [])])
+            if record.get("execution_mode") == "markdown_questions":
+                identifiers = [question["id"] for question in (record.get("markdown_split") or {}).get("questions", [])]
+            elif field == "question_id":
+                identifiers = [question["question_id"] for question in
+                               (record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", [])]
+            else:
+                identifiers = [batch["id"] for batch in record.get("pdf_batches", [])]
         except (KeyError, TypeError, AttributeError):
             raise HarnessError("The saved retry inventory is damaged.") from None
         if part[field] not in identifiers:
@@ -390,6 +395,9 @@ def _validate_record(record, run_id: str) -> None:
     if record.get("execution_mode") == "page_batches":
         from .pdf_runs import validate_pdf_run
         validate_pdf_run(record)
+    elif record.get("execution_mode") == "markdown_questions":
+        from .markdown_runs import validate_markdown_run
+        validate_markdown_run(record)
     elif "execution_mode" in record:
         _validate_question_execution(record)
     elif any(key in record for key in ("solver_questions", "question_results", "question_preparation")):
@@ -417,8 +425,10 @@ def _run_summary(record: dict) -> dict:
             "execution_mode": record.get("execution_mode", "whole_exam"),
             "source_mode": record.get("source_mode", "extracted"),
             "solver_concurrency": record.get("solver_concurrency", 1),
-            "question_count": len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", [])) or None,
-            "completed_count": len(record.get("question_results", record.get("batch_results", []))),
+            "question_count": (len((record.get("markdown_split") or {}).get("questions", []))
+                               if record.get("execution_mode") == "markdown_questions" else
+                               len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", []))) or None,
+            "completed_count": len(record.get("markdown_results", record.get("question_results", record.get("batch_results", [])))),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
                         "summary": grading["summary"],
@@ -485,8 +495,8 @@ class ExamStore:
         path = self._record_path(record["id"])
         try:
             stored = dict(record)
-            if stored.get("execution_mode") == "page_batches":
-                # Page groups own pixels once; answer-level maps are rebuilt on read.
+            if stored.get("execution_mode") in {"page_batches", "markdown_questions"}:
+                # Whole questions own pixels once; answer-level maps are rebuilt on read.
                 stored.pop("question_images", None)
             raw = (json.dumps(stored, ensure_ascii=False, allow_nan=False, indent=2)
                    + "\n").encode("utf-8")
@@ -679,6 +689,9 @@ class ExamStore:
         if record.get("execution_mode") == "page_batches":
             from .pdf_runs import hydrate_pdf_run
             hydrate_pdf_run(record)
+        elif record.get("execution_mode") == "markdown_questions":
+            from .markdown_runs import hydrate_markdown_run
+            hydrate_markdown_run(record)
         return record
 
     def retryable_run(self, run_id: str, *, question_id=None, batch_id=None) -> dict:
@@ -687,7 +700,16 @@ class ExamStore:
             raise HarnessError("Select exactly one failed question or PDF page group to retry.")
         record = self.run(run_id)
         mode = record.get("execution_mode")
-        if mode == "per_question" and question_id is not None:
+        if mode == "markdown_questions" and question_id is not None:
+            if record.get("markdown_preflight_error"):
+                raise HarnessError("Adjust this question's diagrams and start a new run before retrying it.")
+            inventory = record.get("markdown_split")
+            if inventory is None:
+                raise HarnessError("Markdown splitting failed before questions were saved. Start a new run before retrying individual questions.")
+            if not _answer_id(question_id) or question_id not in {item["id"] for item in inventory["questions"]}:
+                raise HarnessError("Select a saved Markdown question from this run.")
+            selected = next((item for item in record["markdown_results"] if item["question_id"] == question_id), None)
+        elif mode == "per_question" and question_id is not None:
             inventory = record.get("structured_questions") or record.get("solver_questions")
             if inventory is None:
                 raise HarnessError("Question preparation failed before an inventory was saved. Prepare the exam again before retrying individual questions.")
@@ -720,10 +742,15 @@ class ExamStore:
                       created_at=_now(), status="running", error=None, budget=None,
                       grading={"revision": 0, "finalized": False, "items": [], "summary": _summary([], False)},
                       grade_history=[])
-        reset_ids = ({question_id} if question_id is not None else
+        reset_ids = ({answer["id"] for item in parent["markdown_results"] if item["question_id"] == question_id for answer in item["answers"]}
+                     if parent.get("execution_mode") == "markdown_questions" else
+                     {question_id} if question_id is not None else
                      {answer["id"] for item in parent["batch_results"] if item["batch_id"] == batch_id for answer in item["answers"]})
         self._reset_retry_grades(record, previous_items=parent["grading"]["items"], reset_ids=reset_ids)
         self._write(record)
+        if parent.get("execution_mode") == "markdown_questions":
+            from .markdown_runs import retry_markdown_question
+            return retry_markdown_question(self, record, client, question_id=question_id, progress=progress)
         if batch_id is not None:
             from .pdf_runs import retry_page_group
             return retry_page_group(self, record, client, batch_id=batch_id, progress=progress)
@@ -765,8 +792,9 @@ class ExamStore:
         record["grading"].update(items=items, summary=_summary(items, False))
 
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
-                 *, per_question: bool = False) -> str:
-        if type(per_question) is not bool:
+                 *, per_question: bool = False, markdown_groups: bool = False,
+                 preparation_client=None) -> str:
+        if type(per_question) is not bool or type(markdown_groups) is not bool or (markdown_groups and not per_question):
             raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional output-token budget must be an integer of at least 512.")
@@ -791,6 +819,12 @@ class ExamStore:
         if exam.get("structured_questions") is not None:
             record["structured_questions"] = exam["structured_questions"]
             record["structured_bundle"] = exam["structured_bundle"]
+        if markdown_groups and record.get("structured_questions") is None:
+            if preparation_client is None:
+                raise HarnessError("Configure a dedicated structuring model before splitting Markdown questions.")
+            from .markdown_runs import run_markdown
+            return run_markdown(self, record, client, preparation_client,
+                                image_inventory=exam["image_inventory"], progress=progress)
         if per_question:
             record["question_images"] = exam["question_images"]
             return self._run_questions(record, client, budget, progress, image_inventory=exam["image_inventory"])

@@ -54,6 +54,9 @@ class AssessmentFixtures:
 
     def run_exam(self, client=None, *, legacy=False):
         client = client or exam_fixtures.FakeClient()
+        # Keep the historical fixture labels readable while exercising the UI's
+        # saved whole-problem groups and their canonical subpart answer IDs.
+        self.answer_aliases = {} if legacy else {"1a": "md_1_q_1", "2": "md_2_q_1"}
         if legacy:
             return self.app.exam_store.run_exam(self.exam_id, client, 4096)
         with patch("eth_harness.__main__.make_client", return_value=client):
@@ -62,12 +65,15 @@ class AssessmentFixtures:
             }))["run_id"]
 
     def materials(self, ids=("1a", "2")):
-        return [{"answer_id": identifier,
+        return [{"answer_id": self.answer_id(identifier),
                  "question": "Invented arithmetic: what is two plus two?",
                  "rubric": [{"id": "correct", "description": "Give four as the answer.",
                              "max_points": 2}],
                  "reference_solution": "SYNTHETIC-PRIVATE-SOLUTION: two plus two is four."}
                 for identifier in ids]
+
+    def answer_id(self, identifier):
+        return getattr(self, "answer_aliases", {}).get(identifier, identifier)
 
     def assessment_payload(self, identifier, **changes):
         payload = {"run_id": identifier, "model": "synthetic-assessment-grader",
@@ -165,7 +171,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         run_id = self.run_exam()
         assessment, grader = self.assess(run_id, materials=self.materials(("1a",)))
         self.assertEqual(len(grader.calls), 3)
-        self.assertEqual([item["question_id"] for item in assessment["results"]], ["1a"])
+        self.assertEqual([item["question_id"] for item in assessment["results"]], ["md_1_q_1"])
         self.assertEqual(assessment["summary"]["total"], 1)
         self.assertFalse(self.app.exam_run_detail(run_id)["grading"]["finalized"])
 

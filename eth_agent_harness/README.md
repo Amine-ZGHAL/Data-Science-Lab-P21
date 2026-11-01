@@ -1,8 +1,10 @@
 # ETH exam baseline evaluation
 
 Current scope: measure a model's accuracy on D-MAVT exams using a direct baseline.
-No model training is needed. In the browser, each question is solved in a separate
-model request with its text and linked diagrams, no tools and no app-set output-token ceiling.
+No model training is needed. In the browser, raw Markdown is split into whole
+numbered problems, then solved up to four problems at once. Structured exams keep
+their existing separate question/subpart requests. Both use text and linked
+diagrams, no tools and no app-set output-token ceiling.
 Answers are displayed by problem/subpart. Structured exams get a provisional
 model score, with optional human review kept separate.
 
@@ -63,15 +65,22 @@ For a real exam:
    retains printed answers, so ensure it contains only solver-allowed material.
    New extractions retain diagram crops; older outputs need re-extraction to
    recover omitted figures. Extraction or diagram-association errors can affect results.
-2. Select a model and start the baseline. **Each question or separately labelled
-   subpart gets its own request**, with its MCQ choices, relevant shared
-   instructions/data and linked images. Select a vision-capable model for exams
-   with diagrams. Structured inputs use their existing question inventory;
-   Markdown inputs first receive a separate question-structuring model request.
-   Canonical IDs and labels are assigned locally to each answer. Solver requests
-   exclude other questions, previous answers, reference solutions, rubrics and
-   grading feedback. Each request starts a fresh conversation. Dependent subparts
-   retain their shared problem statement, but do not receive earlier model answers.
+2. Select a model and start the baseline. **Raw Markdown keeps each whole numbered
+   problem and all its subparts together.** A boundary-only call to the dedicated
+   `SWISSAI_STRUCTURING_MODEL` identifies source line ranges once per new run;
+   exact source chunks, shared context and image links are saved before solving.
+   Up to four whole problems are solved concurrently. Open **Markdown problem
+   responses** to inspect each saved chunk, diagrams, status, subpart answers and
+   original response. The splitting response is also available when preparation
+   fails. Structured JSON inputs keep their existing question/subpart inventory
+   and sequential separate requests; they are not regrouped. Select a vision-capable
+   solver for diagrams. Canonical IDs and labels are assigned locally to each
+   answer. Requests exclude other problems, previous requests' answers, reference
+   solutions, rubrics and grading feedback. Each request starts a fresh conversation;
+   subparts within one Markdown problem share that conversation.
+   The boundary splitter preserves printed point values and MCQ choices as text,
+   without extracting their metadata. Grading uses provided rubrics or matched
+   structured points when available; otherwise scores use provisional equal weights.
 3. Open a saved run to see its model, settings, answer parts, status, runtime and
    token usage and diagrams. Per-question progress and outcomes are saved after each request;
    one failure does not discard other answers. Previous outcomes and grades are
@@ -91,7 +100,7 @@ For a real exam:
 Up to **four exam or grading jobs** can run at once. Start another exam or model
 while the first is running; the progress panel tracks each job independently and
 recovers active jobs after a refresh. Background results do not replace a different
-exam or an edited draft. Each PDF job still uses up to four solver requests at once.
+exam or an edited draft. Each PDF or raw Markdown job uses up to four solver requests at once.
 Each grading job assesses up to four answers at once, with three independent
 votes running concurrently per answer. Calls wait when the shared quota is full.
 All live solver, grader and model-list requests share **10 request starts per rolling
@@ -314,10 +323,12 @@ for each failed or unfinished answer. Historical single-call assessments keep
 their original method on retry. No automatic retries occur. Saved progress can be retried
 after a server interruption. The provisional model score and any human-reviewed
 score remain separate.
-For runs solved one question at a time, **Retry this question** uses only the
-saved target question, context and diagrams. It creates a new solver run while
-preserving the other answers and their manual marks. Original runs and their
-assessments remain in history; old whole-exam requests cannot be retried by part.
+For structured runs solved one question at a time, **Retry this question** uses
+only the saved target question, context and diagrams. For raw Markdown,
+**Retry this problem** resends only the saved whole problem with all its subparts;
+it reuses the saved split without another structuring call. Both create a new
+solver run while preserving other answers and their manual marks. Original runs
+and assessments remain in history; old whole-exam requests cannot be retried by part.
 New UI runs and retries record `budget: null`; older records retain their original
 budgets. Retrying an older assessment removes its cap for newly requested parts
 while keeping the parent record and other results unchanged.
@@ -342,8 +353,12 @@ Code boundaries are deliberately small:
   into a common case; replace adapters when either input format changes.
 - `structured_exams.py`: validates question/reference documents, renders solver
   inputs, and matches questions to answers for grading.
-- `question_solver.py`: prepares question-only inventories from Markdown and
-  makes isolated solver requests without owning storage or credentials.
+- `question_solver.py`: makes isolated structured-question solver requests
+  without owning storage or credentials.
+- `markdown_splitter.py`: identifies whole-problem source ranges and preserves
+  exact Markdown chunks and their shared context.
+- `markdown_runs.py`: checkpoints the saved split and solves/retries whole
+  Markdown problems with up to four concurrent requests.
 - `exams.py`: discovers exams, freezes question snapshots, and links compatible
   saved Markdown runs to structured inventories.
 - `exam_scoring.py`: combines per-answer assessments over the full inventory.

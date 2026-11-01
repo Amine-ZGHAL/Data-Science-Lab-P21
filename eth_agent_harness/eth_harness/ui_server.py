@@ -509,12 +509,16 @@ class UIApp:
 
         def worker(job_id):
             from .__main__ import make_client
-            self._stage(job_id, "Preparing questions for separate baseline requests")
+            self._stage(job_id, "Preparing saved questions" if exam.get("structured_questions") is not None
+                        else "Splitting Markdown into whole numbered questions")
             options = {"reasoning_effort": effort} if effort is not None else {}
             client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None, **options), job_id)
+            preparation_client = (self._limited_client(make_client(self.root, "structuring"), job_id)
+                                  if exam.get("structured_questions") is None else None)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
-                                           per_question=True)
+                                           per_question=True, markdown_groups=True,
+                                           preparation_client=preparation_client)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)
 

@@ -64,9 +64,15 @@ Start a new assessment to use those pages. The solver is not rerun; existing
 assessments and their retries keep their original grading materials.
 
 Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
-run the baseline. Structured exams use the existing question inventory; Markdown
-inputs first receive a question-structuring pass. Each solver request contains
-only its question, MCQ choices, relevant shared context and linked diagram images.
+run the baseline. Structured exams use the existing question inventory. For raw
+Markdown, `SWISSAI_STRUCTURING_MODEL` identifies whole numbered problem boundaries
+once per new run, keeping all subparts together. Exact source chunks and shared
+context are saved before up to four problem requests run concurrently. Each
+solver receives its whole problem, shared context and linked diagram images;
+answers and grades remain separate by subpart. Requests share the 10/minute queue.
+The boundary split preserves printed points and choices as source text; it does
+not extract point metadata. Grading uses provided rubrics or matched structured
+points when available, otherwise provisional equal weights.
 Choose vision-capable solver and grader models for exams with diagrams.
 Then choose a grader and press **Grade exam** to see the model
 score and per-question results. **Human review** opens an optional manual draft.
@@ -80,7 +86,7 @@ the solver run or its grades; test results have their own labelled history.
 Refresh the list after new extractions; the extractor runs separately. New
 extractions retain diagram crops. Structured questions link images through their
 `images` paths; Markdown-only inputs use the adjacent `.images.json` inventory
-to assign diagrams during question preparation. Older outputs need re-extraction
+to link diagrams to the saved problem chunks. Older outputs need re-extraction
 to recover omitted figures. Saved runs and grades retain the exact image bytes.
 
 Solver and grader requests have no app-set output-token cap, response-size cap or
@@ -91,7 +97,7 @@ Extracted exam text, structured JSON and grading materials also have no local
 text-length or file-size cap.
 Grading streams responses and closes each request as soon as its complete JSON
 result passes validation. Solver requests keep their existing response format.
-Use **Retry this question**, **Retry this page group**, or **Retry this grade**
+Use **Retry this question**, **Retry this problem**, **Retry this page group**, or **Retry this grade**
 beside a failed result to repeat only that part. Retries reuse the original model
 and saved inputs, preserve other results, and create a new history entry.
 In **Model history**, delete one run or select several and choose **Delete selected**.

@@ -1,10 +1,13 @@
 """Exam browser integration with invented local fixtures and no network."""
 from copy import deepcopy
 import json
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from eth_harness.__main__ import dispatch, parser
+from eth_harness.client import Completion
 from eth_harness.storage import HarnessError
+from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
+from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
 from eth_harness.ui_server import DEMO_EXAM, UIApp, make_server
 from test_exams import FakeClient
 import test_ui as fixtures
@@ -62,7 +65,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             self.assertEqual(status["max_active_jobs"], 4)
             self.assertEqual(status["rate_limit"]["requests_per_minute"], 10)
 
-    def test_separate_question_calls_and_saved_manual_marks_never_enter_rerun(self):
+    def test_whole_markdown_problem_calls_and_saved_manual_marks_never_enter_rerun(self):
         client = RecordingExamClient()
         identifier = self.run_exam(client)
         record = self.app.exam_run_detail(identifier)
@@ -73,15 +76,22 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             saved = self.app.manual_grade({"run_id": identifier, "revision": 0, "finalized": True, "items": items})
         self.assertEqual(saved["grading"]["summary"]["percent"], 100)
         self.run_exam(client)
-        self.assertEqual(len(client.calls), 8)
+        self.assertEqual(len(client.calls), 6)
         for index, (messages, budget) in enumerate(client.calls):
             self.assertEqual([m["role"] for m in messages], ["system", "user"])
-            if index % 4 == 0:
-                self.assertIn(DEMO_EXAM, messages[1]["content"])
-                self.assertTrue(messages[0]["content"].startswith("Structure an exam transcription"))
+            if index % 3 == 0:
+                lines = json.loads(messages[1]["content"])["lines"]
+                self.assertEqual("".join(line["text"] for line in lines), DEMO_EXAM)
+                self.assertEqual(messages[0]["content"], MARKDOWN_SPLIT_SYSTEM)
             else:
                 question = json.loads(messages[1]["content"])
-                self.assertEqual(question["question_id"], ("1a", "1b", "2")[index % 4 - 1])
+                self.assertIn(question["question_id"], ("md_1", "md_2"))
+                self.assertEqual(messages[0]["content"], MARKDOWN_PROBLEM_SYSTEM)
+                self.assertEqual(set(question), {"question_id", "problem", "problem_markdown", "shared_context"})
+                if question["question_id"] == "md_1":
+                    self.assertIn("(a) Find the net force", question["problem_markdown"])
+                    self.assertIn("(b) Find its kinetic energy", question["problem_markdown"])
+                    self.assertNotIn("## Problem 2", question["problem_markdown"])
                 self.assertNotIn(DEMO_EXAM, messages[1]["content"])
             self.assertNotIn("SYNTHETIC-PRIVATE-MANUAL-FEEDBACK", json.dumps(messages))
             self.assertEqual(budget, 16384)
@@ -120,7 +130,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 client = RecordingExamClient()
                 with patch("eth_harness.__main__.make_client", return_value=client):
                     job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(budget=budget)))
-                self.assertEqual(len(client.calls), 4)
+                self.assertEqual(len(client.calls), 3)
                 self.assertTrue(all(call[1] == budget for call in client.calls))
                 reopened = UIApp(self.root, exam_output=self.output)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["budget"], budget)
@@ -130,12 +140,28 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         client = RecordingExamClient()
         client.model = "CSCS-Inference/zai-org/GLM-5.3"
         client.reasoning_effort = "low"
-        with patch("eth_harness.__main__.make_client", return_value=client) as make:
+        structurer = RecordingExamClient()
+        structurer.model = "invented-dedicated-structuring-model"
+        with patch("eth_harness.__main__.make_client", side_effect=[client, structurer]) as make:
             job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(
                 model=client.model, reasoning_effort="low")))
-        make.assert_called_once_with(self.root, "solver", model=client.model, reasoning_effort="low")
-        self.assertEqual(self.app.exam_run_detail(job["run_id"])["reasoning_effort"], "low")
-        self.assertEqual(len(client.calls), 4)
+        self.assertEqual(make.call_args_list, [
+            call(self.root, "solver", model=client.model, reasoning_effort="low"),
+            call(self.root, "structuring"),
+        ])
+        record = self.app.exam_run_detail(job["run_id"])
+        self.assertEqual(record["reasoning_effort"], "low")
+        self.assertEqual(record["structuring_model"], structurer.model)
+        self.assertEqual(record["execution_mode"], "markdown_questions")
+        self.assertEqual(record["solver_concurrency"], 2)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(len(structurer.calls), 1)
+        self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_SPLIT_SYSTEM)
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_PROBLEM_SYSTEM for messages, _ in client.calls))
+        self.assertEqual(record["markdown_split"]["questions"][0]["markdown"],
+                         "".join(DEMO_EXAM.splitlines(keepends=True)[2:6]))
+        self.assertEqual([answer["id"] for answer in record["answers"]],
+                         ["md_1_q_1", "md_1_q_2", "md_2_q_1"])
 
     def test_missing_source_keeps_history_but_cannot_start_new_run(self):
         identifier = self.run_exam()
@@ -146,6 +172,62 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Do not load credentials")), \
                 self.assertRaisesRegex(HarnessError, "no longer available"):
             self.app.start_exam_run(self.exam_payload())
+
+    def test_invalid_markdown_boundaries_save_diagnostics_without_solver_calls(self):
+        class InvalidStructurer:
+            model = "invented-invalid-structurer"
+
+            def complete(self, messages, max_tokens):
+                return Completion(json.dumps({"questions": [{"problem": "1", "start_line": 3,
+                                                             "end_line": 1000}],
+                                              "context_ranges": [], "warnings": []}), 10, 5, "stop")
+
+        solver = RecordingExamClient()
+        with patch("eth_harness.__main__.make_client", side_effect=[solver, InvalidStructurer()]):
+            job = self.finish(self.app, self.app.start_exam_run(self.exam_payload()))
+        record = self.app.exam_run_detail(job["run_id"])
+        self.assertEqual(solver.calls, [])
+        self.assertEqual(record["status"], "failed")
+        self.assertIsNone(record["markdown_split"])
+        self.assertEqual(record["markdown_results"], [])
+        self.assertEqual(record["question_preparation"]["status"], "invalid_output")
+        self.assertIn("outside the source", record["error"])
+        self.assertIn('"end_line": 1000', record["question_preparation"]["raw_response"])
+        self.assertEqual(UIApp(self.root, exam_output=self.output).exam_run_detail(record["id"]), record)
+
+    def test_markdown_problem_retry_reuses_saved_split_after_source_is_removed(self):
+        class PartiallyInvalidSolver(RecordingExamClient):
+            def complete(self, messages, max_tokens):
+                if (messages[0]["content"] == MARKDOWN_PROBLEM_SYSTEM
+                        and json.loads(messages[1]["content"])["question_id"] == "md_1"):
+                    self.calls.append((deepcopy(messages), max_tokens))
+                    return Completion("Invented invalid answer format.", 10, 5, "stop")
+                return super().complete(messages, max_tokens)
+
+        solver, structurer = PartiallyInvalidSolver(), RecordingExamClient()
+        with patch("eth_harness.__main__.make_client", side_effect=[solver, structurer]):
+            job = self.finish(self.app, self.app.start_exam_run(self.exam_payload()))
+        parent = self.app.exam_run_detail(job["run_id"])
+        self.assertEqual(parent["markdown_results"][0]["status"], "invalid_output")
+        self.assertEqual(parent["markdown_results"][1]["status"], "ok")
+        (self.output / "invented.paddle.md").unlink()
+        retry_solver = RecordingExamClient()
+        with patch("eth_harness.__main__.make_client", return_value=retry_solver) as make, \
+                patch("eth_harness.markdown_splitter.split_markdown",
+                      side_effect=AssertionError("Retry must reuse the saved split")):
+            job = self.finish(self.app, self.app.retry_exam_run({"run_id": parent["id"],
+                                                               "question_id": "md_1"}))
+        child = self.app.exam_run_detail(job["run_id"])
+        make.assert_called_once_with(self.root, "solver", model=parent["model"])
+        self.assertEqual(len(retry_solver.calls), 1)
+        retry_input = json.loads(retry_solver.calls[0][0][1]["content"])
+        self.assertEqual(retry_input["question_id"], "md_1")
+        self.assertEqual(retry_input["problem_markdown"], parent["markdown_split"]["questions"][0]["markdown"])
+        self.assertEqual(child["markdown_split"], parent["markdown_split"])
+        self.assertEqual(child["question_preparation"], parent["question_preparation"])
+        self.assertEqual(child["markdown_results"][1], parent["markdown_results"][1])
+        self.assertEqual(child["status"], "ok")
+        self.assertEqual(self.app.exam_run_detail(parent["id"]), parent)
 
     def test_demo_catalog_is_isolated_from_supplied_sources_and_live_results(self):
         self.run_exam()

@@ -22,11 +22,8 @@ EXAM = "# Invented arithmetic exam\n## Problem 1\nWhat is two plus two?"
 SOLVER_RESPONSE = {"answers": [{"id": "1", "problem": "1", "subproblem": "",
                                 "answer": "SYNTHETIC-CANDIDATE: Two plus two is four.",
                                 "selected_option": None}]}
-STRUCTURING_RESPONSE = {"context": "# Invented arithmetic exam", "warnings": [], "questions": [
-    {"question_id": "1", "problem": "1", "subproblem": "", "question": "What is two plus two?",
-     "context": "", "choices": [], "source_pages": [], "max_points": None},
-]}
-QUESTION_RESPONSE = {"answer": SOLVER_RESPONSE["answers"][0]["answer"], "selected_option": None}
+STRUCTURING_RESPONSE = {"questions": [{"problem": "1", "start_line": 2, "end_line": 3}],
+                        "context_ranges": [{"start_line": 1, "end_line": 1}], "warnings": []}
 RUBRIC_RESPONSE = {"scores": [{"criterion_id": "sum", "points": 2,
                                "reason": "The invented addition is correct."}],
                    "review_required": False, "review_reason": ""}
@@ -104,13 +101,13 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def solve(self):
         job, payloads = self.run_action(lambda: self.app.start_exam_run({
             "exam_id": self.exam_id, "model": MODEL,
-        }), [STRUCTURING_RESPONSE, QUESTION_RESPONSE])
+        }), [STRUCTURING_RESPONSE, SOLVER_RESPONSE])
         run = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(run["status"], "ok")
         return run, payloads
 
     def material(self, mode):
-        return {"answer_id": "1", "question": "What is two plus two?",
+        return {"answer_id": "md_1_q_1", "question": "What is two plus two?",
                 "rubric": ([{"id": "sum", "description": "Give the correct sum.", "max_points": 2}]
                            if mode == "rubric" else []),
                 "reference_solution": "Two plus two is four." if mode == "solution" else ""}
@@ -125,10 +122,12 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def test_default_structuring_and_question_requests_omit_token_fields_and_reload_null_budget(self):
         run, payloads = self.solve()
         self.assert_uncapped(payloads, 2)
-        self.assertIn(EXAM, payloads[0]["messages"][1]["content"])
+        numbered = json.loads(payloads[0]["messages"][1]["content"])["lines"]
+        self.assertEqual("".join(line["text"] for line in numbered), EXAM)
         question = json.loads(payloads[1]["messages"][1]["content"])
-        self.assertEqual(question["question_id"], "1")
-        self.assertEqual(question["question"], "What is two plus two?")
+        self.assertEqual(question["question_id"], "md_1")
+        self.assertEqual(question["problem_markdown"], "## Problem 1\nWhat is two plus two?")
+        self.assertEqual(question["shared_context"], "# Invented arithmetic exam\n")
         self.assertTrue(all(payload["stream"] is False for payload in payloads))
         self.assertIsNone(run["budget"])
         reopened = UIApp(self.root, exam_output=self.source)

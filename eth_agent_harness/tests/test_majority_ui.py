@@ -52,11 +52,11 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
         self.app._request_limiter = auto_advance_limiter()
 
     def mcq_material(self):
-        return {"answer_id": "2", "question": "Choose the value of two plus two: A. 3; B. 4.",
+        return {"answer_id": self.answer_id("2"), "question": "Choose the value of two plus two: A. 3; B. 4.",
                 "rubric": [], "reference_solution": "The correct answer is B, four."}
 
     def wrong_answer(self):
-        return {"answer_id": "2", "text": "SYNTHETIC-WRONG-CANDIDATE: two plus two is three, option A.",
+        return {"answer_id": self.answer_id("2"), "text": "SYNTHETIC-WRONG-CANDIDATE: two plus two is three, option A.",
                 "selected_option": "A"}
 
     def start_assessment(self, run_id, responses, **extra):
@@ -137,12 +137,12 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
         run_id = self.run_exam()
         good = self.wrong_answer()
         invalid = [None, [], {}, [good, good], [{**good, "answer_id": "missing"}],
-                   [{"answer_id": "2", "text": good["text"]}],
-                   [{"answer_id": "2", "answer": good["text"], "selected_option": "A"}],
+                   [{"answer_id": good["answer_id"], "text": good["text"]}],
+                   [{"answer_id": good["answer_id"], "answer": good["text"], "selected_option": "A"}],
                    [{**good, "text": ""}], [{**good, "text": 7}],
                    [{**good, "selected_option": 2}], [{**good, "selected_option": "\x00"}],
                    [{**good, "api_key": "synthetic-unexpected-field"}],
-                   [good, {**good, "answer_id": "1a"}]]
+                   [good, {**good, "answer_id": self.answer_id("1a")}]]
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Validate before client")) as make:
             for answers in invalid:
                 with self.subTest(answers=answers):

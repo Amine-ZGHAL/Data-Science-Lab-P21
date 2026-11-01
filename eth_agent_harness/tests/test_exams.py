@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -10,6 +11,8 @@ from unittest.mock import patch
 
 from eth_harness.client import ClientError, Completion, EmptyAnswerError
 from eth_harness.exams import ExamStore, EXAM_BASELINE_SYSTEM, parse_exam_answers
+from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
+from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
 from eth_harness.storage import HarnessError
 
 
@@ -40,6 +43,32 @@ class FakeClient:
         if self.error:
             raise self.error
         system = messages[0]["content"]
+        if system == MARKDOWN_SPLIT_SYSTEM:
+            lines = json.loads(messages[1]["content"])["lines"]
+            starts = []
+            for line in lines:
+                match = re.match(r"^\s*(?:\#{1,6}\s*)?(?:Problem|Question|Exercise)\s+([A-Za-z0-9]+)",
+                                 line["text"], re.I)
+                match = match or re.match(r"^\s*(\d+)[A-Za-z]?\s*[:.)]", line["text"])
+                if match and (not starts or starts[-1][0] != match.group(1)):
+                    starts.append((match.group(1), line["line_number"]))
+            if not starts:
+                starts = [(self.questions["questions"][0]["problem"], 1)]
+            boundaries = [{"problem": problem, "start_line": start,
+                           "end_line": starts[index + 1][1] - 1 if index + 1 < len(starts) else len(lines)}
+                          for index, (problem, start) in enumerate(starts)]
+            context = ([{"start_line": 1, "end_line": starts[0][1] - 1}]
+                       if starts[0][1] > 1 else [])
+            return Completion(json.dumps({"questions": boundaries, "context_ranges": context,
+                                          "warnings": []}), 123, 45, "stop")
+        if system == MARKDOWN_PROBLEM_SYSTEM:
+            question = json.loads(messages[1]["content"])
+            try:
+                answers = json.loads(self.content)["answers"]
+            except (ValueError, KeyError, TypeError):
+                return Completion(self.content, 123, 45, self.finish_reason)
+            matching = [answer for answer in answers if answer["problem"] == question["problem"]]
+            return Completion(json.dumps({"answers": matching}), 123, 45, self.finish_reason)
         if system.startswith("Structure an exam transcription; do not solve or grade it."):
             return Completion(json.dumps(self.questions), 123, 45, "stop")
         if system.startswith("Solve only the supplied question or subproblem."):
