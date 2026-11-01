@@ -322,6 +322,23 @@ class LLMExtractorTests(unittest.TestCase):
         self.assertIn(str(self.cli_output), stdout.getvalue())
         self.assertEqual(self.cli_output.read_text(), completion().content + "\n")
 
+    def test_cli_resolves_internal_temporary_directory_alias_before_rendering(self):
+        rendered = self.root / "rendered"
+        rendered.mkdir()
+        alias = self.root / "temporary-alias"
+        alias.symlink_to(rendered, target_is_directory=True)
+        with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams), \
+                patch.object(extractor, "DEFAULT_OUTPUT_DIR", self.cli_output_dir), \
+                patch.object(extractor, "_default_client", self.factory), \
+                patch.object(extractor, "TemporaryDirectory") as temporary, \
+                patch.object(extractor, "render_pdf", wraps=extractor.render_pdf) as render, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            temporary.return_value.__enter__.return_value = str(alias)
+            status = extractor.main([self.exam_id])
+        self.assertEqual(status, 0)
+        render.assert_called_once_with(self.pdf, rendered)
+        self.assertEqual(self.cli_output.read_text(), completion().content + "\n")
+
     def test_exam_id_cli_sends_one_request_per_page_in_numeric_order(self):
         images = [Image.new("RGB", (8, 8), (number * 20, 0, 0)) for number in range(1, 12)]
         images[0].save(self.pdf, "PDF", save_all=True, append_images=images[1:])

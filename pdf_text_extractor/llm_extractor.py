@@ -335,7 +335,7 @@ def main(argv=None) -> int:
         source, output = exam_inputs(args.exam_id)
         _destination(output)
         with TemporaryDirectory(prefix="exam-pages-") as temporary:
-            pages = render_pdf(source, Path(temporary))
+            pages = render_pdf(source, Path(temporary).resolve())
             run_extraction(pages, output, progress=lambda message: print(message, file=sys.stderr, flush=True))
     except ExtractionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
