@@ -510,15 +510,16 @@ class UIApp:
         def worker(job_id):
             from .__main__ import make_client
             self._stage(job_id, "Preparing saved questions" if exam.get("structured_questions") is not None
-                        else "Splitting Markdown into whole numbered questions")
+                        else "Preparing a reusable Markdown question split")
             options = {"reasoning_effort": effort} if effort is not None else {}
             client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None, **options), job_id)
-            preparation_client = (self._limited_client(make_client(self.root, "structuring"), job_id)
-                                  if exam.get("structured_questions") is None else None)
+            # Construct a structuring client only when no reusable split exists.
+            def preparation_factory():
+                return self._limited_client(make_client(self.root, "structuring"), job_id)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
                                            per_question=True, markdown_groups=True,
-                                           preparation_client=preparation_client)
+                                           preparation_factory=preparation_factory)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)
 

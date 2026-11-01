@@ -98,9 +98,12 @@ class MarkdownRunTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.store = RecordingStore(self.root, self.root / "unused-extractor")
+        self.record_counter = 0
 
     def record(self, markdown):
-        return {"id": "run_" + "1" * 32, "exam_id": _exam_id("invented.md"),
+        identifier = "run_" + f"{int('1' * 32, 16) + self.record_counter:032x}"
+        self.record_counter += 1
+        return {"id": identifier, "exam_id": _exam_id("invented.md"),
                 "exam_title": "Invented exam", "exam_filename": "invented.md",
                 "exam_markdown": markdown, "exam_sha256": hashlib.sha256(markdown.encode()).hexdigest(),
                 "created_at": "2026-01-01T00:00:00+00:00", "model": "invented-solver", "budget": None,
@@ -359,6 +362,163 @@ class MarkdownRunTests(unittest.TestCase):
         self.assertNotIn("question_images", stored)
         self.assertEqual(set(stored["markdown_question_images"]), {"md_1", "md_2"})
         self.assertEqual(hydrate_markdown_run(stored), run)
+
+    def test_next_solver_reuses_exact_split_without_creating_structuring_client(self):
+        original, _, _, _ = self.solve(diagrams=True)
+        previous_bytes = self.store._record_path(original["id"]).read_bytes()
+        second = self.record(original["exam_markdown"])
+        second["model"] = "different-invented-solver"
+        solver = ProblemClient({str(n): completed(answer_response(str(n), answer="Fresh model answer"))
+                                for n in range(1, 3)})
+        solver.model = second["model"]
+
+        def forbidden_factory():
+            self.fail("A cached split must not create a structuring client or inspect old runs.")
+
+        progress = []
+        run_markdown(self.store, second, solver, preparation_factory=forbidden_factory,
+                     saved_preparation_factory=forbidden_factory,
+                     image_inventory=[image(1), image(2)], progress=progress.append)
+        saved = self.store.run(second["id"])
+        self.assertEqual(saved["markdown_split"], original["markdown_split"])
+        self.assertEqual(saved["structuring_model"], original["structuring_model"])
+        self.assertEqual(saved["split_reused_from"], original["id"])
+        self.assertEqual(saved["question_preparation"]["source"], "cached")
+        self.assertEqual(saved["question_preparation"]["raw_response"], original["question_preparation"]["raw_response"])
+        self.assertEqual(saved["question_preparation"]["api_calls"], 0)
+        self.assertEqual(saved["question_preparation"]["usage"], {"input_tokens": 0, "output_tokens": 0})
+        self.assertEqual((saved["api_calls"], saved["usage"]),
+                         (2, {"input_tokens": 40, "output_tokens": 20}))
+        self.assertEqual(self.store._record_path(original["id"]).read_bytes(), previous_bytes)
+        self.assertEqual(len(solver.calls), 2)
+        self.assertTrue(any("Reusing saved Markdown" in message for message in progress))
+        for messages, _ in solver.calls:
+            self.assertNotIn("Invented calculated answer", repr(messages))
+            self.assertNotIn("SOLUTIONS_MUST_NOT_LEAK", repr(messages))
+        self.assertTrue(all(item["points"] is None for item in saved["grading"]["items"]))
+
+    def test_reuse_survives_store_restart_and_origin_run_deletion(self):
+        original, _, _, _ = self.solve(count=1)
+        self.store._record_path(original["id"]).unlink()
+        restarted = RecordingStore(self.root, self.root / "unused-extractor")
+        second = self.record(original["exam_markdown"])
+        run_markdown(restarted, second, ProblemClient())
+        self.assertEqual(restarted.run(second["id"])["status"], "ok")
+        self.assertEqual(second["split_reused_from"], original["id"])
+        self.assertEqual(second["api_calls"], 1)
+        self.assertEqual(second["structuring_model"], original["structuring_model"])
+
+    def test_changed_markdown_requires_a_new_split_and_lazy_factory(self):
+        original, _, _, metadata = self.solve()
+        markdown = original["exam_markdown"] + "\nNew invented appendix.\n"
+        second = self.record(markdown)
+        splitter = FakeClient(completed(metadata))
+        splitter.model = "new-structuring-model"
+        factory_calls = []
+
+        def factory():
+            factory_calls.append(True)
+            return splitter
+
+        run_markdown(self.store, second, ProblemClient(), preparation_factory=factory)
+        self.assertEqual(factory_calls, [True])
+        self.assertEqual(len(splitter.calls), 1)
+        self.assertEqual(second["structuring_model"], "new-structuring-model")
+        self.assertEqual(second["api_calls"], 3)
+        self.assertNotIn("split_reused_from", second)
+
+    def test_failed_split_is_not_reused_but_next_valid_split_is(self):
+        markdown, metadata = synthetic_exam()
+        first = self.record(markdown)
+        broken = FakeClient(Completion("not JSON", 3, 2, "stop"))
+        run_markdown(self.store, first, ProblemClient(), broken)
+        first_bytes = self.store._record_path(first["id"]).read_bytes()
+        second = self.record(markdown)
+        splitter = FakeClient(completed(metadata))
+        factory_calls = []
+
+        def factory():
+            factory_calls.append(True)
+            return splitter
+
+        run_markdown(self.store, second, ProblemClient(), preparation_factory=factory)
+        third = self.record(markdown)
+        run_markdown(self.store, third, ProblemClient(), preparation_factory=factory)
+        self.assertEqual(factory_calls, [True])
+        self.assertEqual(len(splitter.calls), 1)
+        self.assertEqual(second["question_preparation"]["source"], "model")
+        self.assertEqual(third["question_preparation"]["source"], "cached")
+        self.assertEqual(third["split_reused_from"], second["id"])
+        self.assertEqual(self.store._record_path(first["id"]).read_bytes(), first_bytes)
+
+    def test_valid_legacy_run_can_seed_cache_without_a_structuring_client(self):
+        original, _, _, _ = self.solve()
+        for path in (self.root / "results" / "markdown_splits").glob("*.json"):
+            path.unlink()
+        saved_calls = []
+
+        def legacy_preparation():
+            saved_calls.append(True)
+            return {"split": deepcopy(original["markdown_split"]),
+                    "preparation": deepcopy(original["question_preparation"]),
+                    "structuring_model": original["structuring_model"], "origin_run_id": original["id"]}
+
+        second = self.record(original["exam_markdown"])
+        run_markdown(self.store, second, ProblemClient(), saved_preparation_factory=legacy_preparation)
+        third = self.record(original["exam_markdown"])
+        run_markdown(self.store, third, ProblemClient(), saved_preparation_factory=legacy_preparation)
+        self.assertEqual(saved_calls, [True])
+        self.assertEqual(second["api_calls"], 2)
+        self.assertEqual(second["split_reused_from"], original["id"])
+        self.assertEqual(third["split_reused_from"], original["id"])
+
+    def test_cached_run_reloads_current_diagrams_instead_of_original_pixels(self):
+        original, _, _, _ = self.solve(count=1, diagrams=True)
+        current = image(1)
+        raw = b"\x89PNG\r\n\x1a\nNew invented pixels"
+        current.update(sha256=hashlib.sha256(raw).hexdigest(),
+                       data_url="data:image/png;base64," + base64.b64encode(raw).decode())
+        second = self.record(original["exam_markdown"])
+        solver = ProblemClient()
+        run_markdown(self.store, second, solver, image_inventory=[current])
+        self.assertEqual(second["markdown_question_images"]["md_1"][0]["data_url"], current["data_url"])
+        self.assertNotEqual(second["markdown_question_images"], original["markdown_question_images"])
+        payload_images = [part for part in solver.calls[0][0][1]["content"] if part["type"] == "image_url"]
+        self.assertEqual(payload_images[0]["image_url"]["url"], current["data_url"])
+
+    def test_cached_preparation_survives_individual_retry_and_parent_is_unchanged(self):
+        original, _, _, _ = self.solve()
+        second = self.record(original["exam_markdown"])
+        run_markdown(self.store, second, ProblemClient({"1": ClientError("Invented failed request")}))
+        before = self.store._record_path(second["id"]).read_bytes()
+        retry = ProblemClient()
+        retry_id = self.store.retry_run(second["id"], retry, question_id="md_1")
+        child = self.store.run(retry_id)
+        self.assertEqual(child["status"], "ok")
+        self.assertEqual(child["question_preparation"]["source"], "cached")
+        self.assertEqual(child["split_reused_from"], original["id"])
+        self.assertEqual(child["api_calls"], 2)
+        self.assertEqual(len(retry.calls), 1)
+        self.assertEqual(child["markdown_results"][1], second["markdown_results"][1])
+        self.assertEqual(self.store._record_path(second["id"]).read_bytes(), before)
+
+    def test_cached_provenance_and_request_counters_are_validated(self):
+        original, _, _, _ = self.solve()
+        second = self.record(original["exam_markdown"])
+        run_markdown(self.store, second, ProblemClient())
+        mutations = [lambda r: r.pop("split_reused_from"),
+                     lambda r: r.update(split_reused_from=r["id"]),
+                     lambda r: r.update(split_reused_from="not-a-run"),
+                     lambda r: r["question_preparation"].update(api_calls=1),
+                     lambda r: r["question_preparation"]["usage"].update(input_tokens=1),
+                     lambda r: r["question_preparation"].update(latency_seconds=1),
+                     lambda r: r["question_preparation"].update(finish_reason="length"),
+                     lambda r: r["question_preparation"].update(source="model")]
+        for mutate in mutations:
+            changed = deepcopy(second)
+            mutate(changed)
+            with self.assertRaises(HarnessError):
+                validate_markdown_run(changed)
 
 
 if __name__ == "__main__":

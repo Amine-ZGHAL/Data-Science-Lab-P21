@@ -67,8 +67,16 @@ For a real exam:
    recover omitted figures. Extraction or diagram-association errors can affect results.
 2. Select a model and start the baseline. **Raw Markdown keeps each whole numbered
    problem and all its subparts together.** A boundary-only call to the dedicated
-   `SWISSAI_STRUCTURING_MODEL` identifies source line ranges once per new run;
+   `SWISSAI_STRUCTURING_MODEL` identifies source line ranges once per source version;
    exact source chunks, shared context and image links are saved before solving.
+   New runs reuse the split for unchanged Markdown, even with another solver model,
+   while requesting fresh answers. A content-keyed local cache in
+   `results/markdown_splits/` survives server restarts and deletion of the original
+   run. Compatible older saved splits seed the cache without another model call.
+   Changing the Markdown triggers a new split. The UI labels reused splits and
+   retains the original splitting response, with zero splitting calls or tokens
+   counted in the new run. Answers, grades and grading materials are never reused
+   by a new model run.
    Up to four whole problems are solved concurrently. Open **Markdown problem
    responses** to inspect each saved chunk, diagrams, status, subpart answers and
    original response. The splitting response is also available when preparation
@@ -357,6 +365,8 @@ Code boundaries are deliberately small:
   without owning storage or credentials.
 - `markdown_splitter.py`: identifies whole-problem source ranges and preserves
   exact Markdown chunks and their shared context.
+- `markdown_split_store.py`: reuses validated boundaries for identical source text
+  across model runs, independently of the original run's lifetime.
 - `markdown_runs.py`: checkpoints the saved split and solves/retries whole
   Markdown problems with up to four concurrent requests.
 - `exams.py`: discovers exams, freezes question snapshots, and links compatible

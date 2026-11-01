@@ -180,25 +180,58 @@ def _finish(record):
                   error=f"{incomplete} Markdown problem(s) remain failed or unattempted. Other answers were preserved." if incomplete else None)
 
 
-def run_markdown(store, record, solver_client, splitter_client, *, image_inventory=None,
+def run_markdown(store, record, solver_client, splitter_client=None, *, preparation_factory=None,
+                 saved_preparation_factory=None, image_inventory=None,
                  progress=None, concurrency=MAX_SOLVER_CONCURRENCY):
-    """Save one lossless split, then independently solve whole numbered problems."""
+    """Reuse one lossless source split, then independently solve whole problems.
+
+    Structuring configuration and its client are intentionally lazy: an unchanged
+    exam remains reusable even if no structuring model is currently configured.
+    The shared cache contains question preparation only, never solver answers.
+    """
+    from .markdown_split_store import MarkdownSplitStore
     from .markdown_splitter import split_markdown
     if type(concurrency) is not int or not 1 <= concurrency <= MAX_SOLVER_CONCURRENCY:
         raise HarnessError("Choose one to four simultaneous solver requests.")
-    model = getattr(splitter_client, "model", None)
-    if not isinstance(model, str) or not model.strip() or len(model) > 512 or any(ord(c) < 32 for c in model):
-        raise HarnessError("Select a valid dedicated Markdown structuring model.")
     available_images = _validated_images(image_inventory)
     started = time.monotonic()
+    if progress:
+        progress("Checking for reusable Markdown questions; unchanged exams are split only once")
+
+    def prepare():
+        if saved_preparation_factory is not None:
+            saved = saved_preparation_factory()
+            if saved is not None:
+                return saved
+        client = splitter_client
+        if client is None and preparation_factory is not None:
+            client = preparation_factory()
+        model = getattr(client, "model", None)
+        if not isinstance(model, str) or not model.strip() or len(model) > 512 or any(ord(c) < 32 for c in model):
+            raise HarnessError("Select a valid dedicated Markdown structuring model.")
+        if progress:
+            progress("Splitting Markdown into whole numbered problems without rewriting their text")
+        split, preparation = split_markdown(client, record["exam_markdown"], budget=record.get("budget"))
+        return {"split": split, "preparation": preparation, "structuring_model": model,
+                "origin_run_id": record["id"]}
+
+    entry, cache_hit = MarkdownSplitStore(store.root).resolve(record["exam_markdown"], prepare)
+    split, preparation = deepcopy(entry["split"]), deepcopy(entry["preparation"])
+    reused = split is not None and (cache_hit or entry["origin_run_id"] != record["id"])
+    if reused:
+        preparation.update(source="cached", status="ok", error=None,
+                           usage={"input_tokens": 0, "output_tokens": 0},
+                           latency_seconds=0.0, api_calls=0, finish_reason="stop",
+                           response_diagnostics=None)
+        record["split_reused_from"] = entry["origin_run_id"]
+        if progress:
+            progress("Reusing saved Markdown questions; no structuring request is needed")
+    else:
+        record.pop("split_reused_from", None)
     record.update(source_mode="extracted", execution_mode="markdown_questions", markdown_split=None,
                   question_preparation=None, markdown_results=[], markdown_question_images={},
-                  solver_concurrency=concurrency, structuring_model=model,
+                  solver_concurrency=concurrency, structuring_model=entry["structuring_model"],
                   api_calls=0, usage={"input_tokens": 0, "output_tokens": 0})
-    store._write(record)
-    if progress:
-        progress("Splitting Markdown into whole numbered problems without rewriting their text")
-    split, preparation = split_markdown(splitter_client, record["exam_markdown"], budget=record.get("budget"))
     record.update(markdown_split=split, question_preparation=preparation)
     record.update(request_totals(preparation, []))
     record["latency_seconds"] = round(time.monotonic() - started, 4)
@@ -328,13 +361,27 @@ def validate_markdown_run(record):
         raise HarnessError("Invalid saved Markdown diagram preparation failure.")
     if not isinstance(results, list):
         raise HarnessError("Invalid saved Markdown problem results.")
+    reused_from = record.get("split_reused_from")
+    if reused_from is not None and (not isinstance(reused_from, str)
+            or re.fullmatch(r"run_[0-9a-f]{32}", reused_from) is None
+            or reused_from == record["id"]):
+        raise HarnessError("Invalid saved Markdown split provenance.")
     if preparation is None:
-        if record["status"] != "running" or results or split is not None:
+        if record["status"] != "running" or results or split is not None or reused_from is not None:
             raise HarnessError("Missing Markdown split preparation.")
     else:
         validate_request_record(preparation, fields=PREPARATION_FIELDS)
-        if (preparation["source"] != "model" or preparation["api_calls"] != 1
-                or (preparation["status"] == "ok") != (split is not None)):
+        source = preparation["source"]
+        if ((preparation["status"] == "ok") != (split is not None)
+                or source not in ("model", "cached")):
+            raise HarnessError("Invalid Markdown split preparation.")
+        if source == "cached":
+            if (reused_from is None or split is None or preparation["api_calls"] != 0
+                    or preparation["usage"] != {"input_tokens": 0, "output_tokens": 0}
+                    or preparation["latency_seconds"] != 0 or preparation["finish_reason"] != "stop"
+                    or preparation["response_diagnostics"] is not None):
+                raise HarnessError("Invalid reused Markdown split preparation.")
+        elif preparation["api_calls"] != 1 or reused_from is not None:
             raise HarnessError("Invalid Markdown split preparation.")
     if split is None:
         if (results or record["answers"] or record.get("markdown_question_images") != {}

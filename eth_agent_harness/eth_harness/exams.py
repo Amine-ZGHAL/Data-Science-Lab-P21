@@ -791,9 +791,31 @@ class ExamStore:
         items.extend(deepcopy(item) for identifier, item in previous.items() if identifier not in answer_ids and identifier not in reset)
         record["grading"].update(items=items, summary=_summary(items, False))
 
+    def saved_markdown_preparation(self, source_sha256: str) -> dict | None:
+        """Seed the split cache from a previously validated run, without its answers."""
+        if not isinstance(source_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
+            raise HarnessError("Choose a valid Markdown source version.")
+        # Freeze the earliest available valid split when upgrading old histories.
+        # Every model then reuses that source version's same question boundaries.
+        for previous in reversed(self._history()):
+            preparation = previous.get("question_preparation")
+            if (previous.get("execution_mode") == "markdown_questions"
+                    and previous["exam_sha256"] == source_sha256
+                    and previous.get("markdown_split") is not None
+                    and isinstance(preparation, dict)
+                    and preparation.get("source") == "model"
+                    and preparation.get("status") == "ok"
+                    and preparation.get("api_calls") == 1
+                    and preparation.get("finish_reason") == "stop"):
+                return deepcopy({"split": previous["markdown_split"],
+                                 "preparation": preparation,
+                                 "structuring_model": previous["structuring_model"],
+                                 "origin_run_id": previous["id"]})
+        return None
+
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
                  *, per_question: bool = False, markdown_groups: bool = False,
-                 preparation_client=None) -> str:
+                 preparation_client=None, preparation_factory=None) -> str:
         if type(per_question) is not bool or type(markdown_groups) is not bool or (markdown_groups and not per_question):
             raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
@@ -820,11 +842,11 @@ class ExamStore:
             record["structured_questions"] = exam["structured_questions"]
             record["structured_bundle"] = exam["structured_bundle"]
         if markdown_groups and record.get("structured_questions") is None:
-            if preparation_client is None:
-                raise HarnessError("Configure a dedicated structuring model before splitting Markdown questions.")
             from .markdown_runs import run_markdown
             return run_markdown(self, record, client, preparation_client,
-                                image_inventory=exam["image_inventory"], progress=progress)
+                                image_inventory=exam["image_inventory"], progress=progress,
+                                preparation_factory=preparation_factory,
+                                saved_preparation_factory=lambda: self.saved_markdown_preparation(record["exam_sha256"]))
         if per_question:
             record["question_images"] = exam["question_images"]
             return self._run_questions(record, client, budget, progress, image_inventory=exam["image_inventory"])

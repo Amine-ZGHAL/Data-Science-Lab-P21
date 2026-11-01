@@ -66,8 +66,11 @@ assessments and their retries keep their original grading materials.
 Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
 run the baseline. Structured exams use the existing question inventory. For raw
 Markdown, `SWISSAI_STRUCTURING_MODEL` identifies whole numbered problem boundaries
-once per new run, keeping all subparts together. Exact source chunks and shared
-context are saved before up to four problem requests run concurrently. Each
+once per source version, keeping all subparts together. Later runs reuse the saved
+split across solver models; changing the Markdown triggers a new split. The cache
+survives restarts and deletion of the original run, and compatible older saved
+runs seed it without a model call. Each run requests fresh solver answers.
+Exact source chunks and shared context are saved before up to four problem requests run concurrently. Each
 solver receives its whole problem, shared context and linked diagram images;
 answers and grades remain separate by subpart. Requests share the 10/minute queue.
 The boundary split preserves printed points and choices as source text; it does

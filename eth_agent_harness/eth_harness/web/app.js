@@ -184,7 +184,7 @@
     $("exam-meta").textContent = metadata.filter(Boolean).join(" · ");
     $("question-preparation-note").textContent = exam.structured_questions
       ? "Each question or subpart is solved separately, using its text, relevant shared context, and linked images. Choose a vision-capable model for diagrams."
-      : "The dedicated structuring model first splits Markdown into whole numbered problems, keeping their subparts together. Exact question text is saved before up to four problems are solved at once, with shared context and linked diagrams. All calls share the 10 requests/minute queue. Choose a vision-capable solver for diagrams.";
+      : "The dedicated structuring model splits each Markdown version once into whole numbered problems, keeping their subparts together. Later runs reuse that saved split, including when changing solver models. Each run solves all problems again, up to four at once, with shared context and linked diagrams. All calls share the 10 requests/minute queue. Choose a vision-capable solver for diagrams.";
     $("exam-markdown").textContent = exam.markdown || "The current extraction is unavailable. Previous runs retain their original exam text.";
     renderExamImages(exam);
     const warnings = Array.isArray(exam.warnings) ? exam.warnings.slice() : [];
@@ -1393,6 +1393,8 @@
     panel.querySelector("summary>span").replaceChildren(document.createTextNode("Markdown problem responses "), element("small", "", pdfConcurrencyLabel(run)));
     const container = $("question-results"); container.replaceChildren();
     const split = run.markdown_split || {};
+    const preparation = run.question_preparation;
+    const reused = preparation?.source === "cached";
     const questions = Array.isArray(split.questions) ? split.questions : [];
     const saved = Array.isArray(run.markdown_results) ? run.markdown_results : [];
     const byId = new Map(saved.map((item) => [item.question_id, item]));
@@ -1401,20 +1403,20 @@
     const failed = results.filter(({result}) => ["failed", "invalid_output", "truncated"].includes(result.status)).length;
     const unfinished = results.length - complete - failed;
     $("question-results-summary").textContent = questions.length
-      ? `${complete} / ${questions.length} whole problems answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. Each request includes every subpart of one numbered problem; answers and grades remain separate by subpart. Questions are saved in source order before solving.`
+      ? `${complete} / ${questions.length} whole problems answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. Each request includes every subpart of one numbered problem; answers and grades remain separate by subpart. ${reused ? "Reused saved split for unchanged Markdown; no splitting request was made for this run." : "Questions are saved in source order before solving."}`
       : "No saved problem split is available. Review the splitting response below; no solving requests are sent when splitting fails.";
-    if (run.structuring_model) container.append(element("p", "field-hint", `Splitting model: ${run.structuring_model}`));
+    if (run.structuring_model) container.append(element("p", "field-hint", `${reused ? "Original splitting model" : "Splitting model"}: ${run.structuring_model}`));
     if (run.markdown_preflight_error) container.append(element("p", "inline-error", run.markdown_preflight_error), element("p", "field-hint", "Adjust the linked diagrams and start a new run. This saved split remains available to review; individual problem retries are unavailable for this run."));
     if (typeof split.context === "string" && split.context) {
       const context = element("details", "assessment-reference");
       context.append(element("summary", "", "Shared exam context sent with each problem"), element("pre", "markdown-source", split.context)); container.append(context);
     }
     if (Array.isArray(split.warnings) && split.warnings.length) container.append(element("p", "field-hint", split.warnings.join(" ")));
-    const preparation = run.question_preparation;
-    if (preparation?.source === "model") {
+    if (preparation?.source === "model" || reused) {
       const record = element("details", "assessment-reference");
       record.open = preparation.status !== "ok";
-      record.append(element("summary", "", `Markdown splitting response · ${{ok: "Saved", running: "Running", failed: "Failed", truncated: "Incomplete", invalid_output: "Invalid format"}[preparation.status] || "Pending"}`));
+      record.append(element("summary", "", reused ? "Saved splitting response · Reused" : `Markdown splitting response · ${{ok: "Saved", running: "Running", failed: "Failed", truncated: "Incomplete", invalid_output: "Invalid format"}[preparation.status] || "Pending"}`));
+      if (reused) record.append(element("p", "field-hint", "This is the original boundary response. Reusing it makes no splitting API call and adds no splitting tokens to this run."));
       if (preparation.error) record.append(element("p", "inline-error", preparation.error));
       record.append(element("pre", "markdown-source", preparation.raw_response || "No splitting response was saved.")); container.append(record);
     }
@@ -1712,7 +1714,7 @@
       const result = await api("/api/exam-run", {exam_id: examId, model, reasoning_effort: $("reasoning-effort").value || null});
       if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
       trackJob({id: result.job_id, exam_id: examId, kind: "exam", title, model, originVersion: version,
-        stage: structured ? "Starting separate question requests…" : "Preparing questions from the Markdown exam…"});
+        stage: structured ? "Starting separate question requests…" : "Loading saved Markdown questions or preparing a new split…"});
     } catch (error) { errorAt("run-error", error.message); }
     finally { state.submitting = false; syncControls(); }
   });
