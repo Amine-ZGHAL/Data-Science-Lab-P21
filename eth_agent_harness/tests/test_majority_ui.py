@@ -11,6 +11,7 @@ from eth_harness.ui_server import UIApp, make_server
 from test_assessment_ui import AssessmentFixtures
 import test_ui as fixtures
 from test_request_limiter import auto_advance_limiter
+from marking_fixtures import is_marking, neutral_marking
 
 
 def judgment(value, reason="Synthetic vote evidence."):
@@ -25,9 +26,13 @@ class BallotClient:
     def __init__(self, responses):
         self.responses = dict(enumerate(responses))
         self.calls = []
+        self.marking_calls = []
         self.lock = threading.Lock()
 
     def complete(self, messages, max_tokens=None):
+        if is_marking(messages):
+            self.marking_calls.append((deepcopy(messages), max_tokens))
+            return Completion(json.dumps(neutral_marking(messages)), 20, 10, "stop")
         voter = next((index for index, direction in enumerate(_BallotClient.DIRECTIONS)
                       if messages[0]["content"].endswith(direction)), None)
         with self.lock:

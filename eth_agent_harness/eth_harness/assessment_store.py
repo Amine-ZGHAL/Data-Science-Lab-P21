@@ -22,7 +22,7 @@ from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, grading_m
 from .grading_pipeline import MAJORITY_PROMPT_VERSION, PROMPT_VERSION
 from .grading_diagnostics import error_diagnostic
 from .exam_scoring import build_exam_score, validate_inventory
-from .pdf_marking import validate_marking
+from .grading_preparation import validate_marking
 from .storage import HarnessError, strict_json
 
 ASSESSMENT_ID = re.compile(r"assessment_[0-9a-f]{32}\Z")

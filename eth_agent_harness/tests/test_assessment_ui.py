@@ -9,6 +9,7 @@ from eth_harness.ui_server import UIApp, make_server
 import test_exams as exam_fixtures
 import test_ui as fixtures
 from test_request_limiter import auto_advance_limiter
+from marking_fixtures import is_marking, neutral_marking
 
 
 class AssessmentGrader:
@@ -16,9 +17,13 @@ class AssessmentGrader:
 
     def __init__(self, fail_calls=()):
         self.calls = []
+        self.marking_calls = []
         self.fail_calls = set(fail_calls)
 
     def complete(self, messages, max_tokens):
+        if is_marking(messages):
+            self.marking_calls.append((deepcopy(messages), max_tokens))
+            return Completion(json.dumps(neutral_marking(messages)), 30, 15, "stop")
         self.calls.append((deepcopy(messages), max_tokens))
         if len(self.calls) in self.fail_calls:
             raise ClientError("Synthetic provider failure")
@@ -39,6 +44,9 @@ class QueuedGrader(AssessmentGrader):
                           for _ in range(1 if isinstance(response, dict) and "assessable" in response else 3)]
 
     def complete(self, messages, max_tokens):
+        if is_marking(messages):
+            self.marking_calls.append((deepcopy(messages), max_tokens))
+            return Completion(json.dumps(neutral_marking(messages)), 30, 15, "stop")
         self.calls.append((deepcopy(messages), max_tokens))
         return Completion(json.dumps(self.responses[len(self.calls) - 1]), 30, 15, "stop")
 

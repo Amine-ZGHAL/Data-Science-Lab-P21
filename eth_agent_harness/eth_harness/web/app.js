@@ -837,11 +837,13 @@
       if (counts.length) explanation.append(element("p", "model-score-progress", counts.join(" · ")));
     }
     if (assessment) explanation.append(element("p", "model-score-source", `${assessment.model || "Configured grader"} · ${datetime(assessment.created_at)}`));
-    if (assessment?.printed_marking) explanation.append(element("p", "model-score-source", "Printed points were checked from the saved exam pages. See the reading details and any warnings in assessment history."));
+    if (assessment?.printed_marking) explanation.append(element("p", "model-score-source", assessment.printed_marking.policy === "pdf-printed-points-v1"
+      ? "Printed points were checked from the saved exam pages. See the reading details and any warnings in assessment history."
+      : "Printed points and marking instructions were checked from the saved question and available official solution materials. See the reading details and any warnings in assessment history."));
     const warnings = [...(state.structured?.warnings || []), ...(score?.warnings || [])];
     if (state.run.execution_mode === "page_batches") warnings.push("This score covers the subparts identified in the selected page groups. Check coverage if a response omitted a subpart.");
     if (state.run.execution_mode === "markdown_questions") warnings.push("This score covers the subpart answers returned for the saved whole problems. Check coverage if a solver omitted a subpart.");
-    if (state.run.execution_mode === "markdown_questions" && (!score || score.policy === "equal_weight")) warnings.push("Markdown splitting keeps printed points as source text; it does not extract point allocations. Without rubric or matched structured points, scores use provisional equal weights.");
+    if (state.run.execution_mode === "markdown_questions" && score?.policy === "equal_weight") warnings.push("A complete set of point allocations was not available for this assessment; the score uses provisional equal weights. Start a new assessment to read points from newly attached solution pages.");
     if (warnings.length) explanation.append(element("p", "model-score-warning", [...new Set(warnings)].join(" ")));
     container.append(primary, explanation);
     $("assessment-intro").textContent = structured
@@ -850,7 +852,7 @@
     $("manual-grade-hint").textContent = structured
       ? "Human review is optional. An untouched draft can start from the model’s score, including unanswered questions. Your saved marks and notes are preserved."
       : "Maximum marks start at 1; adjust them to the exam’s allocation. Add missing parts so they count toward your reviewed score.";
-    $("pdf-grading-points-hint").hidden = state.run.source_mode !== "pdf_pages";
+    $("pdf-grading-points-hint").hidden = false;
     syncAssessmentControls();
   }
   function openHumanReview() {
@@ -1033,7 +1035,8 @@
   }
   function savedMaterialsMatch(assessment, submittedSnapshot) {
     if (materialSnapshot(assessment.materials || []) === submittedSnapshot) return true;
-    if (state.run?.source_mode !== "pdf_pages" || assessment.printed_marking?.policy !== "pdf-printed-points-v1") return false;
+    const markingPolicy = assessment.printed_marking?.policy;
+    if (markingPolicy !== "printed-points-v2" && !(state.run?.source_mode === "pdf_pages" && markingPolicy === "pdf-printed-points-v1")) return false;
     const submitted = new Map(JSON.parse(submittedSnapshot).map((item) => [item.answer_id, item]));
     const printed = new Map(); const duplicates = new Set();
     (assessment.printed_marking.batches || []).filter((batch) => batch.supported && ["read", "needs_review"].includes(batch.status)).forEach((batch) => {
@@ -1106,7 +1109,9 @@
   function renderPrintedMarking(assessment) {
     const marking = assessment.printed_marking; if (!marking || !Array.isArray(marking.batches)) return null;
     const section = element("section", "printed-marking");
-    section.append(element("p", "field-hint", "Printed points source: saved exam PDF pages, read by the grader before the grading votes. Supplied rubrics are preserved."));
+    section.append(element("p", "field-hint", marking.policy === "pdf-printed-points-v1"
+      ? "Printed points source: saved exam PDF pages, read by the grader before the grading votes. Supplied rubrics are preserved."
+      : "Printed points source: saved question text/images and available official solution text/pages, read by the grader before the grading votes. Supplied rubrics are preserved."));
     if (assessment.parent_id) section.append(element("p", "field-hint", "This retry reuses the saved reading pass; no new points-reading request was made."));
     const warnings = (marking.warnings || []).filter((warning) => typeof warning === "string");
     if (warnings.length) section.append(element("p", "assessment-review-note printed-marking-warnings", warnings.join(" ")));
@@ -1119,11 +1124,16 @@
     const input = total((batch) => batch.usage?.input_tokens); const output = total((batch) => batch.usage?.output_tokens);
     body.append(element("p", "field-hint printed-marking-usage", [calls === null ? "Reading request count unavailable" : `${quantity(calls, 0)} reading ${calls === 1 ? "request" : "requests"}`,
       seconds === null ? "request time unavailable" : `${quantity(seconds)} s total request time`, input === null ? "input tokens unavailable" : `${quantity(input, 0)} input tokens`, output === null ? "output tokens unavailable" : `${quantity(output, 0)} output tokens`].join(" · ") + ". Separate from the grading votes."));
-    const batches = new Map((state.run?.pdf_batches || []).map((batch) => [batch.id, batch]));
+    const batches = new Map([...(state.run?.pdf_batches || []), ...(state.run?.markdown_split?.questions || [])].map((batch) => [batch.id, batch]));
+    const sourceLabels = {question_text: "Question text", question_images: "Question pages / diagrams", solution_text: "Official solution text", solution_images: "Official solution pages"};
     marking.batches.forEach((batch) => {
       const block = element("section", "assessment-ballot printed-marking-batch");
       const status = {read: "Read", needs_review: "Check extracted points", failed: "Reading failed"}[batch.status] || "Saved";
       block.append(element("strong", "", `${batches.get(batch.batch_id)?.label || batch.batch_id} · ${status}`));
+      if (Array.isArray(batch.source_kinds)) {
+        const sources = [...new Set(batch.source_kinds)].filter((kind) => Object.hasOwn(sourceLabels, kind)).map((kind) => sourceLabels[kind]);
+        if (sources.length) block.append(element("p", "field-hint printed-marking-sources", `Read from: ${sources.join(" · ")}.`));
+      }
       if (batch.reason) block.append(element("p", "assessment-reason", batch.reason));
       if (batch.supported === false) block.append(element("p", "assessment-review-note", "The printed rules could not be applied automatically. Review the warning before interpreting the score."));
       if (Number.isFinite(batch.problem_max_points)) block.append(element("p", "field-hint", `Printed problem total: ${quantity(batch.problem_max_points)} points. This total is not copied to each subpart.`));

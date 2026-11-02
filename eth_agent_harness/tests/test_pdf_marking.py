@@ -56,7 +56,7 @@ def prepared(*, second_batch=False, existing_rubric=False):
 
 
 class PrintedMarkingTests(unittest.TestCase):
-    def test_reads_only_question_images_and_labels_without_candidate_or_reference_leakage(self):
+    def test_reads_question_and_official_sources_without_candidate_or_solver_metadata(self):
         inputs = prepared()
         client = StreamingClient(response(question("b1_a", 2), question("b1_b", 8), parent=10))
         progress = []
@@ -68,11 +68,18 @@ class PrintedMarkingTests(unittest.TestCase):
         self.assertEqual(messages[0]["content"], MARKING_SYSTEM)
         self.assertEqual(json.loads(messages[1]["content"][0]["text"]), {
             "page_group": "Problem 1", "questions": [{"question_id": "b1_a", "problem": "1", "subproblem": "a"},
-                                                        {"question_id": "b1_b", "problem": "1", "subproblem": "b"}]})
-        self.assertEqual(image_urls(messages), [inputs[0]["pdf_batch_images"]["batch_1"][0]["data_url"]])
-        for secret in ("CANDIDATE_ANSWER_SENTINEL", "REFERENCE_SOLUTION_SENTINEL", "SOLVER_MODEL_SENTINEL", "PREVIOUS_GRADE_SENTINEL"):
+                                                        {"question_id": "b1_b", "problem": "1", "subproblem": "b"}],
+            "question_sources": [], "reference_solutions": [
+                {"question_id": "b1_a", "text": "REFERENCE_SOLUTION_SENTINEL"},
+                {"question_id": "b1_b", "text": "REFERENCE_SOLUTION_SENTINEL"}]})
+        self.assertEqual(image_urls(messages), [inputs[0]["pdf_batch_images"]["batch_1"][0]["data_url"],
+                                                inputs[0]["pdf_solution_images"]["batch_1"][0]["data_url"]])
+        for secret in ("CANDIDATE_ANSWER_SENTINEL", "SOLVER_MODEL_SENTINEL", "PREVIOUS_GRADE_SENTINEL"):
             self.assertNotIn(secret, json.dumps(messages))
-        self.assertNotIn(inputs[0]["pdf_solution_images"]["batch_1"][0]["data_url"], json.dumps(messages))
+        self.assertIn("REFERENCE_SOLUTION_SENTINEL", json.dumps(messages))
+        self.assertIn(inputs[0]["pdf_solution_images"]["batch_1"][0]["data_url"], json.dumps(messages))
+        self.assertEqual(result["marking"]["batches"][0]["source_kinds"],
+                         ["question_images", "solution_text", "solution_images"])
         self.assertTrue(progress)
         self.assertEqual(result["marking"]["batches"][0]["status"], "read")
         self.assertNotIn("data_url", json.dumps(result["marking"]))
@@ -134,14 +141,15 @@ class PrintedMarkingTests(unittest.TestCase):
         self.assertEqual(result["marking"]["batches"][0]["reason"], reason)
         self.assertEqual(result["marking"]["batches"][0]["status"], "needs_review")
 
-    def test_missing_saved_images_fails_without_a_network_attempt(self):
+    def test_missing_run_images_use_frozen_case_images_without_source_file_access(self):
         inputs = prepared()
         inputs[0]["pdf_batch_images"] = {}
-        client = StreamingClient()
+        client = StreamingClient(response(question("b1_a", 2), question("b1_b", 8)))
         result = prepare_pdf_marking(*inputs, client)
-        self.assertEqual(client.calls, [])
-        self.assertEqual(result["marking"]["batches"][0]["status"], "failed")
-        self.assertEqual(result["marking"]["batches"][0]["api_calls"], 0)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(result["marking"]["batches"][0]["status"], "read")
+        self.assertEqual(result["marking"]["batches"][0]["api_calls"], 1)
+        self.assertIn(inputs[2][0]["images"][0]["data_url"], image_urls(client.calls[0][0]))
 
     def test_repeated_parent_maximum_is_rejected_as_unsupported_and_requires_review(self):
         result = prepare_pdf_marking(*prepared(), StreamingClient(response(question("b1_a", 10), question("b1_b", 10), parent=10)))
@@ -202,16 +210,16 @@ class PrintedMarkingTests(unittest.TestCase):
         result = prepare_pdf_marking(*inputs, StreamingClient(response(question("b1_a", 2), question("b1_b", 8))))
         self.assertEqual(result["marking"]["batches"][0]["status"], "read")
 
-    def test_non_pdf_cases_are_copied_without_any_reader_call(self):
+    def test_legacy_pdf_wrapper_applies_shared_preparation_to_markdown_cases(self):
         inputs = prepared()
         inputs[0]["source_mode"] = "extracted_markdown"
-        client = StreamingClient()
+        client = StreamingClient(response(question("b1_a", 2), question("b1_b", 8)))
+        original = deepcopy(inputs)
         result = prepare_pdf_marking(*inputs, client)
-        self.assertEqual(client.calls, [])
-        self.assertIsNone(result["marking"])
-        self.assertEqual(result["materials"], inputs[1])
-        self.assertEqual(result["cases"], inputs[2])
-        self.assertEqual(result["inventory"], inputs[3])
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual([item["max_points"] for item in result["inventory"]], [2, 8])
+        self.assertEqual(result["marking"]["policy"], "printed-points-v2")
+        self.assertEqual(inputs, original)
         self.assertIsNot(result["cases"], inputs[2])
 
     def test_saved_metadata_strict_validation_and_detachment(self):

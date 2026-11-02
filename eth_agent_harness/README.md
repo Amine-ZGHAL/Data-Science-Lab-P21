@@ -86,9 +86,11 @@ For a real exam:
    answer. Requests exclude other problems, previous requests' answers, reference
    solutions, rubrics and grading feedback. Each request starts a fresh conversation;
    subparts within one Markdown problem share that conversation.
-   The boundary splitter preserves printed point values and MCQ choices as text,
-   without extracting their metadata. Grading uses provided rubrics or matched
-   structured points when available; otherwise scores use provisional equal weights.
+   The boundary splitter preserves printed point values and MCQ choices as text.
+   Shared grading preparation reads these allocations and any printed marks in
+   available official solutions before the grading votes. Supplied rubrics and
+   matched structured points are preserved; incomplete allocations use provisional
+   equal weights.
 3. Open a saved run to see its model, settings, answer parts, status, runtime and
    token usage and diagrams. Per-question progress and outcomes are saved after each request;
    one failure does not discard other answers. Previous outcomes and grades are
@@ -152,20 +154,24 @@ mapped official solution pages using the existing three-vote pipeline. Without
 solution pages, reference-free grading remains available. Manual review and
 custom-answer tests work as before.
 
-Before PDF grading, the grader reads printed subpart maxima and marking
-instructions from the saved exam pages, adding one reading request per page
-group. This reading pass stays sequential and finishes before parallel answer
-grading starts. It sees no solver answers or solution pages and makes no new
-solver request. Each explicit subpart maximum becomes a numeric rubric criterion
+All exam formats use the same grading preparation. The grader reads printed
+subpart maxima and marking instructions from saved question text/images and
+available official solution text/pages, including solution PDFs attached after
+solving. This adds one reading request per problem, sequentially before parallel
+answer grading starts. The reading pass sees no candidate answers and makes no
+new solver request. Official solutions remain grader-only. Each explicit subpart
+maximum becomes a numeric rubric criterion
 for the existing three-vote grading. Supplied rubrics are preserved; conflicting
 printed totals are flagged. A parent problem total is never assigned to every
 subpart. Missing, unreadable or unsupported allocations keep the existing
 provisional fallback; without complete weights, the exam uses equal weighting.
 Reading evidence, instructions, warnings and separate request usage are saved in
-assessment history. Older assessments stay unchanged; start a new assessment on
-the saved PDF run to read its printed marks. Scores remain provisional because
-the solver identifies subparts from the pages; check for omissions. A failed page
-group leaves the exam percentage unavailable.
+assessment history, including which source types were read. Older assessments
+stay unchanged; start a new assessment on the saved run to read its printed marks
+or apply newly attached solution pages. Retries reuse the original frozen reading
+pass and materials. Scores remain provisional; for whole-problem PDF and Markdown
+runs, the solver identifies subparts, so check for omissions. A failed problem
+request leaves the exam percentage unavailable.
 
 Plans live in ignored `results/pdf_plans/`; runs use `results/exams/` and retain
 the PDF fingerprints, selected page numbers, settings, answers, errors and exact
@@ -244,10 +250,18 @@ the whole exam. You can edit materials or select a subset in **Model assessment*
 For legacy Markdown without a matching inventory, optional question text and the
 problem label accompany the saved full exam context.
 
+Before the votes, common preparation reads explicit point allocations and marking
+instructions from the saved questions and available official solutions for Markdown,
+structured JSON and direct PDF runs. A solution PDF's printed subpart points are
+used when readable and unambiguous. This produces criteria only from explicit
+printed marks, preserves supplied rubrics and never invents an allocation. If no
+complete set of maxima is available, the exam score retains provisional equal
+weighting. The modes below apply after that preparation.
+
 | Supplied material | Assessment |
 | --- | --- |
-| Rubric, with or without a solution | Proposed points and evidence for each criterion. |
-| Solution only | Qualitative verdict and reasoning; no invented rubric marks. |
+| Rubric or explicit printed point allocations, with or without a solution | Proposed points and evidence for each criterion. |
+| Solution without a rubric or readable allocations | Qualitative verdict and reasoning; no invented rubric marks. |
 | Neither | Generate an independent reference without the candidate answer, then compare against it. The generated reference is not official. |
 
 The grader uses Swiss AI only. Up to four selected answers are assessed at once.
@@ -359,6 +373,8 @@ Code boundaries are deliberately small:
 
 - `grading_adapters.py`: converts question sources and labelled solver answers
   into a common case; replace adapters when either input format changes.
+- `grading_preparation.py`: reads printed marks and instructions from question
+  and official solution text/images for every input format before voting.
 - `structured_exams.py`: validates question/reference documents, renders solver
   inputs, and matches questions to answers for grading.
 - `question_solver.py`: makes isolated structured-question solver requests

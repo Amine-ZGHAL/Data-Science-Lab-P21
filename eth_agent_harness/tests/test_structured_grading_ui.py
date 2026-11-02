@@ -13,6 +13,7 @@ import eth_harness.exams as exams
 import test_exams as solver_fixtures
 import test_ui as fixtures
 from test_request_limiter import VirtualClock
+from marking_fixtures import is_marking, neutral_marking
 
 
 def header():
@@ -82,9 +83,13 @@ class ScriptedGrader:
         if remaining:
             raise AssertionError("Synthetic responses need an explicit question mapping.")
         self.calls = []
+        self.marking_calls = []
         self.lock = threading.Lock()
 
     def complete(self, messages, max_tokens=None):
+        if is_marking(messages):
+            self.marking_calls.append((deepcopy(messages), max_tokens))
+            return Completion(json.dumps(neutral_marking(messages)), 20, 10, "stop")
         content = messages[1]["content"]
         texts = [content] if isinstance(content, str) else [part["text"] for part in content if part["type"] == "text"]
         question = None

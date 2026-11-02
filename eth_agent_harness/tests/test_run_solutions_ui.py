@@ -125,7 +125,7 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
             return {}
 
         with patch("eth_harness.__main__.make_client", return_value=SimpleNamespace(model="invented-grader")), \
-                patch("eth_harness.ui_server.prepare_pdf_marking", side_effect=prepare), \
+                patch("eth_harness.ui_server.prepare_marking", side_effect=prepare), \
                 patch.object(self.app.assessment_store, "assess", side_effect=assess):
             self.finish(self.app, self.app.start_exam_assessment({"run_id": self.run_id, "model": "invented-grader"}))
         for key in ("marking_cases", "grading_cases"):
@@ -145,7 +145,7 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
         retried.model = grader.model
         with patch("eth_harness.__main__.make_client", return_value=retried), \
                 patch.object(self.app.run_solution_store, "apply", side_effect=AssertionError("Retry must use its saved materials")), \
-                patch("eth_harness.ui_server.prepare_pdf_marking", side_effect=AssertionError("Retry must use saved marking")):
+                patch("eth_harness.ui_server.prepare_marking", side_effect=AssertionError("Retry must use saved marking")):
             self.finish(self.app, self.app.retry_exam_assessment({"assessment_id": parent["id"], "question_id": self.answer_id}))
         history = self.app.assessment_store.for_run(self.run)["assessments"]
         child = next(item for item in history if item.get("parent_id") == parent["id"])

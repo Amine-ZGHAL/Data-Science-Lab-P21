@@ -89,7 +89,7 @@ class PartRetryUITests(UITestCase):
         with patch.object(self.app.assessment_store, "retryable", return_value=saved) as available, \
                 patch.object(self.app.assessment_store, "retry", return_value={}) as retry, \
                 patch.object(self.app.exam_store, "run", return_value=parent()), \
-                patch("eth_harness.ui_server.prepare_pdf_marking", side_effect=AssertionError("No new marks reading")), \
+                patch("eth_harness.ui_server.prepare_marking", side_effect=AssertionError("No new marks reading")), \
                 patch("eth_harness.__main__.make_client", return_value=SimpleNamespace(model="invented-grader")) as make:
             job = self.finish(self.app, self.app.retry_exam_assessment({"assessment_id": ASSESSMENT, "question_id": "1a"}))
         available.assert_called_once_with(ASSESSMENT, question_id="1a")

@@ -48,13 +48,16 @@ locally for later models; smaller groups reduce input size but cannot guarantee
 that a provider request will avoid timing out. Requests have no local socket timeout,
 response-size cap or automatic retries.
 
-PDF grading first reads printed subpart maxima and marking instructions from the
-saved exam pages, using one extra grader request per page group, sequentially
-before parallel answer grading starts. Explicit maxima
+All input formats share the same grading preparation: the grader first reads
+printed subpart maxima and marking instructions from saved question text/images
+and any available official solution text/pages, including solution PDFs attached
+after solving. This adds one grader request per problem, sequentially before
+parallel answer grading starts. Explicit maxima
 become numeric grading criteria; your existing rubrics are preserved. Missing or
 unreadable marks fall back to provisional equal weighting, and a problem total
 is never copied to every subpart. Reading details and warnings are saved with
-the assessment. Start a new assessment to use this on an older PDF run.
+the assessment. Start a new assessment to use this on an older run or after
+attaching solution pages; existing assessments and retries keep their frozen materials.
 
 Optionally preload that folder with `ui --pdf-folder /absolute/path/to/pdfs`.
 
@@ -73,9 +76,10 @@ runs seed it without a model call. Each run requests fresh solver answers.
 Exact source chunks and shared context are saved before up to four problem requests run concurrently. Each
 solver receives its whole problem, shared context and linked diagram images;
 answers and grades remain separate by subpart. Requests share the 10/minute queue.
-The boundary split preserves printed points and choices as source text; it does
-not extract point metadata. Grading uses provided rubrics or matched structured
-points when available, otherwise provisional equal weights.
+The boundary split preserves printed points and choices as source text. The shared
+grading preparation reads those points and any printed allocations in official
+solution materials; supplied rubrics and matched structured points are preserved.
+If complete point allocations are unavailable, scores use provisional equal weights.
 Choose vision-capable solver and grader models for exams with diagrams.
 Then choose a grader and press **Grade exam** to see the model
 score and per-question results. **Human review** opens an optional manual draft.

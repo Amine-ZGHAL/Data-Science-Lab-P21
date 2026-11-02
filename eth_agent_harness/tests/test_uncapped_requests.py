@@ -15,6 +15,7 @@ from unittest.mock import patch
 from eth_harness.client import BASE_URL, Completion, SwissClient
 from eth_harness.ui_server import UIApp
 from test_request_limiter import auto_advance_limiter
+from marking_fixtures import neutral_marking
 
 
 MODEL = "synthetic-model-for-payload-tests"
@@ -29,6 +30,7 @@ RUBRIC_RESPONSE = {"scores": [{"criterion_id": "sum", "points": 2,
                    "review_required": False, "review_reason": ""}
 REFERENCE_RESPONSE = {"reference_solution": "SYNTHETIC-INDEPENDENT-REFERENCE: 2 + 2 = 4.",
                       "assessable": True, "reason": "Both operands are given."}
+MARKING_RESPONSE = neutral_marking([{"content": ""}, {"content": json.dumps({"questions": [{"question_id": "md_1_q_1"}]})}])
 ASSESSMENT_RESPONSE = {"verdict": "correct", "reason": "The candidate gives the correct sum.",
                        "review_required": False, "review_reason": ""}
 
@@ -142,18 +144,19 @@ class UncappedUIRequestsTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 job, payloads = self.run_action(lambda: self.app.start_exam_assessment({
                     "run_id": run["id"], "model": MODEL, "materials": [self.material(mode)],
-                }), responses)
+                }), [MARKING_RESPONSE] + responses)
                 self.assertEqual(job["run_id"], run["id"])
-                self.assert_uncapped(payloads, len(responses))
+                self.assert_uncapped(payloads, len(responses) + 1)
                 self.assertTrue(all(payload["stream"] is True for payload in payloads))
                 saved = self.app.exam_assessments(run["id"])["assessments"][0]
                 self.assertEqual(saved["status"], "complete")
                 self.assertIsNone(saved["budget"])
                 self.assertEqual(saved["results"][0]["mode"], mode)
                 self.assertEqual(saved["results"][0]["api_calls"], len(responses))
+                self.assertNotIn("SYNTHETIC-CANDIDATE", json.dumps(payloads[0]))
                 if mode == "reference_free":
-                    self.assertNotIn("SYNTHETIC-CANDIDATE", json.dumps(payloads[0]))
-                    self.assertIn("SYNTHETIC-CANDIDATE", json.dumps(payloads[1]))
+                    self.assertNotIn("SYNTHETIC-CANDIDATE", json.dumps(payloads[1]))
+                    self.assertIn("SYNTHETIC-CANDIDATE", json.dumps(payloads[2]))
                 reopened = UIApp(self.root, exam_output=self.source)
                 self.assertEqual(reopened.assessment_store.get(saved["id"]), saved)
                 self.assertEqual(reopened.exam_run_detail(run["id"]), run)
@@ -163,8 +166,9 @@ class UncappedUIRequestsTests(unittest.TestCase):
         _, initial_payloads = self.run_action(lambda: self.app.start_exam_assessment({
             "run_id": run["id"], "model": MODEL, "budget": 4096,
             "materials": [self.material("reference_free")],
-        }), [REFERENCE_RESPONSE] + [{"invalid_assessment": "Invented malformed grading response."}] * 3)
-        self.assertEqual([payload["max_tokens"] for payload in initial_payloads], [4096] * 4)
+        }), [MARKING_RESPONSE, REFERENCE_RESPONSE] + [{"invalid_assessment": "Invented malformed grading response."}] * 3)
+        self.assertNotIn("max_tokens", initial_payloads[0])
+        self.assertEqual([payload["max_tokens"] for payload in initial_payloads[1:]], [4096] * 4)
         parent = deepcopy(self.app.exam_assessments(run["id"])["assessments"][0])
         self.assertEqual(parent["status"], "failed")
         self.assertEqual(parent["budget"], 4096)

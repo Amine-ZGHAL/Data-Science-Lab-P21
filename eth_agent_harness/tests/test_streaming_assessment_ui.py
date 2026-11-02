@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from eth_harness.client import BASE_URL, Completion, SwissClient
 from eth_harness.ui_server import UIApp
 from test_assessment_ui import AssessmentFixtures
+from marking_fixtures import neutral_marking
 import test_ui as fixtures
 
 
@@ -57,7 +58,9 @@ class StreamingAssessmentUITests(AssessmentFixtures, fixtures.UITestCase):
         original = self.app.exam_run_detail(run_id)
         answer = {"verdict": "correct", "reason": "The invented sum is four.",
                   "review_required": False, "review_reason": ""}
-        responses = [OpenStream(answer) for _ in range(3)]
+        marking = [neutral_marking([{"content": ""}, {"content": json.dumps({"questions": [{"question_id": self.answer_id(identifier)}]})}])
+                   for identifier in ("1a", "2")]
+        responses = [OpenStream(value) for value in marking] + [OpenStream(answer) for _ in range(3)]
         connections = [MagicMock() for _ in responses]
         for connection, response in zip(connections, responses):
             connection.getresponse.return_value = response
@@ -68,9 +71,11 @@ class StreamingAssessmentUITests(AssessmentFixtures, fixtures.UITestCase):
             self.finish(self.app, self.app.start_exam_assessment({
                 "run_id": run_id, "model": client.model, "materials": [material],
             }))
-        self.assertEqual(factory.call_count, 3)
+        self.assertEqual(factory.call_count, 5)
         saved = self.app.exam_assessments(run_id)["assessments"][0]
         self.assertEqual(saved["status"], "complete")
+        self.assertEqual(len(saved["printed_marking"]["batches"]), 2)
+        self.assertTrue(all(batch["api_calls"] == 1 for batch in saved["printed_marking"]["batches"]))
         result = saved["results"][0]
         self.assertEqual(result["verdict"], "correct")
         self.assertEqual(result["voting"]["agreement_count"], 3)

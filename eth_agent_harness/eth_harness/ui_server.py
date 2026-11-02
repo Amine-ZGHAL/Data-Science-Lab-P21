@@ -22,7 +22,7 @@ from .grade_acceptance import accept_grader_score as accept_saved_grader_score
 from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
 from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
-from .pdf_marking import prepare_pdf_marking
+from .grading_preparation import prepare_marking
 from .request_limiter import RateLimitedClient, RequestLimiter
 from .grading_adapters import apply_test_answers, build_cases
 from .grading_contracts import validate_materials
@@ -416,11 +416,12 @@ class UIApp:
             grading_materials, grading_cases = materials, cases
             inventory = plan["inventory"] if plan else None
             metadata = {}
-            if run.get("source_mode") == "pdf_pages" and inventory is not None:
-                prepared = prepare_pdf_marking(run, materials, cases, inventory, client,
-                                               progress=lambda stage: self._stage(job_id, stage))
-                grading_materials, grading_cases = prepared["materials"], prepared["cases"]
-                inventory = prepared["inventory"]
+            prepared = prepare_marking(run, materials, cases, inventory, client,
+                                       questions=bundle["questions"] if bundle else None,
+                                       progress=lambda stage: self._stage(job_id, stage))
+            grading_materials, grading_cases = prepared["materials"], prepared["cases"]
+            inventory = prepared["inventory"]
+            if prepared["marking"] is not None:
                 metadata["printed_marking"] = prepared["marking"]
             pipeline = MajorityGradingPipeline(client, budget=budget)
             self.assessment_store.assess(run, grading_materials, pipeline,

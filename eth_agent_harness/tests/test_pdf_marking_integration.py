@@ -11,6 +11,7 @@ from unittest.mock import patch
 from eth_harness.pdf_pages import PdfLibrary
 from eth_harness.client import Completion
 from eth_harness.grading_pipeline import _BallotClient
+from marking_fixtures import is_marking
 from eth_harness.ui_server import UIApp
 from test_multimodal_grading import StreamingClient, image_urls, text_content
 from test_pdf_runs import PdfFixtures, response
@@ -52,7 +53,7 @@ class PdfGrader(StreamingClient):
     def complete_json(self, messages, max_tokens=None, *, validate):
         with self.lock:
             self.calls.append((deepcopy(messages), max_tokens))
-            if messages[0]["content"].startswith("You read printed marking"):
+            if is_marking(messages):
                 response = self.readings.pop(0)
                 self.targets[image_urls(messages)[0]] = response["questions"][0]["question_id"]
             elif self.ballots:
@@ -132,26 +133,29 @@ class PdfMarkingIntegrationTests(PdfFixtures, unittest.TestCase):
         self.assertEqual([result["max_points"] for result in saved["results"]], [2, 8])
         self.assertEqual([item["max_points"] for item in saved["grading_context"]["inventory"]], [2, 8])
         self.assertEqual(self.app.assessment_store.get(saved["id"]), saved)
-        self.assertEqual(saved["printed_marking"]["policy"], "pdf-printed-points-v1")
+        self.assertEqual(saved["printed_marking"]["policy"], "printed-points-v2")
+        self.assertTrue(all(batch["source_kinds"] == ["question_images", "solution_text", "solution_images"]
+                            for batch in saved["printed_marking"]["batches"]))
         self.assertEqual([batch["status"] for batch in saved["printed_marking"]["batches"]], ["read", "read"])
         self.assertEqual(len(client.calls), 8)
         for index, (messages, budget) in enumerate(client.calls[:2]):
             batch_id = f"batch_{index + 1}"
             self.assertIsNone(budget)
             self.assertEqual(image_urls(messages), [image["data_url"]
-                for image in self.run["pdf_batch_images"][batch_id]])
+                for image in self.run["pdf_batch_images"][batch_id] + self.run["pdf_solution_images"][batch_id]])
             payload = text_content(messages)
             self.assertNotIn("Synthetic worked answer", payload)
             self.assertNotIn("candidate_answer", payload)
-            self.assertNotIn("reference_solution", payload)
+            self.assertIn("reference_solutions", payload)
+            self.assertIn("official solution PDF pages", payload)
             for image in self.run["pdf_solution_images"][batch_id]:
-                self.assertNotIn(image["data_url"], repr(messages))
+                self.assertIn(image["data_url"], repr(messages))
         self.assertTrue(all(budget is None for _, budget in client.calls))
         self.assertEqual(self.app.exam_store.run(self.run["id"]), self.run)
 
     def test_browsing_does_not_read_points_and_wrong_answer_test_uses_same_marking(self):
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("No model while browsing")), \
-                patch("eth_harness.ui_server.prepare_pdf_marking",
+                patch("eth_harness.ui_server.prepare_marking",
                       side_effect=AssertionError("No points reading before explicit assessment")):
             history = self.app.exam_assessments(self.run["id"])
             self.assertEqual(history["assessments"], [])
@@ -178,7 +182,7 @@ class PdfMarkingIntegrationTests(PdfFixtures, unittest.TestCase):
         original_marking = deepcopy(parent["printed_marking"])
         retry_client = grader(*[marks(4) for _ in range(3)])
         with patch("eth_harness.__main__.make_client", return_value=retry_client), \
-                patch("eth_harness.ui_server.prepare_pdf_marking",
+                patch("eth_harness.ui_server.prepare_marking",
                       side_effect=AssertionError("Retry must reuse saved marking")), \
                 patch("eth_harness.pdf_marking.prepare_pdf_marking",
                       side_effect=AssertionError("Retry must reuse saved marking")):
