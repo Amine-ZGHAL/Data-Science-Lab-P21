@@ -101,12 +101,13 @@ test("reference-policy mismatches warn and archived grades never enter current m
 });
 
 class Element {
-  constructor(tag) { this.tagName = tag; this.children = []; this.handlers = {}; this._text = ""; this.hidden = false; }
+  constructor(tag) { this.tagName = tag; this.children = []; this.handlers = {}; this.dataset = {}; this._text = ""; this.hidden = false; this.selectors = new Map(); }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map((child) => child.textContent).join(""); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this._text = ""; this.children = [...children]; }
   addEventListener(event, fn) { this.handlers[event] = fn; }
+  querySelector(selector) { if (!this.selectors.has(selector)) this.selectors.set(selector, new Element("span")); return this.selectors.get(selector); }
 }
 function browser(fetcher, hash = "") {
   const elements = new Map(), calls = [], timers = [], windowHandlers = {};
@@ -218,4 +219,114 @@ test("run deep links select only catalog exams and runs belonging to that exam",
   await context.openLinkedRun(); assert.deepEqual(selected, ["one"]);
   selected.length = 0; context.window.location.hash = "#exam=unknown&run=run-one";
   await context.openLinkedRun(); assert.deepEqual(selected, []);
+});
+
+function questionView() {
+  const source = fs.readFileSync(path.join(__dirname, "../eth_harness/web/app.js"), "utf8");
+  const elements = new Map(), retries = [];
+  const $ = (id) => { if (!elements.has(id)) elements.set(id, new Element("div")); return elements.get(id); };
+  const context = {
+    $, document: {createElement: (tag) => new Element(tag), createTextNode(text) { const node = new Element("#text"); node.textContent = text; return node; }},
+    state: {markdownSolverMode: "subquestions", rateLimit: 10, run: null},
+    solverRetryBlocked: () => false,
+    retrySolverPart: (run, part, batch) => retries.push({runId: run.id, questionId: part.question_id, batch}),
+    renderExams() {}, syncControls() {}, renderJobs() {}, trackJob() {}, loadRunSolutionPages() {},
+    api: async () => ({}),
+  };
+  vm.createContext(context);
+  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "executionLabel", "markdownRunPreparation",
+    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderMarkdownSubquestionResults", "refreshState"]) {
+    const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
+    assert.ok(start >= 0, `Missing app function ${name}`);
+    const rest = source.slice(start + 1);
+    const next = rest.search(/^  (?:async )?function /m);
+    vm.runInContext(source.slice(start, next < 0 ? undefined : start + 1 + next), context);
+  }
+  return {context, elements, retries};
+}
+
+test("new-run preparation follows the running server grouping and keeps older server fallbacks", async () => {
+  const view = questionView();
+  for (const [mode, expected, phrase] of [
+    ["numbered_groups", "numbered_groups", /1\.1.*\(a\).*\(b\).*1\.2/],
+    ["whole_problems", "whole_problems", /one problem with all its subparts/],
+    [undefined, "subquestions", /individual subquestions/],
+  ]) {
+    view.context.api = async (url) => { assert.equal(url, "/api/state"); return {markdown_solver_mode: mode}; };
+    await view.context.refreshState();
+    assert.equal(view.context.state.markdownSolverMode, expected);
+    assert.match(view.context.markdownRunPreparation().note, phrase);
+  }
+});
+
+function numberedRun() {
+  const child = (group, letter) => ({id: `${group}_${letter}`, problem: "1", subproblem: `${group}(${letter})`, answer: `Invented ${group} ${letter} answer`, selected_option: null});
+  const firstAnswers = [child("1.1", "a"), child("1.1", "b")];
+  return {id: "invented-numbered-run", execution_mode: "markdown_subquestions", solver_concurrency: 4,
+    subquestion_plan: {policy: "markdown-numbered-groups-v1", questions: [
+      {id: "group1", parent_id: "problem1", problem: "1", subproblem: "1.1", answer_labels: ["a", "b"], markdown: "Invented 1.1 with a and b", depends_on: []},
+      {id: "group2", parent_id: "problem1", problem: "1", subproblem: "1.2", answer_labels: ["c", "d"], markdown: "Invented 1.2 with c and d", depends_on: ["group1"]},
+      {id: "group3", parent_id: "problem1", problem: "1", subproblem: "1.3", answer_labels: [""], markdown: "Invented 1.3", depends_on: []},
+    ]}, markdown_results: [
+      {question_id: "group1", status: "ok", answers: firstAnswers},
+      {question_id: "group2", status: "ok", answers: [child("1.2", "c"), child("1.2", "d")], dependency_context: [
+        {question_id: "group1", problem: "1", subproblem: "1.1", question: "Invented first question", answers: firstAnswers},
+      ]},
+      {question_id: "group3", status: "invalid_output", answers: [], error: "Invented malformed format"},
+    ]};
+}
+
+function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+
+test("numbered subquestions render all child answers and all prerequisite answers without splitting requests", () => {
+  const view = questionView(), run = numberedRun();
+  view.context.renderMarkdownSubquestionResults(run, true);
+  assert.match(view.context.executionLabel(run), /Numbered subquestions/);
+  assert.match(view.elements.get("question-results-summary").textContent, /2 \/ 3 numbered subquestions answered/);
+  const records = view.elements.get("question-results").children.filter((node) => node.className === "question-response markdown-question-response");
+  assert.equal(records.length, 3);
+  const firstParts = descendants(records[0]).filter((node) => node.tagName === "h4");
+  assert.deepEqual(firstParts.map((node) => node.textContent), ["Problem 1 · 1.1(a)", "Problem 1 · 1.1(b)"]);
+  const secondParts = descendants(records[1]).filter((node) => node.tagName === "h4");
+  assert.deepEqual(secondParts.map((node) => node.textContent), ["Problem 1 · 1.1", "Problem 1 · 1.2(c)", "Problem 1 · 1.2(d)"]);
+  const prerequisiteParts = descendants(records[1]).filter((node) => node.tagName === "h5");
+  assert.deepEqual(prerequisiteParts.map((node) => node.textContent), ["Problem 1 · 1.1(a)", "Problem 1 · 1.1(b)"]);
+  assert.match(records[1].textContent, /Invented 1\.1 a answer/);
+  assert.match(records[1].textContent, /Invented 1\.1 b answer/);
+  assert.match(records[1].textContent, /Each part is graded separately/);
+  const retry = descendants(records[2]).find((node) => node.tagName === "button");
+  assert.equal(retry.textContent, "Retry this subquestion and its parts");
+  assert.match(retry.title, /all its nested parts.*depend on it/);
+  retry.handlers.click();
+  assert.deepEqual(view.retries, [{runId: run.id, questionId: "group3", batch: false}]);
+});
+
+test("historical individual subquestions keep their one-answer context and original retry scope", () => {
+  const view = questionView(), run = numberedRun();
+  run.subquestion_plan.policy = "markdown-subquestions-v1";
+  run.markdown_results[1].dependency_context = [{question_id: "group1", problem: "1", subproblem: "a",
+    answer: {text: "Invented legacy prerequisite answer", selected_option: "B"}}];
+  view.context.renderMarkdownSubquestionResults(run, false);
+  assert.match(view.context.executionLabel(run), /Markdown subquestions/);
+  const content = view.elements.get("question-results");
+  assert.match(content.textContent, /Invented legacy prerequisite answer/);
+  assert.match(content.textContent, /Selected option: B/);
+  const retry = descendants(content).find((node) => node.tagName === "button");
+  assert.equal(retry.textContent, "Retry this subquestion");
+  assert.match(retry.title, /saved subquestion and its dependent descendants/);
+});
+
+test("numbered subquestions show only diagrams actually sent, including an intentionally empty selection", () => {
+  const view = questionView(), run = numberedRun();
+  const diagram = (path) => ({path, mime_type: "image/png", data_url: "data:image/png;base64,AA=="});
+  run.markdown_question_images = {problem1: [diagram("invented-all-parent-diagrams.png")]};
+  run.question_images = {
+    group1_part_1: [diagram("invented-first-selected-diagram.png")],
+    group1_part_2: [diagram("invented-first-selected-diagram.png")],
+    group2_part_1: [],
+    group2_part_2: [],
+  };
+  view.context.renderMarkdownSubquestionResults(run, false);
+  const images = descendants(view.elements.get("question-results")).filter((node) => node.tagName === "img");
+  assert.deepEqual(images.map((image) => image.alt), ["invented-first-selected-diagram.png"]);
 });

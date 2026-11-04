@@ -1,4 +1,4 @@
-"""Legacy subquestion history, dependency retries and grading, invented data only."""
+"""Numbered groups and legacy subquestion history, invented data only."""
 
 from copy import deepcopy
 import json
@@ -6,7 +6,8 @@ import threading
 from unittest.mock import patch
 
 from eth_harness.client import Completion
-from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
+from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
 from eth_harness.structured_exams import prepare_grading
 from eth_harness.ui_server import UIApp
 from marking_fixtures import is_marking
@@ -22,6 +23,19 @@ Given x = 2. Use SI units.
 (b) Use (a) to calculate the second value, first + 1. (8 points)
 ## Problem 2
 Select the SI unit of force: A. kg B. N C. J. (4 points)
+"""
+
+NUMBERED_EXAM = """# Invented numbered-question exam
+## Problem 1
+Given x = 2. Use SI units.
+### 1.1 First values
+(a) Calculate x + 1. (2 points)
+(b) Calculate x + 2. (8 points)
+### 1.2 Use the two answers from 1.1
+(c) Add the two previous values. (4 points)
+(d) Subtract them. (4 points)
+### 1.3 Independent value
+Calculate 10*x. (4 points)
 """
 
 
@@ -45,7 +59,8 @@ class PointsGrader:
             if is_marking(messages):
                 self.marking_calls.append((deepcopy(messages), max_tokens))
                 targets = data(messages)["questions"]
-                maxima = [2 if target["subproblem"] == "a" else 8 if target["subproblem"] == "b" else 4
+                maxima = [2 if target["subproblem"] == "a" or target["subproblem"].endswith("(a)")
+                          else 8 if target["subproblem"] == "b" or target["subproblem"].endswith("(b)") else 4
                           for target in targets]
                 response = {"questions": [{"question_id": target["question_id"], "max_points": maximum,
                     "evidence": f"{target['problem']}{target['subproblem']}: {maximum} points",
@@ -137,4 +152,99 @@ class SubquestionUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual((child["status"], child["parent_id"]), ("ok", parent["id"]))
         self.assertEqual(child["subquestion_plan"], parent["subquestion_plan"])
         self.assertEqual(data(retry.calls[1][0])["previous_answers"][0]["answer"]["text"], child["answers"][0]["answer"])
+        self.assertEqual(self.app.exam_run_detail(parent["id"]), parent)
+
+
+class NumberedClient(RecordingExamClient):
+    def __init__(self, *, fail_first=False):
+        super().__init__()
+        self.fail_first = fail_first
+        self.content = json.dumps({"answers": [
+            {"id": f"invented_{index}", "problem": "1", "subproblem": label,
+             "answer": f"Invented answer for {label}.", "selected_option": None}
+            for index, label in enumerate(("1.1(a)", "1.1(b)", "1.2(c)", "1.2(d)", "1.3"))]})
+
+    def complete(self, messages, max_tokens):
+        if messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SYSTEM:
+            self.calls.append((deepcopy(messages), max_tokens))
+            return Completion(json.dumps({"questions": [
+                {"parent_id": "md_1", "subproblem": label, "answer_labels": labels,
+                 "start_line": start, "end_line": end,
+                 "context_ranges": [{"start_line": 2, "end_line": 3}], "depends_on": dependencies}
+                for label, labels, start, end, dependencies in (
+                    ("1.1", ["a", "b"], 4, 6, []),
+                    ("1.2", ["c", "d"], 7, 9, ["1.1"]),
+                    ("1.3", [""], 10, 11, []))], "warnings": []}), 20, 10, "stop")
+        if (self.fail_first and messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+                and data(messages)["subproblem"] == "1.1"):
+            self.calls.append((deepcopy(messages), max_tokens))
+            return Completion("Invented malformed response.", 10, 5, "stop")
+        return super().complete(messages, max_tokens)
+
+
+class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
+    def setUp(self):
+        super().setUp()
+        self.output = self.root / "invented-numbered-extractions"
+        self.output.mkdir()
+        self.source = self.output / "invented-numbered.md"
+        self.source.write_text(NUMBERED_EXAM)
+        self.app = UIApp(self.root, exam_output=self.output)
+        self.app._request_limiter = auto_advance_limiter()
+        self.exam_id = self.app.state()["exams"][0]["id"]
+
+    def solve(self, solver=None):
+        solver = solver or NumberedClient()
+        structurer = NumberedClient()
+        with patch("eth_harness.__main__.make_client", side_effect=[solver, structurer]):
+            job = self.finish(self.app, self.app.start_exam_run({
+                "exam_id": self.exam_id, "model": solver.model}))
+        return self.app.exam_run_detail(job["run_id"]), solver
+
+    def test_ui_sends_numbered_groups_preserves_all_dependency_answers_and_grades_each_part(self):
+        run, solver = self.solve()
+        self.assertEqual(run["status"], "ok")
+        self.assertEqual(run["subquestion_plan"]["policy"], NUMBERED_POLICY)
+        requests = {data(messages)["subproblem"]: data(messages) for messages, _ in solver.calls}
+        self.assertEqual(set(requests), {"1.1", "1.2", "1.3"})
+        self.assertIn("(a) Calculate", requests["1.1"]["subquestion_markdown"])
+        self.assertIn("(b) Calculate", requests["1.1"]["subquestion_markdown"])
+        self.assertNotIn("### 1.2", requests["1.1"]["subquestion_markdown"])
+        self.assertEqual(requests["1.1"]["answer_labels"], ["a", "b"])
+        self.assertEqual(requests["1.1"]["previous_answers"], [])
+        self.assertEqual(requests["1.3"]["previous_answers"], [])
+        previous = requests["1.2"]["previous_answers"]
+        self.assertEqual(len(previous), 1)
+        self.assertEqual(previous[0]["answers"], run["markdown_results"][0]["answers"])
+        self.assertEqual([answer["subproblem"] for answer in previous[0]["answers"]], ["1.1(a)", "1.1(b)"])
+        self.assertIn("Given x = 2", requests["1.2"]["context"])
+        self.assertEqual(len(run["answers"]), 5)
+        self.assertEqual(len(run["grading"]["items"]), 5)
+        grader = PointsGrader()
+        with patch("eth_harness.__main__.make_client", return_value=grader):
+            self.finish(self.app, self.app.start_exam_assessment({"run_id": run["id"], "model": grader.model}))
+        assessment = self.app.assessment_store.for_run(run)["assessments"][0]
+        self.assertEqual((assessment["exam_score"]["points"], assessment["exam_score"]["max_points"]), (5, 22))
+        self.assertEqual(len(assessment["results"]), 5)
+        self.assertEqual(len(grader.calls), 15)
+        self.assertTrue(all(cap is None for _, cap in solver.calls + grader.calls))
+        self.assertEqual(self.app.exam_run_detail(run["id"]), run)
+
+    def test_retry_replaces_whole_numbered_group_and_dependents_but_preserves_independent_question(self):
+        parent, solver = self.solve(NumberedClient(fail_first=True))
+        self.assertEqual(parent["markdown_results"][0]["status"], "invalid_output")
+        self.assertEqual(parent["markdown_results"][1]["blocked_by"], ["md_1_q_1"])
+        self.assertEqual(len(solver.calls), 2)
+        self.source.unlink()
+        retry = NumberedClient()
+        with patch("eth_harness.__main__.make_client", return_value=retry), \
+                patch("eth_harness.markdown_subquestions.prepare_subquestions", side_effect=AssertionError("No replanning")):
+            job = self.finish(self.app, self.app.retry_exam_run({"run_id": parent["id"], "question_id": "md_1_q_1"}))
+        child = self.app.exam_run_detail(job["run_id"])
+        self.assertEqual([data(messages)["subproblem"] for messages, _ in retry.calls], ["1.1", "1.2"])
+        self.assertEqual(data(retry.calls[0][0])["answer_labels"], ["a", "b"])
+        self.assertEqual(data(retry.calls[1][0])["previous_answers"][0]["answers"], child["markdown_results"][0]["answers"])
+        self.assertEqual(child["markdown_results"][2], parent["markdown_results"][2])
+        self.assertEqual((child["status"], len(child["answers"])), ("ok", 5))
+        self.assertEqual(child["subquestion_plan"], parent["subquestion_plan"])
         self.assertEqual(self.app.exam_run_detail(parent["id"]), parent)

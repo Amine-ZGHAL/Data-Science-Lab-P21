@@ -13,8 +13,8 @@ from eth_harness.client import ClientError, Completion, EmptyAnswerError
 from eth_harness.exams import ExamStore, EXAM_BASELINE_SYSTEM, parse_exam_answers
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM
-from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM
+from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
 from eth_harness.storage import HarnessError
 
 
@@ -71,6 +71,48 @@ class FakeClient:
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
             return Completion(json.dumps({"answers": matching}), 123, 45, self.finish_reason)
+        if system == MARKDOWN_NUMBERED_GROUP_SYSTEM:
+            payload = json.loads(messages[1]["content"])
+            targets = []
+            for parent in payload["problems"]:
+                lines = [line for line in payload["lines"]
+                         if parent["start_line"] <= line["line_number"] <= parent["end_line"]]
+                pattern = r"^\s*(?:\#{1,6}\s*)?(" + re.escape(parent["problem"]) + r"\.\d+)(?=\s|[:)])"
+                starts = [(match.group(1), line["line_number"]) for line in lines
+                          if (match := re.match(pattern, line["text"]))]
+                starts = starts or [("", parent["start_line"])]
+                for index, (label, start) in enumerate(starts):
+                    end = starts[index + 1][1] - 1 if index + 1 < len(starts) else parent["end_line"]
+                    if label:
+                        children = []
+                        for line in lines:
+                            match = re.match(r"^\s*(?:\(([a-z])\)|([a-z])[.)])", line["text"], re.I)
+                            if start <= line["line_number"] <= end and match:
+                                children.append(match.group(1) or match.group(2))
+                    else:
+                        children = [item["subproblem"] for item in self.questions["questions"]
+                                    if item["problem"] == parent["problem"]]
+                    targets.append({"parent_id": parent["id"], "subproblem": label,
+                                    "start_line": start, "end_line": end,
+                                    "context_ranges": ([{"start_line": parent["start_line"], "end_line": starts[0][1] - 1}]
+                                                       if starts[0][1] > parent["start_line"] else []),
+                                    "depends_on": [], "answer_labels": children or [""]})
+            return Completion(json.dumps({"questions": targets, "warnings": []}), 123, 45, "stop")
+        if system == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM:
+            content = messages[1]["content"]
+            question = json.loads(content[0]["text"] if isinstance(content, list) else content)
+            try:
+                answers = json.loads(self.content)["answers"]
+            except (ValueError, KeyError, TypeError):
+                return Completion(self.content, 123, 45, self.finish_reason)
+            matching = [answer for answer in answers if answer["problem"] == question["problem"]]
+            normalized = []
+            for expected in question["expected_answers"]:
+                match = next((answer for answer in matching if answer["subproblem"] == expected["subproblem"]), None)
+                match = match or (matching[0] if len(matching) == 1 else None)
+                if match:
+                    normalized.append({**expected, "answer": match["answer"], "selected_option": match["selected_option"]})
+            return Completion(json.dumps({"answers": normalized}), 123, 45, self.finish_reason)
         if system == MARKDOWN_SUBQUESTION_SYSTEM:
             payload = json.loads(messages[1]["content"])
 

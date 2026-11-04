@@ -7,13 +7,38 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from eth_harness.exam_batches import BatchManager
+from eth_harness.exam_batches import BatchManager, _solver_summary
 from eth_harness.storage import HarnessError
 
 
 EXAM_A = "exam_" + "a" * 32
 EXAM_B = "exam_" + "b" * 32
 SECRET = "SYNTHETIC-PRIVATE-CONTENT-DO-NOT-REPORT"
+
+
+class NumberedGroupSummaryTests(unittest.TestCase):
+    def test_summary_counts_children_while_requests_remain_grouped(self):
+        run = {
+            "status": "truncated", "answers": [{"id": "one"}, {"id": "two"}],
+            "solver_questions": {"questions": [{"question_id": str(index)} for index in range(7)]},
+            "subquestion_plan": {"policy": "markdown-numbered-groups-v1", "questions": [
+                {"id": "group_1", "answer_labels": ["a", "b"]},
+                {"id": "group_2", "answer_labels": ["a", "b"]},
+                {"id": "group_3", "answer_labels": ["a", "b", "c"]},
+            ]},
+            "markdown_results": [
+                {"question_id": "group_1", "status": "ok", "blocked_by": []},
+                {"question_id": "group_2", "status": "failed", "blocked_by": []},
+                {"question_id": "group_3", "status": "failed", "blocked_by": ["group_2"]},
+            ],
+            "markdown_question_statuses": {str(index): "ok" if index < 2 else "failed" for index in range(7)},
+            "usage": {"input_tokens": 10, "output_tokens": 20}, "api_calls": 2,
+        }
+        summary = _solver_summary(run)
+        self.assertEqual((summary["question_count"], summary["completed_count"], summary["failed_count"]), (7, 2, 5))
+        self.assertEqual(summary["blocked_count"], 3)
+        self.assertEqual(summary["answer_count"], 2)
+        self.assertEqual(summary["api_calls"], 2)
 
 
 class Store:

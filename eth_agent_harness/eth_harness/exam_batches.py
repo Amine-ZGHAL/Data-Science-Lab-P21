@@ -63,11 +63,20 @@ def _solver_summary(run):
     if not inventory and run.get("execution_mode") == "markdown_questions":
         inventory = (run.get("markdown_split") or {}).get("questions", [])
     statuses = Counter(part.get("status") for part in parts)
+    blocked_count = sum(bool(part.get("blocked_by")) for part in parts)
+    plan = run.get("subquestion_plan") or {}
+    if plan.get("policy") == "markdown-numbered-groups-v1":
+        # The UI denominator is the grading inventory. One solver request can
+        # now produce several child answers, so count those children here too.
+        statuses = Counter(run.get("markdown_question_statuses", {}).values())
+        blocked = {part["question_id"] for part in parts if part.get("blocked_by")}
+        blocked_count = sum(len(question["answer_labels"]) for question in plan["questions"]
+                            if question["id"] in blocked)
     return {"status": run["status"], "answer_count": len(run.get("answers", [])),
             "question_count": len(inventory) or len(parts) or None,
             "completed_count": statuses["ok"] if parts else len(run.get("answers", [])),
             "failed_count": sum(count for status, count in statuses.items() if status not in {"ok", "running", "pending"}),
-            "blocked_count": sum(bool(part.get("blocked_by")) for part in parts),
+            "blocked_count": blocked_count,
             "usage": {key: run.get("usage", {}).get(key) for key in ("input_tokens", "output_tokens")},
             "latency_seconds": run.get("latency_seconds"), "api_calls": run.get("api_calls")}
 

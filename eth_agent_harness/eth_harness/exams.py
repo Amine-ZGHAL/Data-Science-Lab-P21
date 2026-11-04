@@ -434,7 +434,9 @@ def _run_summary(record: dict) -> dict:
             "question_count": (len((record.get("markdown_split") or {}).get("questions", []))
                                if record.get("execution_mode") == "markdown_questions" else
                                len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", []))) or None,
-            "completed_count": len(record.get("markdown_results", record.get("question_results", record.get("batch_results", [])))),
+            "completed_count": (sum(status != "pending" for status in record.get("markdown_question_statuses", {}).values())
+                                if (record.get("subquestion_plan") or {}).get("policy") == "markdown-numbered-groups-v1" else
+                                len(record.get("markdown_results", record.get("question_results", record.get("batch_results", []))))),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
                         "summary": grading["summary"],
@@ -769,8 +771,8 @@ class ExamStore:
                      {question_id} if question_id is not None else
                      {answer["id"] for item in parent["batch_results"] if item["batch_id"] == batch_id for answer in item["answers"]})
         if parent.get("execution_mode") == "markdown_subquestions":
-            from .markdown_subquestion_runs import retry_affected_ids
-            reset_ids = retry_affected_ids(parent, question_id)
+            from .markdown_subquestion_runs import retry_affected_answer_ids
+            reset_ids = retry_affected_answer_ids(parent, question_id)
         self._reset_retry_grades(record, previous_items=parent["grading"]["items"], reset_ids=reset_ids)
         self._write(record)
         if parent.get("execution_mode") == "markdown_subquestions":
@@ -843,12 +845,13 @@ class ExamStore:
 
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
                  *, per_question: bool = False, markdown_groups: bool = False,
-                 markdown_subquestions: bool = False,
+                 markdown_subquestions: bool = False, markdown_numbered_groups: bool = False,
                  preparation_client=None, preparation_factory=None) -> str:
         if (type(per_question) is not bool or type(markdown_groups) is not bool
-                or type(markdown_subquestions) is not bool
+                or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
                 or (markdown_groups and not per_question)
-                or (markdown_subquestions and not (per_question and markdown_groups))):
+                or (markdown_subquestions and not (per_question and markdown_groups))
+                or (markdown_numbered_groups and not (per_question and markdown_groups and markdown_subquestions))):
             raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional output-token budget must be an integer of at least 512.")
@@ -877,6 +880,7 @@ class ExamStore:
             if markdown_subquestions:
                 from .markdown_subquestion_runs import run_subquestions
                 return run_subquestions(self, record, client, preparation_client,
+                                        numbered_groups=markdown_numbered_groups,
                                         image_inventory=exam["image_inventory"], progress=progress,
                                         preparation_factory=preparation_factory,
                                         saved_preparation_factory=lambda: self.saved_markdown_preparation(record["exam_sha256"]))

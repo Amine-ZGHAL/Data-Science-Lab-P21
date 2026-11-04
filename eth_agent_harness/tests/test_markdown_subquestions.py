@@ -14,8 +14,9 @@ from unittest.mock import Mock
 
 from eth_harness.client import ClientError, Completion
 from eth_harness.markdown_splitter import split_markdown
-from eth_harness.markdown_subquestions import (MARKDOWN_SUBQUESTION_SYSTEM, POLICY,
-                                              metadata_from_plan, prepare_subquestions,
+from eth_harness.markdown_subquestions import (MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM,
+                                              POLICY, NUMBERED_POLICY, MarkdownSubquestionStore,
+                                              materialize_metadata, metadata_from_plan, prepare_subquestions,
                                               validate_plan)
 from eth_harness.question_solver import PREPARATION_FIELDS, validate_request_record
 from eth_harness.storage import HarnessError
@@ -253,6 +254,171 @@ class MarkdownSubquestionTests(unittest.TestCase):
             with self.subTest(run=run, markdown=markdown[:10]):
                 with self.assertRaises(HarnessError):
                     prepare_subquestions(self.root, markdown, self.split, client_factory=factory, origin_run_id=run)
+        factory.assert_not_called()
+
+
+NUMBERED_LINES = [
+    "# Invented grouped exam\n", "Use SI units.\n", "<!-- PDF page 1 -->\n",
+    "## Problem 1\n", "A block has mass m.\n", "![Block](figures/block.png)\n",
+    "### 1.1 Initial calculation\n", "(a) Find the first quantities.\n",
+    "(i) Compute 2 + 3.\n", "(ii) Compute 2 + 4.\n", "(b) Compute 4 + 5.\n",
+    "<!-- PDF page 2 -->\n", "### 1.2 Continued calculation\n",
+    "Use the result from 1.1(b).\n", "(a) Double that result.\n", "(b) Triple it.\n",
+    "### 1.3 Independent calculation\n", "Compute 9 - 4.\n",
+    "## Problem 2\n", "(a) Compute 6 + 7.\n", "(b) Compute 8 + 9.\n",
+    "PRIVATE_EXCLUDED_GROUP_SOLUTION_SENTINEL\n"]
+NUMBERED_MARKDOWN = "".join(NUMBERED_LINES)
+
+
+def numbered_split():
+    value = {"questions": [{"problem": "Problem 1", "start_line": 4, "end_line": 18},
+                            {"problem": "2", "start_line": 19, "end_line": 21}],
+             "context_ranges": [{"start_line": 1, "end_line": 2}], "warnings": []}
+    return split_markdown(Client(value), NUMBERED_MARKDOWN)[0]
+
+
+def numbered_metadata():
+    return {"questions": [
+        {"parent_id": "md_1", "subproblem": "1.1", "answer_labels": ["a/i", "a/ii", "b"],
+         "start_line": 7, "end_line": 11, "context_ranges": [{"start_line": 4, "end_line": 6}], "depends_on": []},
+        {"parent_id": "md_1", "subproblem": "1.2", "answer_labels": ["a", "b"],
+         "start_line": 12, "end_line": 16, "context_ranges": [{"start_line": 4, "end_line": 11}], "depends_on": ["1.1"]},
+        {"parent_id": "md_1", "subproblem": "1.3", "answer_labels": [""],
+         "start_line": 17, "end_line": 18, "context_ranges": [{"start_line": 4, "end_line": 6}], "depends_on": []},
+        {"parent_id": "md_2", "subproblem": "", "answer_labels": ["a", "b"],
+         "start_line": 19, "end_line": 21, "context_ranges": [], "depends_on": []}], "warnings": []}
+
+
+class MarkdownNumberedGroupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.split = numbered_split()
+
+    def prepare(self, value=None, *, run=RUN_A, factory=None, policy=NUMBERED_POLICY):
+        client = Client(numbered_metadata() if value is None else value)
+        return prepare_subquestions(self.root, NUMBERED_MARKDOWN, self.split,
+                                    client_factory=factory or (lambda: client), origin_run_id=run, policy=policy)
+
+    def test_numbered_children_are_targets_and_every_nested_part_stays_in_exact_source_slice(self):
+        client = Client(numbered_metadata())
+        result = self.prepare(factory=lambda: client)
+        plan = result["plan"]
+        self.assertEqual(plan["policy"], NUMBERED_POLICY)
+        self.assertEqual([item["subproblem"] for item in plan["questions"]], ["1.1", "1.2", "1.3", ""])
+        first, second, third, fallback = plan["questions"]
+        self.assertEqual(first["markdown"], "".join(NUMBERED_LINES[6:11]))
+        self.assertEqual(first["answer_labels"], ["a/i", "a/ii", "b"])
+        self.assertEqual(first["context"], "".join(NUMBERED_LINES[3:6]))
+        self.assertEqual(second["depends_on"], [first["id"]])
+        self.assertEqual(second["source_pages"], [1, 2])
+        self.assertEqual(third["answer_labels"], [""])
+        self.assertEqual(fallback["markdown"], "".join(NUMBERED_LINES[18:21]))
+        self.assertEqual(fallback["answer_labels"], ["a", "b"])
+        self.assertEqual(validate_plan(NUMBERED_MARKDOWN, self.split, plan), plan)
+        self.assertEqual(metadata_from_plan(plan), numbered_metadata())
+        self.assertEqual(len(client.calls), 1)
+        messages, token_limit = client.calls[0]
+        self.assertIsNone(token_limit)
+        self.assertEqual(messages[0]["content"], MARKDOWN_NUMBERED_GROUP_SYSTEM)
+        self.assertNotIn("PRIVATE_EXCLUDED_GROUP_SOLUTION_SENTINEL", json.dumps(messages))
+        self.assertNotIn("Use SI units", json.dumps(messages))
+
+    def test_lettered_deeper_numeric_and_wrong_parent_request_labels_are_rejected(self):
+        for label in ("a", "1.1(a)", "1.1.1", "2.1", "1", "1.0", "1.1\n", None):
+            with self.subTest(label=label):
+                value = numbered_metadata()
+                value["questions"][0]["subproblem"] = label
+                result = self.prepare(value)
+                self.assertIsNone(result["plan"])
+                self.assertEqual(result["preparation"]["status"], "invalid_output")
+
+    def test_answer_labels_are_unique_terminal_paths_and_unlabelled_slot_stands_alone(self):
+        for labels in ([], ["a", "(A)"], ["a/i", "(A)/(I)"], ["a/i", "a(i)"], ["a", "a/i"],
+                       ["a/i", "a"], ["", "a"], ["a//i"], ["a\n"], [1], "a"):
+            with self.subTest(labels=labels):
+                value = numbered_metadata()
+                value["questions"][0]["answer_labels"] = labels
+                self.assertIsNone(self.prepare(value)["plan"])
+        value = numbered_metadata()
+        value["questions"][0]["answer_labels"] = ["a/i", "ai", "b"]
+        self.assertIsNotNone(self.prepare(value)["plan"])
+
+    def test_composed_answer_labels_fit_grading_format(self):
+        oversized = numbered_metadata()
+        oversized["questions"][0]["answer_labels"] = ["a" * 78]
+        self.assertIsNone(self.prepare(oversized)["plan"])
+
+    def test_grouped_schema_requires_answer_inventory_and_rejects_rewritten_source(self):
+        value = numbered_metadata()
+        del value["questions"][0]["answer_labels"]
+        self.assertIsNone(self.prepare(value)["plan"])
+        plan = self.prepare()["plan"]
+        for field, altered in (("markdown", "Rewritten source"), ("context", "Rewritten givens"),
+                               ("source_pages", [99]), ("answer_labels", ["a", "a"]),
+                               ("subproblem", "1.1.1")):
+            with self.subTest(field=field):
+                changed = deepcopy(plan)
+                changed["questions"][0][field] = altered
+                with self.assertRaises(HarnessError):
+                    validate_plan(NUMBERED_MARKDOWN, self.split, changed)
+
+    def test_unlabelled_fallback_must_keep_complete_whole_parent(self):
+        for changes in ({"start_line": 20}, {"end_line": 20}):
+            value = numbered_metadata()
+            value["questions"][-1].update(changes)
+            self.assertIsNone(self.prepare(value)["plan"])
+
+    def test_dependencies_are_previous_numbered_groups_not_their_answer_labels(self):
+        for dependencies in (["a"], ["1.1(a)"], ["1.1.1"], ["1.3"], ["2.1"], ["1.1", "1.1"]):
+            with self.subTest(dependencies=dependencies):
+                value = numbered_metadata()
+                value["questions"][1]["depends_on"] = dependencies
+                self.assertIsNone(self.prepare(value)["plan"])
+
+    def test_legacy_and_numbered_caches_are_distinct_and_both_remain_reusable(self):
+        legacy = numbered_metadata()
+        for item in legacy["questions"]:
+            del item["answer_labels"]
+        legacy_result = self.prepare(legacy, policy=POLICY)
+        grouped_result = self.prepare()
+        self.assertEqual(legacy_result["plan"]["policy"], POLICY)
+        self.assertEqual(grouped_result["plan"]["policy"], NUMBERED_POLICY)
+        self.assertEqual(len(list((self.root / "results" / "markdown_subquestions").glob("*.json"))), 2)
+        factory = Mock(side_effect=AssertionError("Cached policies must not call a model"))
+        for policy, original in ((POLICY, legacy_result), (NUMBERED_POLICY, grouped_result)):
+            with self.subTest(policy=policy):
+                reused = self.prepare(run=RUN_B, factory=factory, policy=policy)
+                self.assertEqual(reused["plan"], original["plan"])
+                self.assertEqual(reused["origin_run_id"], RUN_A)
+                self.assertEqual(reused["preparation"]["source"], "cached")
+                self.assertEqual(reused["preparation"]["api_calls"], 0)
+        factory.assert_not_called()
+
+    def test_grouped_cache_rejects_a_legacy_plan_even_if_outer_policy_was_changed(self):
+        legacy = numbered_metadata()
+        for item in legacy["questions"]:
+            del item["answer_labels"]
+        self.prepare(legacy, policy=POLICY)
+        expected = self.prepare()
+        files = list((self.root / "results" / "markdown_subquestions").glob("*.json"))
+        entries = {json.loads(path.read_text())["policy"]: (path, json.loads(path.read_text())) for path in files}
+        replaced = deepcopy(entries[POLICY][1])
+        replaced["policy"] = NUMBERED_POLICY
+        entries[NUMBERED_POLICY][0].write_text(json.dumps(replaced))
+        repaired = self.prepare()
+        self.assertEqual(repaired["preparation"]["source"], "model")
+        self.assertEqual(repaired["plan"], expected["plan"])
+
+    def test_unknown_policy_fails_before_any_client_is_created(self):
+        factory = Mock(side_effect=AssertionError("Unknown policy must not call a model"))
+        with self.assertRaises(HarnessError):
+            self.prepare(factory=factory, policy="unknown")
+        with self.assertRaises(HarnessError):
+            MarkdownSubquestionStore(self.root, policy="unknown")
+        with self.assertRaises(HarnessError):
+            materialize_metadata(NUMBERED_MARKDOWN, self.split, numbered_metadata(), policy="unknown")
         factory.assert_not_called()
 
 

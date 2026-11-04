@@ -63,8 +63,8 @@ class AssessmentFixtures:
     def run_exam(self, client=None, *, legacy=False):
         client = client or exam_fixtures.FakeClient()
         # Keep the historical fixture labels readable while exercising the UI's
-        # saved whole-problem groups and their canonical subpart answer IDs.
-        self.answer_aliases = {} if legacy else {"1a": "md_1_q_1", "2": "md_2_q_1"}
+        # saved numbered-question groups and their canonical part answer IDs.
+        self.answer_aliases = {} if legacy else {"1a": "md_1_q_1_part_1", "2": "md_2_q_1_part_1"}
         if legacy:
             return self.app.exam_store.run_exam(self.exam_id, client, 4096)
         with patch("eth_harness.__main__.make_client", return_value=client):
@@ -117,7 +117,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         make.assert_called_once_with(self.root, "grader", model=grader.model)
         self.assertEqual(job["run_id"], run_id)
         self.assertEqual(self.app.exam_run_detail(run_id), manual)
-        self.assertEqual(len(solver.calls), 3)  # Whole-problem split and two solves.
+        self.assertEqual(len(solver.calls), 4)  # Boundaries, grouping and two solves.
         self.assertEqual(len(grader.calls), 6)
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.calls))
         self.assertIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(grader.calls))
@@ -179,7 +179,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         run_id = self.run_exam()
         assessment, grader = self.assess(run_id, materials=self.materials(("1a",)))
         self.assertEqual(len(grader.calls), 3)
-        self.assertEqual([item["question_id"] for item in assessment["results"]], ["md_1_q_1"])
+        self.assertEqual([item["question_id"] for item in assessment["results"]], ["md_1_q_1_part_1"])
         self.assertEqual(assessment["summary"]["total"], 1)
         self.assertFalse(self.app.exam_run_detail(run_id)["grading"]["finalized"])
 

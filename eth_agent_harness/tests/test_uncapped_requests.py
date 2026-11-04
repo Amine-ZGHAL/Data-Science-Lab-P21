@@ -25,12 +25,15 @@ SOLVER_RESPONSE = {"answers": [{"id": "1", "problem": "1", "subproblem": "",
                                  "selected_option": None}]}
 STRUCTURING_RESPONSE = {"questions": [{"problem": "1", "start_line": 2, "end_line": 3}],
                         "context_ranges": [{"start_line": 1, "end_line": 1}], "warnings": []}
+GROUPING_RESPONSE = {"questions": [{"parent_id": "md_1", "subproblem": "", "answer_labels": [""],
+                                    "start_line": 2, "end_line": 3, "context_ranges": [],
+                                    "depends_on": []}], "warnings": []}
 RUBRIC_RESPONSE = {"scores": [{"criterion_id": "sum", "points": 2,
                                "reason": "The invented addition is correct."}],
                    "review_required": False, "review_reason": ""}
 REFERENCE_RESPONSE = {"reference_solution": "SYNTHETIC-INDEPENDENT-REFERENCE: 2 + 2 = 4.",
                       "assessable": True, "reason": "Both operands are given."}
-MARKING_RESPONSE = neutral_marking([{"content": ""}, {"content": json.dumps({"questions": [{"question_id": "md_1_q_1"}]})}])
+MARKING_RESPONSE = neutral_marking([{"content": ""}, {"content": json.dumps({"questions": [{"question_id": "md_1_q_1_part_1"}]})}])
 ASSESSMENT_RESPONSE = {"verdict": "correct", "reason": "The candidate gives the correct sum.",
                        "review_required": False, "review_reason": ""}
 
@@ -103,13 +106,13 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def solve(self):
         job, payloads = self.run_action(lambda: self.app.start_exam_run({
             "exam_id": self.exam_id, "model": MODEL,
-        }), [STRUCTURING_RESPONSE, SOLVER_RESPONSE])
+        }), [STRUCTURING_RESPONSE, GROUPING_RESPONSE, SOLVER_RESPONSE])
         run = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(run["status"], "ok")
         return run, payloads
 
     def material(self, mode):
-        return {"answer_id": "md_1_q_1", "question": "What is two plus two?",
+        return {"answer_id": "md_1_q_1_part_1", "question": "What is two plus two?",
                 "rubric": ([{"id": "sum", "description": "Give the correct sum.", "max_points": 2}]
                            if mode == "rubric" else []),
                 "reference_solution": "Two plus two is four." if mode == "solution" else ""}
@@ -123,14 +126,14 @@ class UncappedUIRequestsTests(unittest.TestCase):
 
     def test_default_structuring_and_question_requests_omit_token_fields_and_reload_null_budget(self):
         run, payloads = self.solve()
-        self.assert_uncapped(payloads, 2)
+        self.assert_uncapped(payloads, 3)
         numbered = json.loads(payloads[0]["messages"][1]["content"])["lines"]
         self.assertEqual("".join(line["text"] for line in numbered), EXAM)
-        question = json.loads(payloads[1]["messages"][1]["content"])
-        self.assertEqual(question["question_id"], "md_1")
-        self.assertEqual(question["problem_markdown"], "## Problem 1\nWhat is two plus two?")
-        self.assertNotIn("subquestion_markdown", question)
-        self.assertNotIn("previous_answers", question)
+        question = json.loads(payloads[2]["messages"][1]["content"])
+        self.assertEqual(question["question_id"], "md_1_q_1")
+        self.assertEqual(question["subquestion_markdown"], "## Problem 1\nWhat is two plus two?")
+        self.assertEqual(question["answer_labels"], [""])
+        self.assertEqual(question["previous_answers"], [])
         self.assertEqual(question["shared_context"], "# Invented arithmetic exam\n")
         self.assertTrue(all(payload["stream"] is False for payload in payloads))
         self.assertIsNone(run["budget"])

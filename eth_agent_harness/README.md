@@ -1,9 +1,10 @@
 # ETH exam baseline evaluation
 
 Current scope: measure a model's accuracy on D-MAVT exams using a direct baseline.
-No model training is needed. In the browser, raw Markdown is split into whole
-numbered problems, including all their subparts. Up to four problems run at once;
-each request includes shared exam context and the problem's diagrams. Structured exams keep
+No model training is needed. In the browser, raw Markdown sends numbered questions
+such as 1.1, 1.2 and 1.3 separately, keeping 1.1(a), (b), (c) together. Up to four
+independent questions run at once; dependent questions receive the earlier solver
+answers they need. Each request includes shared givens and the problem's diagrams. Structured exams keep
 their existing separate question/subpart requests. Both use text and linked
 diagrams, no tools and no app-set output-token ceiling.
 Answers are displayed by problem/subpart. Structured exams get a provisional
@@ -66,26 +67,24 @@ For a real exam:
    retains printed answers, so ensure it contains only solver-allowed material.
    New extractions retain diagram crops; older outputs need re-extraction to
    recover omitted figures. Extraction or diagram-association errors can affect results.
-2. Select a model and start the baseline. **Raw Markdown sends one whole numbered
-   problem, including all its subparts, per solver request.** The dedicated
-   `SWISSAI_STRUCTURING_MODEL` locates whole-problem source boundaries. Exact
-   Markdown chunks, shared context and linked diagrams are saved before solving.
-   Unchanged Markdown reuses its saved problem split across models, including
-   compatible splits prepared by earlier subquestion runs. The cache is tied to
-   source content and split format; changing the Markdown triggers new preparation.
-   Reused splits make no new splitting request. Every new model run generates fresh
-   solver answers; it never inherits answers or grades from another model run.
-   Up to four whole problems run concurrently. Each request includes all subparts
-   of its problem, shared exam context and the problem's diagrams, so related parts
-   are solved together. Official solutions, rubrics and grading feedback stay out
-   of solver requests. The solver returns labelled answers that remain separately
-   viewable and gradable by subpart. Open **Markdown problem responses** to inspect
-   the saved problems, diagrams, statuses and original outputs. Check for omitted
-   subparts: answer labels are identified from the solver's response.
-   Historical **Markdown subquestion responses** runs remain readable and retain
-   their saved dependency plans and subquestion retries. The UI's new-run note
-   reflects the running server's mode; an older server keeps its subquestion
-   behavior until restarted. Structured JSON inputs keep their existing
+2. Select a model and start the baseline. **Raw Markdown sends one numbered
+   subquestion per request: 1.1, 1.2 and 1.3 separately, with all lettered parts of
+   1.1 together.** If a problem has no numbered question level, its parts stay
+   together. The dedicated `SWISSAI_STRUCTURING_MODEL` first locates whole-problem
+   boundaries, then plans the numbered questions, their answer labels, shared
+   givens and dependencies. Exact source chunks and linked diagrams are saved.
+   Unchanged Markdown reuses compatible splits and plans across models; older
+   individual-subquestion plans are not reused for the new grouping. Every new
+   run generates fresh solver answers, with no answers inherited from another
+   model. Up to four independent questions run concurrently; dependent questions
+   wait and receive all the saved answers from their required earlier questions.
+   Official solutions, rubrics and grading feedback stay out of solver requests.
+   The solver returns one labelled answer for each planned part, so answers and
+   grades remain separately viewable by lettered part. Open **Numbered subquestion
+   responses** to inspect requests, diagrams, dependencies and outcomes.
+   Historical whole-problem and individual-subquestion runs retain their saved
+   grouping and retries. The UI's new-run note reflects the running server's mode;
+   restart it to use the new grouping. Structured JSON inputs keep their existing
    question/subpart inventory and sequential separate requests; they are not
    regrouped. Select a vision-capable solver for diagrams.
    The boundary splitter preserves printed point values and MCQ choices as text.
@@ -130,9 +129,9 @@ is shown alongside every mean. Batch records and results stay in ignored local
 storage. This page compares baseline models; the agent harness remains a placeholder.
 Batch experiments retry a failed solver question or failed grading answer at
 most **twice after its initial attempt**. A valid answer judged incorrect is not
-retried. Successful independent answers are preserved. Whole-problem retries
-replace all of that problem's subpart answers; historical subquestion retries
-refresh dependent parts when their prerequisite is retried. The latest saved attempt is
+retried. Successful independent answers are preserved. Numbered-question retries
+replace every lettered answer in that question and refresh dependent questions.
+Historical whole-problem and individual-subquestion retries keep their saved grouping. The latest saved attempt is
 reported, with retry counts and links to earlier solver runs retained in history.
 Retries share the same request-rate limit and do not change the solver's input
 using grading feedback.
@@ -378,10 +377,10 @@ after a server interruption. The provisional model score and any human-reviewed
 score remain separate.
 For structured runs solved one question at a time, **Retry this question** uses
 only the saved target question, context and diagrams. For new raw Markdown runs,
-**Retry this problem** resends the saved whole problem and all its subparts;
-other problems and their manual marks are preserved. Historical subquestion runs
-retain **Retry this subquestion**, which reruns the target and its dependent
-descendants using the saved plan and fresh prerequisite answers. Independent
+**Retry this subquestion and its parts** resends the target (for example, 1.1) with all its
+lettered parts, then reruns its dependent questions using fresh answers. Historical
+whole-problem runs retain **Retry this problem**; historical individual-subquestion
+runs retain **Retry this subquestion** and their saved dependency plans. Independent
 answers and their manual marks are preserved. A blocked part directs you to retry
 its failed prerequisite. Neither Markdown retry path repeats
 preparation. These actions create a new solver run. Original runs
@@ -420,10 +419,10 @@ Code boundaries are deliberately small:
   across model runs, independently of the original run's lifetime.
 - `markdown_runs.py`: solves whole Markdown problems concurrently and retries
   individual problems using the saved split.
-- `markdown_subquestions.py`: plans subquestion ranges, givens and dependencies,
-  and caches validated plans by source content and schema.
-- `markdown_subquestion_runs.py`: retains separate subquestion execution and
-  dependency-aware retries for compatible historical runs.
+- `markdown_subquestions.py`: plans numbered-question ranges, child answer labels,
+  givens and dependencies; caches plans by source content and grouping policy.
+- `markdown_subquestion_runs.py`: runs numbered questions with their lettered
+  parts together and retries dependencies, retaining historical subquestion support.
 - `exams.py`: discovers exams, freezes question snapshots, and links compatible
   saved Markdown runs to structured inventories.
 - `exam_scoring.py`: combines per-answer assessments over the full inventory.
