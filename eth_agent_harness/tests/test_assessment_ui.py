@@ -117,7 +117,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         make.assert_called_once_with(self.root, "grader", model=grader.model)
         self.assertEqual(job["run_id"], run_id)
         self.assertEqual(self.app.exam_run_detail(run_id), manual)
-        self.assertEqual(len(solver.calls), 4)  # Whole-problem split, dependency plan, two solves.
+        self.assertEqual(len(solver.calls), 3)  # Whole-problem split and two solves.
         self.assertEqual(len(grader.calls), 6)
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.calls))
         self.assertIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(grader.calls))

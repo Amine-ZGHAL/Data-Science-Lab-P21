@@ -214,6 +214,7 @@ class UIApp:
             return {"demo_only": self.demo_only, "busy": bool(self._active), "can_delete_runs": True,
                     "can_attach_solution_pages": True,
                     "can_accept_grader_score": True,
+                    "markdown_solver_mode": "whole_problems",
                     "active_job": next(iter(self._active), None),
                     "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
                     "max_active_jobs": MAX_ACTIVE_JOBS,
@@ -546,7 +547,7 @@ class UIApp:
                 return self._limited_client(make_client(self.root, "structuring"), job_id)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
-                                           per_question=True, markdown_groups=True, markdown_subquestions=True,
+                                           per_question=True, markdown_groups=True, markdown_subquestions=False,
                                            preparation_factory=preparation_factory)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)

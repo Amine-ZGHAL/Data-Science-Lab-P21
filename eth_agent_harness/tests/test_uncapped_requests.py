@@ -20,11 +20,11 @@ from marking_fixtures import neutral_marking
 
 MODEL = "synthetic-model-for-payload-tests"
 EXAM = "# Invented arithmetic exam\n## Problem 1\nWhat is two plus two?"
-SOLVER_RESPONSE = {"answer": "SYNTHETIC-CANDIDATE: Two plus two is four.", "selected_option": None}
+SOLVER_RESPONSE = {"answers": [{"id": "1", "problem": "1", "subproblem": "",
+                                 "answer": "SYNTHETIC-CANDIDATE: Two plus two is four.",
+                                 "selected_option": None}]}
 STRUCTURING_RESPONSE = {"questions": [{"problem": "1", "start_line": 2, "end_line": 3}],
                         "context_ranges": [{"start_line": 1, "end_line": 1}], "warnings": []}
-SUBQUESTION_RESPONSE = {"questions": [{"parent_id": "md_1", "subproblem": "", "start_line": 3,
-    "end_line": 3, "context_ranges": [{"start_line": 2, "end_line": 2}], "depends_on": []}], "warnings": []}
 RUBRIC_RESPONSE = {"scores": [{"criterion_id": "sum", "points": 2,
                                "reason": "The invented addition is correct."}],
                    "review_required": False, "review_reason": ""}
@@ -103,7 +103,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def solve(self):
         job, payloads = self.run_action(lambda: self.app.start_exam_run({
             "exam_id": self.exam_id, "model": MODEL,
-        }), [STRUCTURING_RESPONSE, SUBQUESTION_RESPONSE, SOLVER_RESPONSE])
+        }), [STRUCTURING_RESPONSE, SOLVER_RESPONSE])
         run = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(run["status"], "ok")
         return run, payloads
@@ -123,14 +123,14 @@ class UncappedUIRequestsTests(unittest.TestCase):
 
     def test_default_structuring_and_question_requests_omit_token_fields_and_reload_null_budget(self):
         run, payloads = self.solve()
-        self.assert_uncapped(payloads, 3)
+        self.assert_uncapped(payloads, 2)
         numbered = json.loads(payloads[0]["messages"][1]["content"])["lines"]
         self.assertEqual("".join(line["text"] for line in numbered), EXAM)
-        question = json.loads(payloads[2]["messages"][1]["content"])
-        self.assertEqual(question["question_id"], "md_1_q_1")
-        self.assertEqual(question["subquestion_markdown"], "What is two plus two?")
-        self.assertEqual(question["context"], "## Problem 1\n")
-        self.assertEqual(question["previous_answers"], [])
+        question = json.loads(payloads[1]["messages"][1]["content"])
+        self.assertEqual(question["question_id"], "md_1")
+        self.assertEqual(question["problem_markdown"], "## Problem 1\nWhat is two plus two?")
+        self.assertNotIn("subquestion_markdown", question)
+        self.assertNotIn("previous_answers", question)
         self.assertEqual(question["shared_context"], "# Invented arithmetic exam\n")
         self.assertTrue(all(payload["stream"] is False for payload in payloads))
         self.assertIsNone(run["budget"])

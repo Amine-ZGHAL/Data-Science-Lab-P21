@@ -68,20 +68,18 @@ assessments and their retries keep their original grading materials.
 
 Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
 run the baseline. Structured exams use the existing question inventory. For raw
-Markdown, `SWISSAI_STRUCTURING_MODEL` first identifies whole numbered problems,
-then plans individual subquestions, selected givens and dependencies. Both steps
-are cached by source version and plan format for reuse across solver models;
-changing the Markdown triggers new preparation. Compatible older whole-problem
-splits can be reused before the new subquestion planning step. Each run requests
-fresh solver answers. Up to four independent subquestions run concurrently.
-Dependent parts wait and receive the required earlier solver answers, including
-transitive prerequisites. A failed prerequisite blocks its dependent parts
-without sending solver requests for them. Each request contains only its target,
-relevant givens/context, problem diagrams and required earlier answers; official
-solutions, rubrics and grades stay out of solver inputs. Requests share the
-10/minute queue. **Markdown subquestion responses** shows saved targets,
-dependencies, supplied earlier answers and preparation responses. Historical
-whole-problem runs remain readable and keep their original retry behavior.
+Markdown, `SWISSAI_STRUCTURING_MODEL` splits the source into whole numbered
+problems. **Each solver request contains one whole problem with all its subparts**,
+shared exam context and linked diagrams. Up to four problems run concurrently.
+Saved problem splits are reused across models when the Markdown and split format
+are unchanged, including compatible splits from older subquestion runs. Each run
+requests fresh solver answers. Official solutions, rubrics and grades stay out
+of solver inputs. Requests share the 10/minute queue. **Markdown problem responses**
+shows saved problem text, diagrams and request outcomes; answers and grades remain
+separate by subpart. Check for omitted subparts in the solver's response.
+Historical subquestion runs remain readable and keep their dependency-aware
+retries. The UI describes the running server's mode; an older server continues
+using subquestions until restarted.
 The boundary split preserves printed points and choices as source text. The shared
 grading preparation reads those points and any printed allocations in official
 solution materials; supplied rubrics and matched structured points are preserved.

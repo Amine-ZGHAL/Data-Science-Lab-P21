@@ -1,4 +1,4 @@
-"""Subquestion UI routing, dependency retries and weighted grading, invented data only."""
+"""Legacy subquestion history, dependency retries and grading, invented data only."""
 
 from copy import deepcopy
 import json
@@ -76,11 +76,12 @@ class SubquestionUIWorkflowTests(fixtures.UITestCase):
         solver = solver or RecordingExamClient()
         structurer = RecordingExamClient()
         structurer.model = "invented-dependency-planner"
-        with patch("eth_harness.__main__.make_client", side_effect=[solver, structurer]):
-            job = self.finish(self.app, self.app.start_exam_run({"exam_id": self.exam_id, "model": solver.model}))
-        return self.app.exam_run_detail(job["run_id"]), solver, structurer
+        identifier = self.app.exam_store.run_exam(
+            self.exam_id, solver, per_question=True, markdown_groups=True,
+            markdown_subquestions=True, preparation_client=structurer)
+        return self.app.exam_run_detail(identifier), solver, structurer
 
-    def test_ui_routes_to_subquestions_and_passes_only_related_previous_work(self):
+    def test_legacy_subquestion_run_retains_related_context_and_weighted_grading(self):
         run, solver, structurer = self.solve()
         self.assertEqual((run["execution_mode"], run["status"]), ("markdown_subquestions", "ok"))
         self.assertEqual(len(structurer.calls), 2)

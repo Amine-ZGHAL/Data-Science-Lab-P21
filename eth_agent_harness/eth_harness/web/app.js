@@ -5,7 +5,7 @@
   const token = document.querySelector('meta[name="ui-token"]').content;
   const state = {
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
-    busy: false, demoOnly: true, loading: true, viewVersion: 0,
+    busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions",
     jobs: new Map(), jobTimers: new Map(), finishedJobs: [], submitting: false, maxActiveJobs: 4, rateLimit: 10, partSequence: 0, loadingModels: false, leaveResolve: null,
     assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
     assessmentVersion: 0, pendingMaterials: null, structured: null,
@@ -58,6 +58,16 @@
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
   function assessmentConcurrencyLabel(assessment) { return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} answers graded simultaneously` : "Answers graded sequentially"; }
   function executionLabel(run) { return run?.execution_mode === "page_batches" ? `Page groups · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_subquestions" ? `Markdown subquestions · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_questions" ? `Concurrent Markdown questions · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
+  function markdownRunPreparation() {
+    if (state.markdownSolverMode === "whole_problems") return {
+      note: `The dedicated structuring model splits Markdown into whole numbered problems. Each solver request includes one problem with all its subparts, shared exam context and linked diagrams. Up to four problems run concurrently. Unchanged Markdown reuses its saved problem split across models; each run produces fresh answers, with answers and grades kept separate by subpart. All calls share the ${state.rateLimit} requests/minute queue. Choose a vision-capable solver for diagrams.`,
+      stage: "Loading saved Markdown problems or splitting the exam…",
+    };
+    return {
+      note: `The dedicated structuring model identifies whole problems, then plans individual subquestions, their givens and dependencies. Later runs reuse both saved plans for unchanged Markdown. Each run solves subquestions afresh: up to four independent requests at once; dependent parts wait for the earlier solver answers they need. Shared context and problem diagrams are included. All calls share the ${state.rateLimit} requests/minute queue. Choose a vision-capable solver for diagrams.`,
+      stage: "Loading saved Markdown subquestions or preparing their plan…",
+    };
+  }
   function solverQuestions(run) { return run?.solver_questions || run?.structured_questions; }
   function runStatus(run) {
     if (["per_question", "page_batches", "markdown_questions", "markdown_subquestions"].includes(run?.execution_mode) && run.status === "truncated") return "Partially solved";
@@ -184,7 +194,7 @@
     $("exam-meta").textContent = metadata.filter(Boolean).join(" · ");
     $("question-preparation-note").textContent = exam.structured_questions
       ? "Each question or subpart is solved separately, using its text, relevant shared context, and linked images. Choose a vision-capable model for diagrams."
-      : "The dedicated structuring model identifies whole problems, then plans individual subquestions, their givens and dependencies. Later runs reuse both saved plans for unchanged Markdown. Each run solves subquestions afresh: up to four independent requests at once; dependent parts wait for the earlier solver answers they need. Shared context and problem diagrams are included. All calls share the 10 requests/minute queue. Choose a vision-capable solver for diagrams.";
+      : markdownRunPreparation().note;
     $("exam-markdown").textContent = exam.markdown || "The current extraction is unavailable. Previous runs retain their original exam text.";
     renderExamImages(exam);
     const warnings = Array.isArray(exam.warnings) ? exam.warnings.slice() : [];
@@ -1644,6 +1654,7 @@
     state.canDeleteRuns = data.can_delete_runs === true;
     state.canAttachSolutionPages = data.can_attach_solution_pages === true;
     state.canAcceptGraderScore = data.can_accept_grader_score === true;
+    state.markdownSolverMode = data.markdown_solver_mode === "whole_problems" ? "whole_problems" : "subquestions";
     if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
     if (Number.isInteger(data.rate_limit?.requests_per_minute)) state.rateLimit = data.rate_limit.requests_per_minute;
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
@@ -1804,7 +1815,7 @@
       const result = await api("/api/exam-run", {exam_id: examId, model, reasoning_effort: $("reasoning-effort").value || null});
       if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
       trackJob({id: result.job_id, exam_id: examId, kind: "exam", title, model, originVersion: version,
-        stage: structured ? "Starting separate question requests…" : "Loading saved Markdown subquestions or preparing their plan…"});
+        stage: structured ? "Starting separate question requests…" : markdownRunPreparation().stage});
     } catch (error) { errorAt("run-error", error.message); }
     finally { state.submitting = false; syncControls(); }
   });
