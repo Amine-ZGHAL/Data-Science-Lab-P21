@@ -1,6 +1,7 @@
 """Exam browser integration with invented local fixtures and no network."""
 from copy import deepcopy
 import json
+import re
 from unittest.mock import call, patch
 
 from eth_harness.__main__ import dispatch, parser
@@ -8,6 +9,8 @@ from eth_harness.client import Completion
 from eth_harness.storage import HarnessError
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM
+from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
 from eth_harness.ui_server import DEMO_EXAM, UIApp, make_server
 from test_exams import FakeClient
 import test_ui as fixtures
@@ -33,6 +36,37 @@ class RecordingExamClient(FakeClient):
              "source_pages": [1], "max_points": None},
         ]}
         super().__init__(content=answers, model=self.model, questions=questions)
+
+    def complete(self, messages, max_tokens):
+        system = messages[0]["content"]
+        if system == MARKDOWN_SUBQUESTION_SYSTEM:
+            self.calls.append((deepcopy(messages), max_tokens))
+            data = json.loads(messages[1]["content"])
+            lines = {line["line_number"]: line["text"] for line in data["lines"]}
+            questions = []
+            for problem in data["problems"]:
+                starts = [(number, re.match(r"^\(([a-z])\)", text).group(1))
+                          for number, text in lines.items()
+                          if problem["start_line"] <= number <= problem["end_line"]
+                          and re.match(r"^\(([a-z])\)", text)]
+                context = ([{"start_line": problem["start_line"], "end_line": starts[0][0] - 1}]
+                           if starts and starts[0][0] > problem["start_line"] else [])
+                for index, (start, label) in enumerate(starts or [(problem["start_line"], "")]):
+                    questions.append({"parent_id": problem["id"], "subproblem": label,
+                                      "start_line": start,
+                                      "end_line": starts[index + 1][0] - 1 if index + 1 < len(starts) else problem["end_line"],
+                                      "context_ranges": context,
+                                      "depends_on": ["a"] if label != "a" and "Use (a)" in lines[start] else []})
+            return Completion(json.dumps({"questions": questions, "warnings": []}), 123, 45, "stop")
+        if system == MARKDOWN_SUBQUESTION_SOLVER_SYSTEM:
+            self.calls.append((deepcopy(messages), max_tokens))
+            data = json.loads(messages[1]["content"])
+            answers = json.loads(self.content)["answers"]
+            answer = next(item for item in answers
+                          if (item["problem"], item["subproblem"]) == (data["problem"], data["subproblem"]))
+            return Completion(json.dumps({key: answer[key] for key in ("answer", "selected_option")}),
+                              123, 45, self.finish_reason)
+        return super().complete(messages, max_tokens)
 
 
 class ExamUIWorkflowTests(fixtures.UITestCase):
@@ -65,7 +99,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             self.assertEqual(status["max_active_jobs"], 4)
             self.assertEqual(status["rate_limit"]["requests_per_minute"], 10)
 
-    def test_whole_markdown_problem_calls_and_saved_manual_marks_never_enter_rerun(self):
+    def test_markdown_subquestion_calls_and_saved_manual_marks_never_enter_rerun(self):
         client = RecordingExamClient()
         identifier = self.run_exam(client)
         record = self.app.exam_run_detail(identifier)
@@ -76,8 +110,10 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             saved = self.app.manual_grade({"run_id": identifier, "revision": 0, "finalized": True, "items": items})
         self.assertEqual(saved["grading"]["summary"]["percent"], 100)
         rerun = self.app.exam_run_detail(self.run_exam(client))
-        self.assertEqual(len(client.calls), 5)
+        self.assertEqual(len(client.calls), 8)
         self.assertEqual(rerun["markdown_split"], record["markdown_split"])
+        self.assertEqual(rerun["subquestion_plan"], record["subquestion_plan"])
+        self.assertEqual(rerun["subquestion_preparation"]["source"], "cached")
         self.assertEqual(rerun["question_preparation"]["source"], "cached")
         self.assertEqual(rerun["question_preparation"]["api_calls"], 0)
         self.assertEqual(rerun["grading"]["revision"], 0)
@@ -90,15 +126,21 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 lines = json.loads(messages[1]["content"])["lines"]
                 self.assertEqual("".join(line["text"] for line in lines), DEMO_EXAM)
                 self.assertEqual(messages[0]["content"], MARKDOWN_SPLIT_SYSTEM)
+            elif messages[0]["content"] == MARKDOWN_SUBQUESTION_SYSTEM:
+                self.assertEqual(index, 1)
+                self.assertIsNone(budget)
+                continue
             else:
                 question = json.loads(messages[1]["content"])
-                self.assertIn(question["question_id"], ("md_1", "md_2"))
-                self.assertEqual(messages[0]["content"], MARKDOWN_PROBLEM_SYSTEM)
-                self.assertEqual(set(question), {"question_id", "problem", "problem_markdown", "shared_context"})
-                if question["question_id"] == "md_1":
-                    self.assertIn("(a) Find the net force", question["problem_markdown"])
-                    self.assertIn("(b) Find its kinetic energy", question["problem_markdown"])
-                    self.assertNotIn("## Problem 2", question["problem_markdown"])
+                self.assertIn(question["question_id"], ("md_1_q_1", "md_1_q_2", "md_2_q_1"))
+                self.assertEqual(messages[0]["content"], MARKDOWN_SUBQUESTION_SOLVER_SYSTEM)
+                self.assertEqual(set(question), {"question_id", "problem", "subproblem", "subquestion_markdown",
+                                                 "context", "shared_context", "previous_answers"})
+                if question["question_id"] == "md_1_q_1":
+                    self.assertIn("(a) Find the net force", question["subquestion_markdown"])
+                    self.assertNotIn("(b) Find its kinetic energy", question["subquestion_markdown"])
+                    self.assertNotIn("## Problem 2", question["subquestion_markdown"])
+                self.assertEqual(question["previous_answers"], [])
                 self.assertNotIn(DEMO_EXAM, messages[1]["content"])
             self.assertNotIn("SYNTHETIC-PRIVATE-MANUAL-FEEDBACK", json.dumps(messages))
             self.assertEqual(budget, 16384)
@@ -137,8 +179,9 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 client = RecordingExamClient()
                 with patch("eth_harness.__main__.make_client", return_value=client):
                     job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(budget=budget)))
-                self.assertEqual(len(client.calls), 3 if index == 0 else 2)
-                self.assertTrue(all(call[1] == budget for call in client.calls))
+                self.assertEqual(len(client.calls), 5 if index == 0 else 3)
+                self.assertTrue(all(request_budget == (None if messages[0]["content"] == MARKDOWN_SUBQUESTION_SYSTEM else budget)
+                                    for messages, request_budget in client.calls))
                 reopened = UIApp(self.root, exam_output=self.output)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["budget"], budget)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["status"], "ok")
@@ -159,12 +202,13 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         record = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(record["reasoning_effort"], "low")
         self.assertEqual(record["structuring_model"], structurer.model)
-        self.assertEqual(record["execution_mode"], "markdown_questions")
-        self.assertEqual(record["solver_concurrency"], 2)
-        self.assertEqual(len(client.calls), 2)
-        self.assertEqual(len(structurer.calls), 1)
+        self.assertEqual(record["execution_mode"], "markdown_subquestions")
+        self.assertEqual(record["solver_concurrency"], 3)
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(len(structurer.calls), 2)
         self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_SPLIT_SYSTEM)
-        self.assertTrue(all(messages[0]["content"] == MARKDOWN_PROBLEM_SYSTEM for messages, _ in client.calls))
+        self.assertEqual(structurer.calls[1][0][0]["content"], MARKDOWN_SUBQUESTION_SYSTEM)
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_SUBQUESTION_SOLVER_SYSTEM for messages, _ in client.calls))
         self.assertEqual(record["markdown_split"]["questions"][0]["markdown"],
                          "".join(DEMO_EXAM.splitlines(keepends=True)[2:6]))
         self.assertEqual([answer["id"] for answer in record["answers"]],
@@ -209,11 +253,13 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                          {"input_tokens": 0, "output_tokens": 0})
         self.assertEqual(record["question_preparation"]["raw_response"],
                          original["question_preparation"]["raw_response"])
-        self.assertEqual(len(second_solver.calls), 2)
-        self.assertEqual(record["api_calls"], 2)
+        self.assertEqual(record["subquestion_plan"], original["subquestion_plan"])
+        self.assertEqual(record["subquestion_preparation"]["source"], "cached")
+        self.assertEqual(len(second_solver.calls), 3)
+        self.assertEqual(record["api_calls"], 3)
         self.assertTrue(all(answer["answer"] == "Invented fresh answer from the second model."
                             for answer in record["answers"]))
-        self.assertTrue(all(messages[0]["content"] == MARKDOWN_PROBLEM_SYSTEM
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
                             for messages, _ in second_solver.calls))
 
     def test_invalid_markdown_boundaries_save_diagnostics_without_solver_calls(self):
@@ -238,11 +284,11 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertIn('"end_line": 1000', record["question_preparation"]["raw_response"])
         self.assertEqual(UIApp(self.root, exam_output=self.output).exam_run_detail(record["id"]), record)
 
-    def test_markdown_problem_retry_reuses_saved_split_after_source_is_removed(self):
+    def test_markdown_subquestion_retry_reuses_saved_split_after_source_is_removed(self):
         class PartiallyInvalidSolver(RecordingExamClient):
             def complete(self, messages, max_tokens):
-                if (messages[0]["content"] == MARKDOWN_PROBLEM_SYSTEM
-                        and json.loads(messages[1]["content"])["question_id"] == "md_1"):
+                if (messages[0]["content"] == MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
+                        and json.loads(messages[1]["content"])["question_id"] == "md_1_q_1"):
                     self.calls.append((deepcopy(messages), max_tokens))
                     return Completion("Invented invalid answer format.", 10, 5, "stop")
                 return super().complete(messages, max_tokens)
@@ -259,16 +305,18 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 patch("eth_harness.markdown_splitter.split_markdown",
                       side_effect=AssertionError("Retry must reuse the saved split")):
             job = self.finish(self.app, self.app.retry_exam_run({"run_id": parent["id"],
-                                                               "question_id": "md_1"}))
+                                                               "question_id": "md_1_q_1"}))
         child = self.app.exam_run_detail(job["run_id"])
         make.assert_called_once_with(self.root, "solver", model=parent["model"])
         self.assertEqual(len(retry_solver.calls), 1)
         retry_input = json.loads(retry_solver.calls[0][0][1]["content"])
-        self.assertEqual(retry_input["question_id"], "md_1")
-        self.assertEqual(retry_input["problem_markdown"], parent["markdown_split"]["questions"][0]["markdown"])
+        self.assertEqual(retry_input["question_id"], "md_1_q_1")
+        self.assertEqual(retry_input["subquestion_markdown"], parent["subquestion_plan"]["questions"][0]["markdown"])
         self.assertEqual(child["markdown_split"], parent["markdown_split"])
         self.assertEqual(child["question_preparation"], parent["question_preparation"])
+        self.assertEqual(child["subquestion_plan"], parent["subquestion_plan"])
         self.assertEqual(child["markdown_results"][1], parent["markdown_results"][1])
+        self.assertEqual(child["markdown_results"][2], parent["markdown_results"][2])
         self.assertEqual(child["status"], "ok")
         self.assertEqual(self.app.exam_run_detail(parent["id"]), parent)
 

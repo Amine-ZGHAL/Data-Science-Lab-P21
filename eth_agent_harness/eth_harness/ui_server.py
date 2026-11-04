@@ -514,12 +514,12 @@ class UIApp:
                         else "Preparing a reusable Markdown question split")
             options = {"reasoning_effort": effort} if effort is not None else {}
             client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None, **options), job_id)
-            # Construct a structuring client only when no reusable split exists.
+            # Construct a structuring client only when split or dependency planning is needed.
             def preparation_factory():
                 return self._limited_client(make_client(self.root, "structuring"), job_id)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
-                                           per_question=True, markdown_groups=True,
+                                           per_question=True, markdown_groups=True, markdown_subquestions=True,
                                            preparation_factory=preparation_factory)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)

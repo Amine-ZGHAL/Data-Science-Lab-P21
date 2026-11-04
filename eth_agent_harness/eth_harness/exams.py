@@ -331,13 +331,16 @@ def _validate_record(record, run_id: str) -> None:
     if "parent_id" in record or "retried_part" in record:
         parent, part = record.get("parent_id"), record.get("retried_part")
         field = {"per_question": "question_id", "markdown_questions": "question_id",
+                 "markdown_subquestions": "question_id",
                  "page_batches": "batch_id"}.get(record.get("execution_mode"))
         if (not isinstance(parent, str) or RUN_ID.fullmatch(parent) is None or parent == run_id
                 or field is None or not isinstance(part, dict) or set(part) != {field}
                 or not isinstance(part[field], str) or not part[field]):
             raise HarnessError("Invalid saved solver retry metadata.")
         try:
-            if record.get("execution_mode") == "markdown_questions":
+            if record.get("execution_mode") == "markdown_subquestions":
+                identifiers = [question["id"] for question in (record.get("subquestion_plan") or {}).get("questions", [])]
+            elif record.get("execution_mode") == "markdown_questions":
                 identifiers = [question["id"] for question in (record.get("markdown_split") or {}).get("questions", [])]
             elif field == "question_id":
                 identifiers = [question["question_id"] for question in
@@ -398,6 +401,9 @@ def _validate_record(record, run_id: str) -> None:
     elif record.get("execution_mode") == "markdown_questions":
         from .markdown_runs import validate_markdown_run
         validate_markdown_run(record)
+    elif record.get("execution_mode") == "markdown_subquestions":
+        from .markdown_subquestion_runs import validate_subquestion_run
+        validate_subquestion_run(record)
     elif "execution_mode" in record:
         _validate_question_execution(record)
     elif any(key in record for key in ("solver_questions", "question_results", "question_preparation")):
@@ -495,7 +501,7 @@ class ExamStore:
         path = self._record_path(record["id"])
         try:
             stored = dict(record)
-            if stored.get("execution_mode") in {"page_batches", "markdown_questions"}:
+            if stored.get("execution_mode") in {"page_batches", "markdown_questions", "markdown_subquestions"}:
                 # Whole questions own pixels once; answer-level maps are rebuilt on read.
                 stored.pop("question_images", None)
             raw = (json.dumps(stored, ensure_ascii=False, allow_nan=False, indent=2)
@@ -692,6 +698,9 @@ class ExamStore:
         elif record.get("execution_mode") == "markdown_questions":
             from .markdown_runs import hydrate_markdown_run
             hydrate_markdown_run(record)
+        elif record.get("execution_mode") == "markdown_subquestions":
+            from .markdown_subquestion_runs import hydrate_subquestion_run
+            hydrate_subquestion_run(record)
         return record
 
     def retryable_run(self, run_id: str, *, question_id=None, batch_id=None) -> dict:
@@ -700,7 +709,20 @@ class ExamStore:
             raise HarnessError("Select exactly one failed question or PDF page group to retry.")
         record = self.run(run_id)
         mode = record.get("execution_mode")
-        if mode == "markdown_questions" and question_id is not None:
+        if mode == "markdown_subquestions" and question_id is not None:
+            if record.get("markdown_preflight_error"):
+                raise HarnessError("Adjust this question's diagrams and start a new run before retrying it.")
+            inventory = record.get("subquestion_plan")
+            if inventory is None:
+                raise HarnessError("Subquestion planning failed before questions were saved. Start a new run before retrying individual subquestions.")
+            if not _answer_id(question_id) or question_id not in {item["id"] for item in inventory["questions"]}:
+                raise HarnessError("Select a saved Markdown subquestion from this run.")
+            selected = next((item for item in record["markdown_results"] if item["question_id"] == question_id), None)
+            target = next(item for item in inventory["questions"] if item["id"] == question_id)
+            statuses = {item["question_id"]: item["status"] for item in record["markdown_results"]}
+            if any(statuses.get(dependency) != "ok" for dependency in target["depends_on"]):
+                raise HarnessError("Retry the failed prerequisite subquestion first; its dependent parts will then be retried too.")
+        elif mode == "markdown_questions" and question_id is not None:
             if record.get("markdown_preflight_error"):
                 raise HarnessError("Adjust this question's diagrams and start a new run before retrying it.")
             inventory = record.get("markdown_split")
@@ -743,11 +765,17 @@ class ExamStore:
                       grading={"revision": 0, "finalized": False, "items": [], "summary": _summary([], False)},
                       grade_history=[])
         reset_ids = ({answer["id"] for item in parent["markdown_results"] if item["question_id"] == question_id for answer in item["answers"]}
-                     if parent.get("execution_mode") == "markdown_questions" else
+                     if parent.get("execution_mode") in {"markdown_questions", "markdown_subquestions"} else
                      {question_id} if question_id is not None else
                      {answer["id"] for item in parent["batch_results"] if item["batch_id"] == batch_id for answer in item["answers"]})
+        if parent.get("execution_mode") == "markdown_subquestions":
+            from .markdown_subquestion_runs import retry_affected_ids
+            reset_ids = retry_affected_ids(parent, question_id)
         self._reset_retry_grades(record, previous_items=parent["grading"]["items"], reset_ids=reset_ids)
         self._write(record)
+        if parent.get("execution_mode") == "markdown_subquestions":
+            from .markdown_subquestion_runs import retry_subquestion
+            return retry_subquestion(self, record, client, question_id=question_id, progress=progress)
         if parent.get("execution_mode") == "markdown_questions":
             from .markdown_runs import retry_markdown_question
             return retry_markdown_question(self, record, client, question_id=question_id, progress=progress)
@@ -799,7 +827,7 @@ class ExamStore:
         # Every model then reuses that source version's same question boundaries.
         for previous in reversed(self._history()):
             preparation = previous.get("question_preparation")
-            if (previous.get("execution_mode") == "markdown_questions"
+            if (previous.get("execution_mode") in {"markdown_questions", "markdown_subquestions"}
                     and previous["exam_sha256"] == source_sha256
                     and previous.get("markdown_split") is not None
                     and isinstance(preparation, dict)
@@ -815,8 +843,12 @@ class ExamStore:
 
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
                  *, per_question: bool = False, markdown_groups: bool = False,
+                 markdown_subquestions: bool = False,
                  preparation_client=None, preparation_factory=None) -> str:
-        if type(per_question) is not bool or type(markdown_groups) is not bool or (markdown_groups and not per_question):
+        if (type(per_question) is not bool or type(markdown_groups) is not bool
+                or type(markdown_subquestions) is not bool
+                or (markdown_groups and not per_question)
+                or (markdown_subquestions and not (per_question and markdown_groups))):
             raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional output-token budget must be an integer of at least 512.")
@@ -842,6 +874,12 @@ class ExamStore:
             record["structured_questions"] = exam["structured_questions"]
             record["structured_bundle"] = exam["structured_bundle"]
         if markdown_groups and record.get("structured_questions") is None:
+            if markdown_subquestions:
+                from .markdown_subquestion_runs import run_subquestions
+                return run_subquestions(self, record, client, preparation_client,
+                                        image_inventory=exam["image_inventory"], progress=progress,
+                                        preparation_factory=preparation_factory,
+                                        saved_preparation_factory=lambda: self.saved_markdown_preparation(record["exam_sha256"]))
             from .markdown_runs import run_markdown
             return run_markdown(self, record, client, preparation_client,
                                 image_inventory=exam["image_inventory"], progress=progress,

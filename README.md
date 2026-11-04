@@ -68,14 +68,20 @@ assessments and their retries keep their original grading materials.
 
 Open [127.0.0.1:8765](http://127.0.0.1:8765/), select an exam, choose a model, and
 run the baseline. Structured exams use the existing question inventory. For raw
-Markdown, `SWISSAI_STRUCTURING_MODEL` identifies whole numbered problem boundaries
-once per source version, keeping all subparts together. Later runs reuse the saved
-split across solver models; changing the Markdown triggers a new split. The cache
-survives restarts and deletion of the original run, and compatible older saved
-runs seed it without a model call. Each run requests fresh solver answers.
-Exact source chunks and shared context are saved before up to four problem requests run concurrently. Each
-solver receives its whole problem, shared context and linked diagram images;
-answers and grades remain separate by subpart. Requests share the 10/minute queue.
+Markdown, `SWISSAI_STRUCTURING_MODEL` first identifies whole numbered problems,
+then plans individual subquestions, selected givens and dependencies. Both steps
+are cached by source version and plan format for reuse across solver models;
+changing the Markdown triggers new preparation. Compatible older whole-problem
+splits can be reused before the new subquestion planning step. Each run requests
+fresh solver answers. Up to four independent subquestions run concurrently.
+Dependent parts wait and receive the required earlier solver answers, including
+transitive prerequisites. A failed prerequisite blocks its dependent parts
+without sending solver requests for them. Each request contains only its target,
+relevant givens/context, problem diagrams and required earlier answers; official
+solutions, rubrics and grades stay out of solver inputs. Requests share the
+10/minute queue. **Markdown subquestion responses** shows saved targets,
+dependencies, supplied earlier answers and preparation responses. Historical
+whole-problem runs remain readable and keep their original retry behavior.
 The boundary split preserves printed points and choices as source text. The shared
 grading preparation reads those points and any printed allocations in official
 solution materials; supplied rubrics and matched structured points are preserved.
@@ -104,9 +110,12 @@ Extracted exam text, structured JSON and grading materials also have no local
 text-length or file-size cap.
 Grading streams responses and closes each request as soon as its complete JSON
 result passes validation. Solver requests keep their existing response format.
-Use **Retry this question**, **Retry this problem**, **Retry this page group**, or **Retry this grade**
+Use **Retry this subquestion**, **Retry this question**, **Retry this problem**, **Retry this page group**, or **Retry this grade**
 beside a failed result to repeat only that part. Retries reuse the original model
 and saved inputs, preserve other results, and create a new history entry.
+For a Markdown subquestion, the retry also reruns its dependent descendants with
+fresh prerequisite answers; independent answers are preserved. For a blocked
+part, retry its failed prerequisite. Saved plans are reused without preparation.
 In **Model history**, delete one run or select several and choose **Delete selected**.
 Confirmation removes their saved answers and grades; source exams stay untouched.
 New grading failures show safe cause details for each vote, such as an API error,

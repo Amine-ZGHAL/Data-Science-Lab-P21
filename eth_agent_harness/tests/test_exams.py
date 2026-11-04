@@ -13,6 +13,8 @@ from eth_harness.client import ClientError, Completion, EmptyAnswerError
 from eth_harness.exams import ExamStore, EXAM_BASELINE_SYSTEM, parse_exam_answers
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM
+from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
 from eth_harness.storage import HarnessError
 
 
@@ -69,9 +71,42 @@ class FakeClient:
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
             return Completion(json.dumps({"answers": matching}), 123, 45, self.finish_reason)
+        if system == MARKDOWN_SUBQUESTION_SYSTEM:
+            payload = json.loads(messages[1]["content"])
+
+            def label(value):
+                return re.sub(r"[^a-z0-9]", "", re.sub(r"^(?:problem|question|exercise)\s*", "", value.strip(), flags=re.I).lower())
+
+            targets = []
+            for parent in payload["problems"]:
+                matching = [question for question in self.questions["questions"]
+                            if label(question["problem"]) == label(parent["problem"])]
+                matching = matching or [{"subproblem": "", "question": ""}]
+                lines = [line for line in payload["lines"]
+                         if parent["start_line"] <= line["line_number"] <= parent["end_line"]]
+                starts = []
+                for index, question in enumerate(matching):
+                    part = question["subproblem"]
+                    pattern = (r"^\s*(?:\(\s*" + re.escape(part) + r"\s*\)|"
+                               + re.escape(parent["problem"]) + re.escape(part) + r"\s*[:.)]|"
+                               + re.escape(part) + r"\s*[.)])") if part else None
+                    candidates = [line["line_number"] for line in lines
+                                  if (pattern is not None and re.match(pattern, line["text"], re.I))
+                                  or (question["question"] and question["question"] in line["text"])]
+                    start = candidates[0] if candidates else parent["start_line"] + index
+                    starts.append((part, start))
+                starts.sort(key=lambda item: item[1])
+                for index, (part, start) in enumerate(starts):
+                    targets.append({"parent_id": parent["id"], "subproblem": part,
+                                    "start_line": start,
+                                    "end_line": starts[index + 1][1] - 1 if index + 1 < len(starts) else parent["end_line"],
+                                    "context_ranges": ([{"start_line": parent["start_line"], "end_line": start - 1}]
+                                                       if start > parent["start_line"] else []),
+                                    "depends_on": []})
+            return Completion(json.dumps({"questions": targets, "warnings": []}), 123, 45, "stop")
         if system.startswith("Structure an exam transcription; do not solve or grade it."):
             return Completion(json.dumps(self.questions), 123, 45, "stop")
-        if system.startswith("Solve only the supplied question or subproblem."):
+        if system.startswith("Solve only the supplied question or subproblem.") or system == MARKDOWN_SUBQUESTION_SOLVER_SYSTEM:
             question = json.loads(messages[1]["content"])
             try:
                 answers = json.loads(self.content)["answers"]
