@@ -1,0 +1,274 @@
+"use strict";
+
+(() => {
+  const TERMINAL = new Set(["complete", "partial", "failed", "interrupted"]);
+  const labels = {queued: "Queued", starting_solver: "Starting solver", solving: "Solving", queued_grading: "Waiting for grading", starting_grader: "Starting grader", grading: "Grading", running: "Running", complete: "Complete", partial: "Incomplete", failed: "Failed", interrupted: "Interrupted"};
+  const finite = (value) => typeof value === "number" && Number.isFinite(value);
+  const number = (value, digits = 1) => finite(value) ? value.toLocaleString(undefined, {maximumFractionDigits: digits}) : "—";
+  const label = (value) => labels[value] || "Waiting";
+  const shortModel = (model) => String(model || "Unknown model").split("/").at(-1);
+  function runURL(item) {
+    return item.run_id && item.exam_id ? `/#${new URLSearchParams({exam: item.exam_id, run: item.run_id})}` : null;
+  }
+  function completeScore(item) {
+    const score = item.score;
+    return score?.status === "complete" && finite(score.percent) && finite(score.points) && finite(score.max_points) && score.max_points > 0;
+  }
+  function retrySummary(item) {
+    const counts = (phase) => Object.entries(item?.[`${phase}_attempt_counts`] || {})
+      .filter(([, attempts]) => Number.isInteger(attempts) && attempts > 1)
+      .map(([question_id, attempts]) => ({question_id, attempts, retries: attempts - 1}));
+    const solver = counts("solver"), grading = counts("grading");
+    return {solver, grading, solverTotal: solver.reduce((sum, item) => sum + item.retries, 0), gradingTotal: grading.reduce((sum, item) => sum + item.retries, 0)};
+  }
+  function itemLabel(item) {
+    if (item?.retry_phase && !TERMINAL.has(item.status)) {
+      const phase = item.retry_phase === "solver" ? "solver" : "grading";
+      return ["queued", "queued_grading"].includes(item.status) ? `Waiting to retry ${phase}` : `Retrying ${phase}`;
+    }
+    return label(item?.status);
+  }
+  function sumKnown(values) {
+    const known = values.filter(finite);
+    return {value: known.length ? known.reduce((total, value) => total + value, 0) : null, partial: known.length !== values.length};
+  }
+  function modelSummary(batch, model) {
+    const items = (batch.items || []).filter((item) => item.model === model);
+    const complete = items.filter(completeScore);
+    const metrics = items.flatMap((item) => [item.solver, item.grading]).filter(Boolean);
+    const samePolicy = new Set(complete.map((item) => item.score.policy)).size === 1;
+    const points = complete.reduce((total, item) => total + item.score.points, 0);
+    const maximum = complete.reduce((total, item) => total + item.score.max_points, 0);
+    return {
+      total: (batch.exams || []).length, completed: complete.length,
+      mean: complete.length ? complete.reduce((total, item) => total + item.score.percent, 0) / complete.length : null,
+      weighted: complete.length && samePolicy && complete[0].score.policy === "provided_points" ? points / maximum * 100 : null,
+      points, maximum,
+      solverFailed: items.reduce((total, item) => total + (item.solver?.failed_count || 0), 0),
+      blocked: items.reduce((total, item) => total + (item.solver?.blocked_count || 0), 0),
+      graderFailed: items.reduce((total, item) => total + (item.grading?.failed_count || 0), 0),
+      failedRuns: items.filter((item) => ["failed", "interrupted"].includes(item.status)).length,
+      solverRetries: items.reduce((total, item) => total + retrySummary(item).solverTotal, 0),
+      gradingRetries: items.reduce((total, item) => total + retrySummary(item).gradingTotal, 0),
+      input: sumKnown(metrics.map((metric) => metric.usage?.input_tokens)),
+      output: sumKnown(metrics.map((metric) => metric.usage?.output_tokens)),
+      solverSeconds: sumKnown(items.filter((item) => item.solver).map((item) => item.solver.latency_seconds)),
+      gradingSeconds: sumKnown(items.filter((item) => item.grading).map((item) => item.grading.latency_seconds)),
+      calls: sumKnown(metrics.map((metric) => metric.api_calls)),
+    };
+  }
+  function scoreText(item) {
+    const score = item?.score;
+    if (completeScore(item || {})) return {main: `${number(score.percent)}%`, detail: `${number(score.points)} / ${number(score.max_points)} · provisional`, complete: true};
+    if (score?.points_are_subtotal && finite(score.points)) return {main: "Incomplete", detail: `${number(score.points)} / ${number(score.max_points)} subtotal`, complete: false};
+    if (score?.status === "unavailable") return {main: "Score unavailable", detail: "Point allocations conflict", complete: false};
+    return {main: itemLabel(item), detail: score ? `${score.graded_count || 0} / ${score.total || 0} parts scored` : "No exam score yet", complete: false};
+  }
+  function duration(seconds) {
+    if (!finite(seconds)) return "—";
+    if (seconds >= 3600) return `${number(seconds / 3600)} h`;
+    if (seconds >= 60) return `${number(seconds / 60)} min`;
+    return `${number(seconds)} s`;
+  }
+  function knownText(metric, format = number) {
+    return `${format(metric.value)}${metric.partial && metric.value !== null ? " (partial)" : ""}`;
+  }
+  function comparisonWarnings(batch) {
+    const warnings = [];
+    (batch.exams || []).forEach((exam) => {
+      const runs = (batch.items || []).filter((item) => item.exam_id === exam.exam_id);
+      const versions = new Set(runs.map((item) => item.exam_sha256).filter(Boolean));
+      if (versions.size > 1) warnings.push(`${exam.label || exam.exam_id}: the source changed between model runs, so these results use different exam versions.`);
+      const scores = runs.filter((item) => item.score).map((item) => item.score);
+      const first = scores[0];
+      const differs = scores.some((score) => score.policy !== first.policy || score.total !== first.total ||
+        (finite(score.max_points) && finite(first.max_points) && Math.abs(score.max_points - first.max_points) > Math.max(1, score.max_points, first.max_points) * 1e-9));
+      if (differs) warnings.push(`${exam.label || exam.exam_id}: models have different point allocations or question inventories, so their scores are not directly comparable.`);
+    });
+    return warnings;
+  }
+  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, itemLabel};
+  if (typeof module !== "undefined" && module.exports) { module.exports = helpers; return; }
+
+  const $ = (id) => document.getElementById(id);
+  const token = document.querySelector('meta[name="ui-token"]').content;
+  let selected = new URLSearchParams(window.location.hash.slice(1)).get("batch") || "";
+  let timer, loading = false, version = 0;
+  function node(tag, text, className) {
+    const result = document.createElement(tag);
+    if (text !== undefined) result.textContent = String(text);
+    if (className) result.className = className;
+    return result;
+  }
+  function appendText(parent, tag, text, className) { const child = node(tag, text, className); parent.append(child); return child; }
+  function runLink(item, text = "Open run ↗") {
+    const href = runURL(item);
+    if (!href) return null;
+    const link = node("a", text); link.href = href; return link;
+  }
+  async function api(path) {
+    let response;
+    try { response = await fetch(path, {headers: {"X-UI-Token": token}, credentials: "same-origin", cache: "no-store"}); }
+    catch (_) { throw new Error("Cannot reach the local server. Refresh when it is running again."); }
+    let data;
+    try { data = await response.json(); } catch (_) { throw new Error("The local server returned an unreadable response."); }
+    if (!response.ok) throw new Error(data.error || "The batch results could not be loaded.");
+    return data;
+  }
+  function renderMatrix(batch) {
+    const table = $("batch-matrix"); table.replaceChildren();
+    appendText(table, "caption", "Provisional exam scores by model");
+    const head = node("thead"), header = node("tr");
+    appendText(header, "th", "Exam").scope = "col";
+    (batch.models || []).forEach((model) => { const th = appendText(header, "th", shortModel(model)); th.scope = "col"; th.title = model; });
+    head.append(header); table.append(head);
+    const body = node("tbody");
+    (batch.exams || []).forEach((exam) => {
+      const row = node("tr"); appendText(row, "th", exam.label || exam.exam_id).scope = "row";
+      (batch.models || []).forEach((model) => {
+        const item = (batch.items || []).find((entry) => entry.exam_id === exam.exam_id && entry.model === model);
+        const cell = node("td"), display = scoreText(item);
+        appendText(cell, "strong", display.main, display.complete ? "" : "batch-pending");
+        appendText(cell, "small", display.detail);
+        if (item?.score?.policy === "equal_weight") appendText(cell, "small", "Equal weight per question");
+        if (item?.score && item.score.status !== "complete") appendText(cell, "small", `${item.score.graded_count || 0} / ${item.score.total || 0} parts scored`);
+        if (item) {
+          const retries = retrySummary(item);
+          if (retries.solverTotal || retries.gradingTotal) appendText(cell, "small", `Retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading`);
+          if (item.retry_phase && !TERMINAL.has(item.status) && display.main !== itemLabel(item)) appendText(cell, "small", itemLabel(item));
+        }
+        if (item) { const link = runLink(item); if (link) cell.append(link); }
+        row.append(cell);
+      });
+      body.append(row);
+    });
+    table.append(body);
+    const foot = node("tfoot"), row = node("tr"); appendText(row, "th", "Mean of completed exams").scope = "row";
+    (batch.models || []).forEach((model) => {
+      const summary = modelSummary(batch, model), cell = node("td");
+      appendText(cell, "strong", finite(summary.mean) ? `${number(summary.mean)}%` : "—");
+      appendText(cell, "small", `${summary.completed} / ${summary.total} complete scores`); row.append(cell);
+    });
+    foot.append(row); table.append(foot);
+  }
+  function renderModels(batch) {
+    const table = $("batch-models"); table.replaceChildren(); appendText(table, "caption", "Model coverage, failures and usage");
+    const head = node("thead"), header = node("tr");
+    ["Model", "Score coverage", "Failed parts", "Question retries", "Input / output tokens", "Solver elapsed / grading request time", "API calls"].forEach((text) => { appendText(header, "th", text).scope = "col"; });
+    head.append(header); table.append(head);
+    const body = node("tbody");
+    (batch.models || []).forEach((model) => {
+      const summary = modelSummary(batch, model), row = node("tr"), name = appendText(row, "th", shortModel(model)); name.scope = "row"; name.title = model;
+      const coverage = appendText(row, "td", `${summary.completed} / ${summary.total} complete`);
+      if (finite(summary.weighted)) appendText(coverage, "small", `${number(summary.weighted)}% pooled points (${number(summary.points)} / ${number(summary.maximum)})`);
+      if (summary.failedRuns) appendText(coverage, "small", `${summary.failedRuns} failed or interrupted runs`);
+      const failed = appendText(row, "td", `${summary.solverFailed} solver · ${summary.graderFailed} grading`);
+      if (summary.blocked) appendText(failed, "small", `${summary.blocked} blocked by earlier failures`);
+      appendText(row, "td", `${summary.solverRetries} solver · ${summary.gradingRetries} grading`);
+      appendText(row, "td", `${knownText(summary.input, (value) => number(value, 0))} / ${knownText(summary.output, (value) => number(value, 0))}`);
+      appendText(row, "td", `${knownText(summary.solverSeconds, duration)} / ${knownText(summary.gradingSeconds, duration)}`);
+      appendText(row, "td", knownText(summary.calls, (value) => number(value, 0))); body.append(row);
+    });
+    table.append(body);
+  }
+  function renderRuns(batch) {
+    $("batch-runs").replaceChildren();
+    (batch.items || []).forEach((item) => {
+      const exam = (batch.exams || []).find((entry) => entry.exam_id === item.exam_id);
+      const card = node("article", undefined, "batch-run"), heading = node("div", undefined, "batch-run-heading");
+      appendText(heading, "h4", `${exam?.label || item.exam_id} · ${shortModel(item.model)}`);
+      const link = runLink(item); if (link) heading.append(link); card.append(heading);
+      const status = node("p", undefined, "field-hint"); appendText(status, "span", itemLabel(item), "tag");
+      const solver = item.solver, grading = item.grading;
+      appendText(status, "span", solver ? `Solver: ${solver.completed_count || 0} / ${solver.question_count || 0} parts completed · ${solver.failed_count || 0} failed${solver.blocked_count ? ` · ${solver.blocked_count} blocked` : ""}` : "Solver waiting");
+      card.append(status);
+      if (item.retry_phase && item.retry_question_id && !TERMINAL.has(item.status)) appendText(card, "p", `Retry target: ${item.retry_question_id}`, "field-hint");
+      const retries = retrySummary(item);
+      if (retries.solverTotal || retries.gradingTotal) {
+        appendText(card, "p", `Question retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading. At most two retries after the initial attempt for each failed part.`, "field-hint");
+        const history = node("details", undefined, "batch-attempts"); appendText(history, "summary", "Attempt history");
+        ["solver", "grading"].forEach((phase) => {
+          retries[phase].forEach((retry) => appendText(history, "p", `${phase === "solver" ? "Solver" : "Grading"} ${retry.question_id}: ${retry.retries} ${retry.retries === 1 ? "retry" : "retries"} (${retry.attempts} attempts)`, "field-hint"));
+        });
+        const seen = new Set();
+        (item.attempts?.solver || []).forEach((attempt) => {
+          if (!attempt.run_id || seen.has(attempt.run_id)) return;
+          seen.add(attempt.run_id);
+          const text = attempt.question_id ? `Solver retry · ${attempt.question_id} ↗` : "Initial solver run ↗";
+          const link = runLink({...item, run_id: attempt.run_id}, text); if (link) history.append(link);
+        });
+        (item.attempts?.grading || []).forEach((attempt) => {
+          if (attempt.assessment_id) appendText(history, "p", `${attempt.question_id ? `Grading retry · ${attempt.question_id}` : "Initial grading"} · ${attempt.status || "saved"} · ${attempt.assessment_id}`, "field-hint");
+        });
+        card.append(history);
+      }
+      if (grading) appendText(card, "p", `Grading: ${grading.completed_count || 0} / ${grading.total || 0} parts completed · ${grading.failed_count || 0} failed · ${grading.model || batch.grader_model}`, "field-hint");
+      if (grading && finite(grading.reference_count)) {
+        appendText(card, "p", `${grading.reference_count} answers with supplied reference solutions · ${grading.rubric_count || 0} with grading criteria (may be generated from printed points).`, "field-hint");
+        if (grading.reference_count === 0) appendText(card, "p", "No official reference solutions were used; automatic judgement is provisional.", "field-hint");
+      }
+      const modes = grading?.modes;
+      if (modes && (Array.isArray(modes) ? modes.includes("reference_free") : modes.reference_free > 0)) appendText(card, "p", "Some answers were graded using a generated reference because no matching official solution or rubric was available.", "field-hint");
+      if (item.human_score?.finalized) appendText(card, "p", `Finalized score: ${number(item.human_score.percent)}% · ${number(item.human_score.points)} / ${number(item.human_score.max_points)}. The comparison above retains the automatic grade.`, "field-hint");
+      if (item.error) appendText(card, "p", item.error, "field-hint batch-run-error");
+      (item.score?.warnings || []).forEach((warning) => appendText(card, "p", warning, "field-hint"));
+      $("batch-runs").append(card);
+    });
+  }
+  function render(batch) {
+    $("batch-detail").hidden = false; $("batch-name").textContent = batch.name || "Exam comparison";
+    $("batch-status").textContent = label(batch.status);
+    $("batch-method").textContent = `Baseline · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
+    $("batch-retry-policy").textContent = (batch.items || []).some((item) => item.solver_attempt_counts || item.grading_attempt_counts)
+      ? "Failed solver questions and grading answers get up to two retries after the initial attempt. Valid incorrect answers are kept. Scores use the latest saved attempt; prior attempts stay in history."
+      : "No automatic retry metadata was saved for this experiment.";
+    const summary = batch.summary || {}, progress = $("batch-progress"); progress.replaceChildren();
+    [[summary.completed || 0, "complete"], [summary.active || 0, "active"], [summary.pending || 0, "queued"], [summary.partial || 0, "incomplete"], [(summary.failed || 0) + (summary.interrupted || 0), "failed / interrupted"]].forEach(([count, text]) => appendText(progress, "span", `${count} ${text}`));
+    const warning = $("batch-warning"), warnings = comparisonWarnings(batch);
+    if (batch.status === "interrupted") warnings.unshift("This experiment was interrupted. Saved results remain available; unfinished requests are not counted as successful scores.");
+    warning.hidden = !warnings.length; warning.textContent = warnings.join(" ");
+    renderMatrix(batch); renderModels(batch); renderRuns(batch);
+    const updated = new Date(batch.updated_at);
+    $("batch-updated").textContent = `Updated ${Number.isNaN(updated.valueOf()) ? "locally" : updated.toLocaleString()}${TERMINAL.has(batch.status) ? "" : " · refreshes automatically"}`;
+  }
+  async function refresh() {
+    if (loading) return;
+    loading = true; clearTimeout(timer); $("batch-refresh").disabled = true;
+    const current = ++version;
+    let repeat = false;
+    try {
+      const data = await api("/api/exam-batches"), batches = data.batches || [];
+      if (current !== version) return;
+      $("batch-empty").hidden = batches.length > 0; $("batch-picker").hidden = !batches.length;
+      $("batch-detail").hidden = !batches.length;
+      if (batches.length) {
+        if (!batches.some((batch) => batch.id === selected)) selected = batches[0].id;
+        $("batch-select").replaceChildren();
+        batches.forEach((batch) => { const option = node("option", `${batch.name || "Exam comparison"} · ${label(batch.status)}`); option.value = batch.id; $("batch-select").append(option); });
+        $("batch-select").value = selected;
+        const requested = selected, batch = await api(`/api/exam-batches/${encodeURIComponent(requested)}`);
+        if (current !== version || requested !== selected) return;
+        render(batch); repeat = !TERMINAL.has(batch.status);
+      }
+      $("batch-error").hidden = true; $("batch-error").textContent = "";
+    } catch (error) {
+      if (current === version) { $("batch-error").textContent = error.message; $("batch-error").hidden = false; repeat = true; }
+    } finally {
+      if (current === version) {
+        loading = false; $("batch-refresh").disabled = false;
+        if (repeat) timer = setTimeout(refresh, 5000);
+      }
+    }
+  }
+  $("batch-refresh").addEventListener("click", refresh);
+  $("batch-select").addEventListener("change", () => {
+    selected = $("batch-select").value;
+    window.history.replaceState(null, "", `/batch-results#${new URLSearchParams({batch: selected})}`);
+    version += 1; loading = false; refresh();
+  });
+  window.addEventListener("hashchange", () => {
+    selected = new URLSearchParams(window.location.hash.slice(1)).get("batch") || "";
+    version += 1; loading = false; refresh();
+  });
+  refresh();
+})();

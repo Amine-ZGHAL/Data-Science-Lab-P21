@@ -35,6 +35,9 @@ from .storage import (HarnessError, confined, load_answers, load_questions, loca
 
 MAX_ACTIVE_JOBS = 4
 WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
+             "/batch-results": ("batch-results.html", "text/html; charset=utf-8"),
+             "/batch-results.js": ("batch-results.js", "text/javascript; charset=utf-8"),
+             "/batch-results.css": ("batch-results.css", "text/css; charset=utf-8"),
              "/app.js": ("app.js", "text/javascript; charset=utf-8"),
              "/style.css": ("style.css", "text/css; charset=utf-8")}
 
@@ -104,6 +107,16 @@ class UIApp:
             self.exam_store = ExamStore(self.root, output_dir=exam_output)
         self.assessment_store = AssessmentStore(self.exam_store.root)
         self.run_solution_store = RunSolutionStore(self.exam_store.root)
+        self._batch_manager = None
+
+    @property
+    def batch_manager(self):
+        # Lazy setup keeps ordinary UI startup and synthetic workflows offline.
+        from .exam_batches import BatchManager
+        with self._lock:
+            if self._batch_manager is None:
+                self._batch_manager = BatchManager(self)
+            return self._batch_manager
 
     def _stage(self, job_id, stage):
         with self._lock:
@@ -154,6 +167,8 @@ class UIApp:
                 final = {"status": "done", "stage": "Complete", "run_id": result["run_id"] if isinstance(result, dict) else result}
                 if isinstance(result, dict) and "exam_id" in result:
                     final["exam_id"] = result["exam_id"]
+                if isinstance(result, dict) and "assessment_id" in result:
+                    final["assessment_id"] = result["assessment_id"]
             except (HarnessError, ClientError) as exc:
                 final = {"status": "failed", "stage": "Stopped", "run_id": None, "error": str(exc)}
             except Exception:
@@ -424,11 +439,11 @@ class UIApp:
             if prepared["marking"] is not None:
                 metadata["printed_marking"] = prepared["marking"]
             pipeline = MajorityGradingPipeline(client, budget=budget)
-            self.assessment_store.assess(run, grading_materials, pipeline,
+            assessment = self.assessment_store.assess(run, grading_materials, pipeline,
                                         progress=lambda stage: self._stage(job_id, stage),
                                         cases=grading_cases, inventory=inventory,
                                         kind="test" if is_test else "grading", **metadata)
-            return run["id"]
+            return {"run_id": run["id"], "assessment_id": assessment["id"]}
 
         return self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"], model=model.strip() or None)
 
@@ -452,9 +467,9 @@ class UIApp:
             client = self._limited_client(make_client(self.root, "grader", model=parent["model"]), job_id)
             pipeline_class = MajorityGradingPipeline if parent["prompt_version"] == MAJORITY_PROMPT_VERSION else GradingPipeline
             pipeline = pipeline_class(client)
-            self.assessment_store.retry(parent["id"], pipeline,
+            assessment = self.assessment_store.retry(parent["id"], pipeline,
                                        progress=lambda stage: self._stage(job_id, stage), **options)
-            return parent["run_id"]
+            return {"run_id": parent["run_id"], "assessment_id": assessment["id"]}
 
         return self._start(worker, kind="assessment", exam_id=parent["exam_id"], run_id=parent["run_id"],
                            model=parent["model"], assessment_id=parent["id"], retry_part=options or None)
@@ -797,6 +812,12 @@ class LocalServer(ThreadingHTTPServer):
         # Suppress tracebacks, request bodies and client identifiers.
         pass
 
+    def server_close(self):
+        manager = getattr(getattr(self, "app", None), "_batch_manager", None)
+        if manager is not None:
+            manager.close()
+        super().server_close()
+
 
 def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None) -> LocalServer:
     app = UIApp(root, demo_only, exam_output=exam_output, pdf_folder=pdf_folder)
@@ -848,13 +869,17 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                 if path in WEB_FILES:
                     filename, mime = WEB_FILES[path]
                     data = (Path(__file__).parent / "web" / filename).read_bytes()
-                    if filename == "index.html":
+                    if filename in {"index.html", "batch-results.html"}:
                         data = data.replace(b"__UI_TOKEN__", app.token.encode("ascii"))
                     self._send(200, data, mime)
                 elif path == "/api/state":
                     self._send(200, app.state())
                 elif path == "/api/status":
                     self._send(200, app.status())
+                elif path == "/api/exam-batches":
+                    self._send(200, {"batches": app.batch_manager.list()})
+                elif path.startswith("/api/exam-batches/"):
+                    self._send(200, app.batch_manager.get(path.removeprefix("/api/exam-batches/")))
                 elif path == "/api/pdf-library":
                     self._send(200, app.pdf_state())
                 elif path.startswith("/api/pdf-documents/"):
@@ -897,7 +922,13 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                 if len(data) != length:
                     raise HarnessError("Incomplete request.")
                 payload = strict_json(data.decode("utf-8"))
-                if self.path == "/api/pdf-folder":
+                if self.path == "/api/exam-batches":
+                    result = app.batch_manager.create(payload)
+                elif self.path == "/api/exam-batches-resume":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
+                        raise HarnessError("Select a saved batch to resume its queued experiments.")
+                    result = app.batch_manager.resume(payload["batch_id"])
+                elif self.path == "/api/pdf-folder":
                     result = app.set_pdf_folder(payload)
                 elif self.path == "/api/pdf-preview":
                     result = app.pdf_preview(payload)

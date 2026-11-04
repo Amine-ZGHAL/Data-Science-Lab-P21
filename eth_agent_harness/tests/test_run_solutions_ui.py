@@ -122,12 +122,13 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
 
         def assess(run, materials, pipeline, **kwargs):
             captured["grading_cases"] = deepcopy(kwargs["cases"])
-            return {}
+            return {"id": "assessment_" + "1" * 32}
 
         with patch("eth_harness.__main__.make_client", return_value=SimpleNamespace(model="invented-grader")), \
                 patch("eth_harness.ui_server.prepare_marking", side_effect=prepare), \
                 patch.object(self.app.assessment_store, "assess", side_effect=assess):
-            self.finish(self.app, self.app.start_exam_assessment({"run_id": self.run_id, "model": "invented-grader"}))
+            job = self.finish(self.app, self.app.start_exam_assessment({"run_id": self.run_id, "model": "invented-grader"}))
+            self.assertEqual(job["assessment_id"], "assessment_" + "1" * 32)
         for key in ("marking_cases", "grading_cases"):
             self.assertTrue(captured[key][0]["reference_images"])
             self.assertTrue(all(not case.get("reference_images") for case in captured[key][1:]))

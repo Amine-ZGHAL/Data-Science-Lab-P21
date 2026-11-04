@@ -1959,5 +1959,13 @@
   $("discard-changes").addEventListener("click", () => resolveLeave(true));
   $("unsaved-dialog").addEventListener("cancel", (event) => { event.preventDefault(); resolveLeave(false); });
   window.addEventListener("beforeunload", (event) => { if (state.dirty || state.materialsDirty || state.customDirty || state.pdf.dirty || state.solutionPages.dirty || state.solutionPages.saving) { event.preventDefault(); event.returnValue = ""; } });
-  refreshState().catch((error) => { state.loading = false; $("exam-list").replaceChildren(element("p", "empty-small", "The local workspace is unavailable. Refresh to reconnect.")); errorAt("page-error", error.message); syncControls(); });
+  async function openLinkedRun() {
+    const parameters = new URLSearchParams(window.location.hash.slice(1));
+    const examId = parameters.get("exam"), runId = parameters.get("run");
+    if (!examId || !state.exams.some((exam) => exam.id === examId)) return;
+    await selectExam(examId);
+    if (runId && state.exam?.id === examId && state.exam.runs?.some((run) => run.id === runId)) await selectRun(runId);
+  }
+  window.addEventListener("hashchange", openLinkedRun);
+  refreshState().then(openLinkedRun).catch((error) => { state.loading = false; $("exam-list").replaceChildren(element("p", "empty-small", "The local workspace is unavailable. Refresh to reconnect.")); errorAt("page-error", error.message); syncControls(); });
 })();

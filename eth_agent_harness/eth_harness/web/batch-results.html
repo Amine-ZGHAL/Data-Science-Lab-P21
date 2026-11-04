@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="ui-token" content="__UI_TOKEN__">
+  <meta name="color-scheme" content="light">
+  <title>Batch results · ETH Exam Lab</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/batch-results.css">
+  <script src="/batch-results.js" defer></script>
+</head>
+<body class="batch-page">
+  <header class="batch-topbar">
+    <a class="brand" href="/" aria-label="ETH Exam Lab home"><span class="brand-mark" aria-hidden="true">e<span>↗</span></span><span>Exam Lab<small>ETH · D-MAVT</small></span></a>
+    <nav aria-label="Workspace"><a href="/">Exams</a><a href="/batch-results" aria-current="page">Batch results</a></nav>
+    <span class="connection-badge"><span class="status-dot"></span>Local workspace</span>
+  </header>
+  <main class="batch-main">
+    <div class="batch-heading"><div><div class="eyebrow">EXAMS × MODELS</div><h1>Batch results</h1><p>Compare saved baseline runs and automatic grades.</p></div><button id="batch-refresh" class="secondary-button" type="button">Refresh ↻</button></div>
+    <div id="batch-error" class="inline-error" role="alert" hidden></div>
+    <p id="batch-empty" class="batch-empty" hidden>No batches have been started yet. Saved batches will appear here.</p>
+    <div id="batch-picker" class="batch-picker" hidden><label for="batch-select">Experiment</label><select id="batch-select"></select><p id="batch-updated" class="field-hint" aria-live="polite"></p></div>
+    <section id="batch-detail" hidden aria-label="Selected experiment">
+      <div class="batch-title-row"><h2 id="batch-name"></h2><span id="batch-status" class="tag"></span></div>
+      <p id="batch-method" class="batch-method"></p>
+      <p id="batch-retry-policy" class="field-hint batch-score-note"></p>
+      <div id="batch-progress" class="batch-progress" role="status" aria-live="polite"></div>
+      <p id="batch-warning" class="notice warning" hidden></p>
+      <div class="batch-section-heading"><h3>Exam scores</h3><span class="field-hint">Automatic grades · provisional · open a run for human review</span></div>
+      <div class="batch-table-scroll" tabindex="0" role="region" aria-label="Exam scores by model"><table id="batch-matrix" class="batch-table"><caption>Provisional exam scores by model</caption></table></div>
+      <p class="field-hint batch-score-note">Only complete exam scores enter the mean. Failures are not counted as zero; incomplete scores remain subtotals. Compare coverage before comparing models.</p>
+      <div class="batch-section-heading"><h3>Model summary</h3><span class="field-hint">Recorded request time and token usage</span></div>
+      <div class="batch-table-scroll" tabindex="0" role="region" aria-label="Model summary"><table id="batch-models" class="batch-table"><caption>Model coverage, failures and usage</caption></table></div>
+      <p class="field-hint batch-score-note">Usage includes initial attempts and retries. Solver elapsed time sums run durations; grading request time sums individual calls, including parallel calls. Neither is the wall time of the whole experiment. Missing usage is shown as unknown or partial.</p>
+      <div class="batch-section-heading"><h3>Run details</h3><span class="field-hint">Solver and grading status for each exam</span></div>
+      <div id="batch-runs" class="batch-runs"></div>
+    </section>
+  </main>
+</body>
+</html>

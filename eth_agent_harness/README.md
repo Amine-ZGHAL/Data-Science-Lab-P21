@@ -122,6 +122,22 @@ minute** in this UI server. Extra requests wait for a slot; requests already run
 continue normally. This limiter is local to one server, so other apps or server
 instances using the same API key also consume the provider quota.
 
+Open **Batch results** in the sidebar to follow a saved exam/model comparison.
+The page updates while a batch runs, then retains an exam-by-model score table,
+coverage, failed parts, usage and links to each run for optional human review.
+Scores are provisional automatic grades from the same configured grader, using
+three votes per answer. The mean includes only complete exam scores; incomplete
+scores remain subtotals and failures are never silently counted as zero. Coverage
+is shown alongside every mean. Batch records and results stay in ignored local
+storage. This page compares baseline models; the agent harness remains a placeholder.
+Batch experiments retry a failed solver question or failed grading answer at
+most **twice after its initial attempt**. A valid answer judged incorrect is not
+retried. Successful independent answers are preserved; dependent subquestions
+are refreshed when their prerequisite is retried. The latest saved attempt is
+reported, with retry counts and links to earlier solver runs retained in history.
+Retries share the same request-rate limit and do not change the solver's input
+using grading feedback.
+
 ### Original PDF pages, without the extractor
 
 Open **PDF pages**; the folder defaults to the project's `exams/` directory.

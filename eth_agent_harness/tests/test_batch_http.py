@@ -1,0 +1,50 @@
+"""Batch result routes use the same local-only session boundary as exams."""
+import json
+from unittest.mock import Mock
+
+from test_ui import UIHTTPTests
+
+
+class BatchHTTPTests(UIHTTPTests):
+    def setUp(self):
+        super().setUp()
+        self.manager = Mock()
+        self.app._batch_manager = self.manager
+        self.manager.list.return_value = [{"id": "batch_fixture", "status": "queued"}]
+        self.manager.get.return_value = {"id": "batch_fixture", "rows": []}
+        self.manager.create.return_value = {"id": "batch_fixture"}
+        self.manager.resume.return_value = {"id": "batch_fixture", "status": "queued"}
+
+    def test_batch_page_and_assets_are_explicitly_served(self):
+        status, headers, body = self.request("/batch-results", authenticated=False)
+        self.assertEqual(status, 200)
+        self.assertIn(self.app.token.encode(), body)
+        self.assertNotIn(b"__UI_TOKEN__", body)
+        self.assertEqual(headers["cache-control"], "no-store")
+        for path in ("/batch-results.js", "/batch-results.css"):
+            self.assertEqual(self.request(path, authenticated=False)[0], 200)
+
+    def test_batch_metadata_requires_local_authentication(self):
+        for path in ("/api/exam-batches", "/api/exam-batches/batch_fixture"):
+            self.assertEqual(self.request(path, authenticated=False)[0], 400)
+        self.manager.list.assert_not_called()
+        self.manager.get.assert_not_called()
+        status, _, body = self.request("/api/exam-batches")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"batches": self.manager.list.return_value})
+        self.assertEqual(self.request("/api/exam-batches/batch_fixture")[0], 200)
+        self.manager.get.assert_called_once_with("batch_fixture")
+
+    def test_batch_creation_and_resume_dispatch(self):
+        payload = {"name": "Invented comparison", "exam_ids": ["exam_fixture"],
+                   "models": ["synthetic-model"], "grader_model": "synthetic-grader"}
+        self.assertEqual(self.request("/api/exam-batches", "POST", payload)[0], 200)
+        self.manager.create.assert_called_once_with(payload)
+        self.assertEqual(self.request("/api/exam-batches-resume", "POST", {"batch_id": "batch_fixture"})[0], 200)
+        self.manager.resume.assert_called_once_with("batch_fixture")
+        self.assertEqual(self.request("/api/exam-batches-resume", "POST", {"batch_id": "batch_fixture", "extra": 1})[0], 400)
+
+    def test_batch_creation_cannot_be_called_cross_origin(self):
+        for headers in ({"Origin": "https://example.invalid"}, {"Sec-Fetch-Site": "cross-site"}):
+            self.assertEqual(self.request("/api/exam-batches", "POST", {}, headers=headers)[0], 400)
+        self.manager.create.assert_not_called()

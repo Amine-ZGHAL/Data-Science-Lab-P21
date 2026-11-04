@@ -8,7 +8,9 @@ import sys
 
 SAFE_FILES = {".gitignore", ".env.example", "README.md", "AGENTS.md", "pyproject.toml",
               ".githooks/pre-commit", "examples/README.md", "examples/questions.jsonl", "examples/answers.jsonl",
-              "eth_harness/web/index.html", "eth_harness/web/app.js", "eth_harness/web/style.css"}
+              "eth_harness/web/index.html", "eth_harness/web/app.js", "eth_harness/web/style.css",
+              "eth_harness/web/batch-results.html", "eth_harness/web/batch-results.js",
+              "eth_harness/web/batch-results.css", "tests/test_batch_results_web.js"}
 
 
 def allowed(path):

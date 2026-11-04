@@ -1,0 +1,522 @@
+"""Persistent, aggregate-only campaigns using the UI's existing job scheduler.
+
+This coordinator never creates a model client. Every solve and assessment goes
+through UIApp, so manual work and campaigns share concurrency and rate limits.
+An uncertain launch is never retried automatically after a process restart.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import uuid
+
+from .exams import EXAM_ID, _no_symlinks, _read_text
+from .storage import HarnessError, strict_json
+
+
+BATCH_ID = re.compile(r"batch_[0-9a-f]{32}\Z")
+ACTIVE = {"starting_solver", "solving", "starting_grader", "grading"}
+PENDING = {"queued", "queued_grading"}
+TERMINAL = {"complete", "partial", "failed", "interrupted"}
+MAX_QUESTION_ATTEMPTS = 3  # Initial request plus two authorized failure retries.
+SCORE_FIELDS = {
+    "status", "label", "policy", "points", "max_points", "percent", "total",
+    "graded_count", "missing_count", "failed_count", "unassessable_count",
+    "pending_count", "conflict_count", "points_are_subtotal", "review_required", "warnings",
+}
+RECORD_FIELDS = {"schema_version", "id", "name", "created_at", "updated_at", "status",
+                 "exams", "models", "grader_model", "items", "summary"}
+ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run_id", "assessment_id",
+               "solver", "grading", "score", "human_score", "error", "started_at", "finished_at",
+               "_known_assessments", "_phase_started_at", "_retry_affected", "retry_phase", "retry_question_id",
+               "attempts", "solver_attempt_counts", "grading_attempt_counts"}
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _text(value, *, empty=False):
+    return (isinstance(value, str) and (empty or bool(value.strip()))
+            and not any(ord(char) < 32 for char in value))
+
+
+def _usage(records):
+    return {key: (sum(record.get("usage", {}).get(key, 0) for record in records)
+                  if all(record.get("usage", {}).get(key) is not None for record in records) else None)
+            for key in ("input_tokens", "output_tokens")}
+
+
+def _solver_summary(run):
+    parts = run.get("markdown_results", run.get("question_results", run.get("batch_results", [])))
+    inventory = (run.get("solver_questions") or run.get("structured_questions") or {}).get("questions", [])
+    if not inventory and run.get("execution_mode") == "markdown_questions":
+        inventory = (run.get("markdown_split") or {}).get("questions", [])
+    statuses = Counter(part.get("status") for part in parts)
+    return {"status": run["status"], "answer_count": len(run.get("answers", [])),
+            "question_count": len(inventory) or len(parts) or None,
+            "completed_count": statuses["ok"] if parts else len(run.get("answers", [])),
+            "failed_count": sum(count for status, count in statuses.items() if status not in {"ok", "running", "pending"}),
+            "blocked_count": sum(bool(part.get("blocked_by")) for part in parts),
+            "usage": {key: run.get("usage", {}).get(key) for key in ("input_tokens", "output_tokens")},
+            "latency_seconds": run.get("latency_seconds"), "api_calls": run.get("api_calls")}
+
+
+def _grading_summary(record):
+    results = record.get("results", [])
+    requests = [*results, *record.get("printed_marking", {}).get("batches", [])]
+    summary = record.get("summary", {})
+    return {"status": record["status"], "model": record["model"],
+            "completed_count": summary.get("completed", 0), "failed_count": summary.get("failed", 0),
+            "total": summary.get("total", len(results)), "usage": _usage(requests),
+            "latency_seconds": sum(item.get("latency_seconds", 0) for item in requests),
+            "api_calls": sum(item.get("api_calls", 0) for item in requests),
+            "modes": dict(Counter(item.get("mode", "unknown") for item in results)),
+            "reference_count": sum(bool(case.get("reference_solution") or case.get("reference_images"))
+                                   for case in record.get("cases", [])),
+            "rubric_count": sum(bool(case.get("rubric")) for case in record.get("cases", [])),
+            "voting_policy": record.get("prompt_version")}
+
+
+class BatchManager:
+    def __init__(self, app, *, poll_interval=1.0, autostart=True):
+        self.app = app
+        self.area = Path(app.results) / "exam_batches"
+        self.poll_interval = poll_interval
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = None
+        self._records = {}
+        self.warnings = []
+        self._load()
+        if autostart:
+            self.start()
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._serve, name="exam-batch-coordinator", daemon=True)
+            self._thread.start()
+
+    def close(self):
+        """Stop scheduling; already running UI jobs are deliberately untouched."""
+        self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                # No exception bodies or model data enter the report. A write
+                # failure stops launches until a subsequent successful tick.
+                self.warnings = ["The campaign coordinator could not update local progress."]
+            self._wake.wait(self.poll_interval)
+            self._wake.clear()
+
+    def _path(self, identifier):
+        if not isinstance(identifier, str) or not BATCH_ID.fullmatch(identifier):
+            raise HarnessError("Invalid exam campaign identifier.")
+        path = self.area / (identifier + ".json")
+        _no_symlinks(path)
+        return path
+
+    def _load(self):
+        _no_symlinks(self.area)
+        if not self.area.exists():
+            return
+        for path in sorted(self.area.iterdir()):
+            if path.is_symlink() or path.suffix != ".json" or not BATCH_ID.fullmatch(path.stem):
+                continue
+            try:
+                record = strict_json(_read_text(path, None))
+                self._validate(record, path.stem)
+                for item in record["items"]:
+                    if item["status"] in ACTIVE:
+                        item.update(status="interrupted", error="The server restarted during this operation. It was not repeated automatically.",
+                                    finished_at=_now())
+                self._records[record["id"]] = record
+                self._save(record)
+            except (HarnessError, OSError, TypeError, ValueError, KeyError):
+                self.warnings = ["Some campaign records could not be loaded. Their files were preserved locally."]
+
+    @staticmethod
+    def _validate(record, identifier):
+        if (not isinstance(record, dict) or set(record) != RECORD_FIELDS or record.get("id") != identifier
+                or record.get("schema_version") != 1 or not _text(record.get("name"))
+                or not isinstance(record.get("items"), list) or not record["items"]
+                or not isinstance(record.get("exams"), list) or not isinstance(record.get("models"), list)):
+            raise HarnessError("Invalid campaign record.")
+        pairs = set()
+        for exam in record["exams"]:
+            if not isinstance(exam, dict) or set(exam) != {"exam_id", "label"} or not _text(exam["label"]):
+                raise HarnessError("Invalid campaign exam metadata.")
+        exam_ids = {exam["exam_id"] for exam in record["exams"]}
+        if (any(not isinstance(value, str) or not EXAM_ID.fullmatch(value) for value in exam_ids)
+                or any(not _text(model) for model in record["models"])
+                or not _text(record.get("grader_model"), empty=True)):
+            raise HarnessError("Invalid campaign selection.")
+        for item in record["items"]:
+            if (not isinstance(item, dict) or set(item) != ITEM_FIELDS
+                    or item["status"] not in ACTIVE | PENDING | TERMINAL
+                    or item["exam_id"] not in exam_ids or item["model"] not in record["models"]
+                    or (item["exam_id"], item["model"]) in pairs):
+                raise HarnessError("Invalid campaign operation.")
+            pairs.add((item["exam_id"], item["model"]))
+            if item["score"] is not None and (not isinstance(item["score"], dict) or set(item["score"]) - SCORE_FIELDS):
+                raise HarnessError("Campaign scores may contain aggregate metadata only.")
+            if (item["retry_phase"] not in {None, "solver", "grading"}
+                    or not isinstance(item["attempts"], dict) or set(item["attempts"]) != {"solver", "grading"}
+                    or not isinstance(item["_retry_affected"], list)):
+                raise HarnessError("Invalid campaign retry metadata.")
+            for phase in ("solver", "grading"):
+                counts = item[phase + "_attempt_counts"]
+                if (not isinstance(counts, dict) or any(not _text(key) or type(value) is not int
+                        or not 1 <= value <= MAX_QUESTION_ATTEMPTS for key, value in counts.items())):
+                    raise HarnessError("Invalid campaign attempt counts.")
+                if not isinstance(item["attempts"][phase], list):
+                    raise HarnessError("Invalid campaign attempt history.")
+                for attempt in item["attempts"][phase]:
+                    fields = {"run_id" if phase == "solver" else "assessment_id", "question_id", "question_ids",
+                              "status", "usage", "latency_seconds", "api_calls"}
+                    if not isinstance(attempt, dict) or set(attempt) != fields:
+                        raise HarnessError("Campaign attempts may contain aggregate metadata only.")
+            for key, fields in (("solver", {"status", "answer_count", "question_count", "completed_count", "failed_count", "blocked_count", "usage", "latency_seconds", "api_calls"}),
+                                ("grading", {"status", "model", "completed_count", "failed_count", "total", "usage", "latency_seconds", "api_calls", "modes", "voting_policy", "reference_count", "rubric_count"}),
+                                ("human_score", {"finalized", "points", "max_points", "percent"})):
+                if item[key] is not None and (not isinstance(item[key], dict) or set(item[key]) != fields):
+                    raise HarnessError("Campaign reports may contain aggregate metadata only.")
+        if pairs != {(exam, model) for exam in exam_ids for model in record["models"]}:
+            raise HarnessError("The campaign matrix is incomplete.")
+
+    def _save(self, record):
+        self._refresh(record)
+        self._validate(record, record["id"])
+        path = self._path(record["id"])
+        temporary = self.area / ("." + uuid.uuid4().hex + ".tmp")
+        try:
+            self.area.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _no_symlinks(self.area)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(record, stream, ensure_ascii=True, allow_nan=False, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        except OSError:
+            raise HarnessError("Cannot save the exam campaign locally.") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _refresh(record):
+        counts = Counter(item["status"] for item in record["items"])
+        record["summary"] = {"total": len(record["items"]),
+                             "pending": sum(counts[key] for key in PENDING),
+                             "active": sum(counts[key] for key in ACTIVE),
+                             "completed": counts["complete"], "partial": counts["partial"],
+                             "failed": counts["failed"], "interrupted": counts["interrupted"]}
+        record["status"] = ("running" if record["summary"]["pending"] + record["summary"]["active"] else
+                            "complete" if counts["complete"] == len(record["items"]) else
+                            "interrupted" if counts["interrupted"] else "partial")
+        record["updated_at"] = _now()
+
+    @staticmethod
+    def _public(record):
+        result = deepcopy(record)
+        for item in result["items"]:
+            item.pop("_known_assessments")
+            item.pop("_phase_started_at")
+            item.pop("_retry_affected")
+        return result
+
+    def create(self, payload):
+        if getattr(self.app, "demo_only", False):
+            raise HarnessError("Live campaigns are disabled in the synthetic demo.")
+        if (not isinstance(payload, dict) or set(payload) != {"name", "exam_ids", "models", "grader_model"}
+                or not _text(payload["name"]) or not _text(payload["grader_model"], empty=True)
+                or len(payload["grader_model"]) > 512
+                or not isinstance(payload["exam_ids"], list) or not payload["exam_ids"]
+                or not isinstance(payload["models"], list) or not payload["models"]
+                or any(not isinstance(value, str) or not EXAM_ID.fullmatch(value) for value in payload["exam_ids"])
+                or any(not _text(model) or len(model) > 512 for model in payload["models"])
+                or len(set(payload["exam_ids"])) != len(payload["exam_ids"])
+                or len(set(payload["models"])) != len(payload["models"])):
+            raise HarnessError("Select a campaign name, available exams, distinct models and a grader model.")
+        catalog = {item["id"]: item for item in self.app.exam_store.catalog() if item.get("available", True)}
+        if any(identifier not in catalog for identifier in payload["exam_ids"]):
+            raise HarnessError("Every campaign exam must still be available in the extractor output.")
+        created = _now()
+        record = {"schema_version": 1, "id": "batch_" + uuid.uuid4().hex,
+                  "name": payload["name"].strip(), "created_at": created, "updated_at": created,
+                  "status": "running", "models": list(payload["models"]), "grader_model": payload["grader_model"],
+                  "exams": [{"exam_id": identifier, "label": catalog[identifier].get("title") or identifier}
+                            for identifier in payload["exam_ids"]], "items": [], "summary": {}}
+        # Complete different exams first so their reusable split plans can be
+        # shared by later models without competing preparations of one exam.
+        for model in payload["models"]:
+            for identifier in payload["exam_ids"]:
+                record["items"].append({"id": uuid.uuid4().hex, "exam_id": identifier, "exam_sha256": None, "model": model,
+                                        "status": "queued", "job_id": None, "run_id": None, "assessment_id": None,
+                                        "solver": None, "grading": None, "score": None, "human_score": None,
+                                        "error": None, "started_at": None, "finished_at": None,
+                                        "_known_assessments": [], "_phase_started_at": None,
+                                        "_retry_affected": [], "retry_phase": None, "retry_question_id": None,
+                                        "attempts": {"solver": [], "grading": []},
+                                        "solver_attempt_counts": {}, "grading_attempt_counts": {}})
+        with self._lock:
+            self._save(record)
+            self._records[record["id"]] = record
+            self._wake.set()
+            return self._public(record)
+
+    def list(self):
+        with self._lock:
+            return [self._public(record) for record in sorted(self._records.values(), key=lambda row: row["created_at"], reverse=True)]
+
+    def get(self, identifier):
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            return self._public(self._records[identifier])
+
+    def resume(self, identifier):
+        """Resume queued work only; ambiguous interrupted operations stay visible."""
+        result = self.get(identifier)
+        self.start()
+        self._wake.set()
+        return result
+
+    def _run(self, item):
+        run = self.app.exam_store.run(item["run_id"])
+        if run["exam_id"] != item["exam_id"] or run["model"] != item["model"]:
+            raise HarnessError("The saved run does not belong to this campaign operation.")
+        return run
+
+    def _assessment(self, record, item, job):
+        if job.get("assessment_id") and job["assessment_id"] not in item["_known_assessments"]:
+            assessment = self.app.assessment_store.get(job["assessment_id"])
+        else:
+            history = self.app.assessment_store.for_run(self._run(item))["assessments"]
+            matches = [entry for entry in history if entry["id"] not in item["_known_assessments"]
+                       and entry.get("kind", "grading") == "grading"
+                       and entry["created_at"] >= item["_phase_started_at"]
+                       and (not record["grader_model"] or entry["model"] == record["grader_model"])]
+            if len(matches) != 1:
+                raise HarnessError("No unambiguous saved assessment was found.")
+            assessment = matches[0]
+        if (assessment["run_id"] != item["run_id"]
+                or (record["grader_model"] and assessment["model"] != record["grader_model"])
+                or (item["retry_phase"] == "grading" and assessment.get("parent_id") != item["assessment_id"])):
+            raise HarnessError("The saved assessment does not belong to this campaign operation.")
+        return assessment
+
+    @staticmethod
+    def _clear_retry(item):
+        item.update(retry_phase=None, retry_question_id=None, _retry_affected=[])
+
+    def _record_solver_attempt(self, item, run):
+        parts = run.get("markdown_results", run.get("question_results", []))
+        retry = item["retry_phase"] == "solver"
+        requested = [part for part in parts if part.get("api_calls", 0) > 0
+                     and (not retry or part["question_id"] in item["_retry_affected"])]
+        for part in requested:
+            identifier = part["question_id"]
+            item["solver_attempt_counts"][identifier] = item["solver_attempt_counts"].get(identifier, 0) + 1
+        previous_latency = item["solver"]["latency_seconds"] if item["solver"] else 0
+        item["attempts"]["solver"].append({"run_id": run["id"], "question_id": item["retry_question_id"],
+                                            "question_ids": [part["question_id"] for part in requested],
+                                            "status": run["status"], "usage": _usage(requested) if retry else deepcopy(run.get("usage", {})),
+                                            "api_calls": sum(part["api_calls"] for part in requested) if retry else run.get("api_calls", 0),
+                                            "latency_seconds": max(0, run.get("latency_seconds", 0) - (previous_latency or 0))})
+        item["solver"] = _solver_summary(run)
+        item["solver"].update(usage=_usage(item["attempts"]["solver"]),
+                               api_calls=sum(attempt["api_calls"] for attempt in item["attempts"]["solver"]))
+        self._clear_retry(item)
+
+    @staticmethod
+    def _queue_solver_retry(item, run):
+        if run.get("execution_mode") not in {"markdown_subquestions", "markdown_questions", "per_question"}:
+            return False
+        if run.get("markdown_preflight_error"):
+            return False
+        parts = run.get("markdown_results", run.get("question_results", []))
+        for part in parts:
+            identifier = part.get("question_id")
+            if (not identifier or part.get("status") not in {"failed", "truncated", "invalid_output"}
+                    or part.get("blocked_by") or part.get("api_calls", 0) == 0
+                    or item["solver_attempt_counts"].get(identifier, 0) >= MAX_QUESTION_ATTEMPTS):
+                continue
+            affected = {identifier}
+            if run.get("execution_mode") == "markdown_subquestions":
+                from .markdown_subquestion_runs import retry_affected_ids
+                affected = retry_affected_ids(run, identifier)
+                plan = run["subquestion_plan"]["questions"]
+                target = next(question for question in plan if question["id"] == identifier)
+                statuses = {result["question_id"]: result["status"] for result in parts}
+                if any(statuses.get(dependency) != "ok" for dependency in target["depends_on"]):
+                    continue
+            # One root retry can also request descendants. Never exceed another
+            # question's retry allowance as a side effect of that operation.
+            if any(item["solver_attempt_counts"].get(target, 0) >= MAX_QUESTION_ATTEMPTS for target in affected):
+                continue
+            item.update(status="queued", job_id=None, retry_phase="solver", retry_question_id=identifier,
+                        _retry_affected=sorted(affected))
+            return True
+        return False
+
+    def _record_grading_attempt(self, item, assessment):
+        retry = item["retry_phase"] == "grading"
+        results = [result for result in assessment.get("results", [])
+                   if not retry or result["question_id"] == item["retry_question_id"]]
+        for result in results:
+            identifier = result.get("question_id")
+            if identifier:
+                # One grading attempt is a full vote pass, not each ballot. A
+                # failed local pass still uses an attempt, preventing retry loops.
+                item["grading_attempt_counts"][identifier] = item["grading_attempt_counts"].get(identifier, 0) + 1
+        requests = results if retry else [*results, *assessment.get("printed_marking", {}).get("batches", [])]
+        item["attempts"]["grading"].append({"assessment_id": assessment["id"], "question_id": item["retry_question_id"],
+                                             "question_ids": [result["question_id"] for result in results if result.get("question_id")],
+                                             "status": assessment["status"], "usage": _usage(requests),
+                                             "api_calls": sum(result.get("api_calls", 0) for result in requests),
+                                             "latency_seconds": sum(result.get("latency_seconds", 0) for result in requests)})
+        item["grading"] = _grading_summary(assessment)
+        item["grading"].update(usage=_usage(item["attempts"]["grading"]),
+                                api_calls=sum(attempt["api_calls"] for attempt in item["attempts"]["grading"]),
+                                latency_seconds=sum(attempt["latency_seconds"] for attempt in item["attempts"]["grading"]))
+        self._clear_retry(item)
+
+    @staticmethod
+    def _queue_grading_retry(item, assessment):
+        for result in assessment.get("results", []):
+            identifier = result.get("question_id")
+            if (identifier and result.get("status") == "failed"
+                    and item["grading_attempt_counts"].get(identifier, 0) < MAX_QUESTION_ATTEMPTS):
+                item.update(status="queued_grading", job_id=None, retry_phase="grading",
+                            retry_question_id=identifier, _retry_affected=[identifier])
+                return True
+        return False
+
+    def _finish(self, record, item, job):
+        if item["status"] == "solving":
+            if not job.get("run_id"):
+                item.update(status="failed", error="The solver job failed before returning a saved run.", finished_at=_now())
+                return
+            parent_id = item["run_id"]
+            item["run_id"] = job["run_id"]
+            run = self._run(item)
+            if item["retry_phase"] == "solver" and run.get("parent_id") != parent_id:
+                raise HarnessError("The solver retry did not return a child of the expected run.")
+            item["exam_sha256"] = run.get("exam_sha256")
+            self._record_solver_attempt(item, run)
+            if run["status"] == "running":
+                item.update(status="interrupted", error="The saved solver run is unfinished; it was not repeated automatically.", finished_at=_now())
+            elif self._queue_solver_retry(item, run):
+                return
+            elif run.get("answers"):
+                item.update(status="queued_grading", job_id=None)
+            else:
+                item.update(status="failed", error="The solver returned no usable answers to grade.", finished_at=_now())
+        else:
+            assessment = self._assessment(record, item, job)
+            item["assessment_id"] = assessment["id"]
+            self._record_grading_attempt(item, assessment)
+            score = assessment.get("exam_score")
+            item["score"] = {key: deepcopy(value) for key, value in score.items() if key in SCORE_FIELDS} if score else None
+            run = self._run(item)
+            manual = run.get("grading", {})
+            summary = manual.get("summary", {})
+            item["human_score"] = {"finalized": bool(manual.get("finalized")),
+                                    **{key: summary.get(key) for key in ("points", "max_points", "percent")}}
+            if assessment["status"] == "running":
+                item.update(status="interrupted", error="The saved assessment is unfinished; it was not repeated automatically.")
+            elif self._queue_grading_retry(item, assessment):
+                return
+            elif score and score.get("status") == "complete" and run["status"] == "ok":
+                item.update(status="complete", error=None)
+            else:
+                item.update(status="partial", error="Some answers or grades are missing. Displayed points are provisional.")
+            item["finished_at"] = _now()
+
+    def _capacity(self):
+        status = self.app.status()
+        return len(status.get("active_jobs", [])) < status.get("max_active_jobs", 4)
+
+    def _launch(self, record, item):
+        grading = item["status"] == "queued_grading"
+        if grading:
+            try:
+                item["_known_assessments"] = [entry["id"] for entry in self.app.assessment_store.for_run(self._run(item))["assessments"]]
+            except (HarnessError, KeyError, TypeError, ValueError):
+                item.update(status="failed", error="The saved run or assessment history could not be loaded for grading.", finished_at=_now())
+                self._save(record)
+                return
+        item.update(status="starting_grader" if grading else "starting_solver", _phase_started_at=_now())
+        if item["started_at"] is None:
+            item["started_at"] = _now()
+        self._save(record)  # The launch intent is durable before any live call.
+        try:
+            if item["retry_phase"] == "solver":
+                result = self.app.retry_exam_run({"run_id": item["run_id"], "question_id": item["retry_question_id"]})
+            elif item["retry_phase"] == "grading":
+                result = self.app.retry_exam_assessment({"assessment_id": item["assessment_id"], "question_id": item["retry_question_id"]})
+            else:
+                result = (self.app.start_exam_assessment({"run_id": item["run_id"], "model": record["grader_model"]})
+                          if grading else self.app.start_exam_run({"exam_id": item["exam_id"], "model": item["model"]}))
+        except HarnessError:
+            if not self._capacity():
+                # A manual request can take the last slot after our check. UIApp
+                # rejects it before spawning a worker, so this is safe to queue.
+                item.update(status="queued_grading" if grading else "queued", job_id=None)
+            else:
+                item.update(status="failed", error="The assessment could not start. Check the run's grading materials and model configuration."
+                            if grading else "The solver could not start. Check exam availability and model configuration.", finished_at=_now())
+        except Exception:
+            item.update(status="interrupted", error="The operation could not be confirmed. It was not repeated automatically.", finished_at=_now())
+        else:
+            item.update(status="grading" if grading else "solving", job_id=result["job_id"])
+        self._save(record)
+
+    def tick(self):
+        """Reconcile completed jobs, then fill available UI slots exactly once."""
+        with self._lock:
+            records = sorted(self._records.values(), key=lambda record: record["created_at"])
+            for record in records:
+                for item in record["items"]:
+                    if item["status"] not in {"solving", "grading"}:
+                        continue
+                    try:
+                        job = self.app.job(item["job_id"])
+                    except HarnessError:
+                        item.update(status="interrupted", error="The live job is no longer available. It was not repeated automatically.", finished_at=_now())
+                    else:
+                        if job["status"] == "running":
+                            continue
+                        try:
+                            self._finish(record, item, job)
+                        except (HarnessError, KeyError, TypeError, ValueError):
+                            item.update(status="failed", error="The operation did not produce an unambiguous, valid saved result.", finished_at=_now())
+                    self._save(record)
+            # Grade completed solver runs before launching more exams.
+            for wanted in ("queued_grading", "queued"):
+                for record in records:
+                    for item in record["items"]:
+                        if self._stop.is_set() or not self._capacity():
+                            return
+                        if item["status"] == wanted:
+                            self._launch(record, item)

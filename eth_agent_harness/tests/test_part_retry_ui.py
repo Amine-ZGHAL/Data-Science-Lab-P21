@@ -87,7 +87,7 @@ class PartRetryUITests(UITestCase):
                  "model": "invented-grader", "prompt_version": MAJORITY_PROMPT_VERSION}
         original = deepcopy(saved)
         with patch.object(self.app.assessment_store, "retryable", return_value=saved) as available, \
-                patch.object(self.app.assessment_store, "retry", return_value={}) as retry, \
+                patch.object(self.app.assessment_store, "retry", return_value={"id": "assessment_" + "2" * 32}) as retry, \
                 patch.object(self.app.exam_store, "run", return_value=parent()), \
                 patch("eth_harness.ui_server.prepare_marking", side_effect=AssertionError("No new marks reading")), \
                 patch("eth_harness.__main__.make_client", return_value=SimpleNamespace(model="invented-grader")) as make:
