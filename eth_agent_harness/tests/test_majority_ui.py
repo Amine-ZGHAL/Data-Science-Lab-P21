@@ -118,7 +118,8 @@ class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(saved["results"][0]["voting"]["agreement_count"], 3)
         self.assertEqual(len(client.calls), 3)
         self.assertEqual(saved["cases"][0]["answer"], {"text": original["answers"][1]["answer"],
-                                                      "selected_option": "B"})
+                                                      "selected_option": original["answers"][1]["selected_option"]})
+        self.assertIn("Option B", saved["cases"][0]["answer"]["text"])
         self.assertEqual(self.app.exam_run_detail(run_id), original)
 
     def test_test_materials_never_replace_normal_defaults_or_cross_run_materials(self):

@@ -752,7 +752,8 @@ class ExamStore:
             raise HarnessError("This part already finished successfully. Select a failed or unattempted part.")
         return record
 
-    def retry_run(self, run_id: str, client, *, question_id=None, batch_id=None, progress=None) -> str:
+    def retry_run(self, run_id: str, client, *, question_id=None, batch_id=None, progress=None,
+                  formatter_client=None, formatter_factory=None) -> str:
         """Create a child run, replacing exactly one request and preserving its parent."""
         parent = self.retryable_run(run_id, question_id=question_id, batch_id=batch_id)
         model = getattr(client, "model", None)
@@ -760,6 +761,9 @@ class ExamStore:
             raise HarnessError("Retry this part with the original saved solver model.")
         if getattr(client, "reasoning_effort", None) != parent.get("reasoning_effort"):
             raise HarnessError("Retry this part with the original saved reasoning setting.")
+        if parent.get("answer_formatting_policy"):
+            from .markdown_subquestion_runs import _formatter_client
+            formatter_client = _formatter_client(formatter_client, formatter_factory, model=parent["formatter_model"])
         record = deepcopy(parent)
         record.update(id="run_" + uuid.uuid4().hex, parent_id=parent["id"],
                       retried_part={"question_id": question_id} if question_id is not None else {"batch_id": batch_id},
@@ -777,7 +781,8 @@ class ExamStore:
         self._write(record)
         if parent.get("execution_mode") == "markdown_subquestions":
             from .markdown_subquestion_runs import retry_subquestion
-            return retry_subquestion(self, record, client, question_id=question_id, progress=progress)
+            return retry_subquestion(self, record, client, question_id=question_id, progress=progress,
+                                     formatter_client=formatter_client if parent.get("answer_formatting_policy") else None)
         if parent.get("execution_mode") == "markdown_questions":
             from .markdown_runs import retry_markdown_question
             return retry_markdown_question(self, record, client, question_id=question_id, progress=progress)
@@ -846,7 +851,8 @@ class ExamStore:
     def run_exam(self, exam_id: str, client, budget: int | None = None, progress=None,
                  *, per_question: bool = False, markdown_groups: bool = False,
                  markdown_subquestions: bool = False, markdown_numbered_groups: bool = False,
-                 preparation_client=None, preparation_factory=None) -> str:
+                 preparation_client=None, preparation_factory=None,
+                 formatter_client=None, formatter_factory=None) -> str:
         if (type(per_question) is not bool or type(markdown_groups) is not bool
                 or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
                 or (markdown_groups and not per_question)
@@ -881,6 +887,7 @@ class ExamStore:
                 from .markdown_subquestion_runs import run_subquestions
                 return run_subquestions(self, record, client, preparation_client,
                                         numbered_groups=markdown_numbered_groups,
+                                        formatter_client=formatter_client, formatter_factory=formatter_factory,
                                         image_inventory=exam["image_inventory"], progress=progress,
                                         preparation_factory=preparation_factory,
                                         saved_preparation_factory=lambda: self.saved_markdown_preparation(record["exam_sha256"]))

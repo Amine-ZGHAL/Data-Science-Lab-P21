@@ -14,6 +14,7 @@ import secrets
 import threading
 from urllib.parse import urlsplit
 
+from .answer_formatter import POLICY as ANSWER_FORMATTING_POLICY
 from .client import ClientError, Completion
 from .assessment_store import AssessmentStore, validate_settings
 from .run_deletion import delete_runs, validate_run_ids
@@ -215,6 +216,7 @@ class UIApp:
                     "can_attach_solution_pages": True,
                     "can_accept_grader_score": True,
                     "markdown_solver_mode": "numbered_groups",
+                    "markdown_answer_formatting": ANSWER_FORMATTING_POLICY,
                     "active_job": next(iter(self._active), None),
                     "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
                     "max_active_jobs": MAX_ACTIVE_JOBS,
@@ -505,8 +507,14 @@ class UIApp:
                         else "Preparing the saved page group for retry")
             options = {"reasoning_effort": parent["reasoning_effort"]} if parent.get("reasoning_effort") else {}
             client = self._limited_client(make_client(self.root, "solver", model=parent["model"], **options), job_id)
+            formatting = {}
+            if parent.get("answer_formatting_policy") == ANSWER_FORMATTING_POLICY:
+                def formatter_factory():
+                    return self._limited_client(make_client(self.root, "formatter", model=parent["formatter_model"]), job_id)
+                formatting["formatter_factory"] = formatter_factory
             identifier = self.exam_store.retry_run(parent["id"], client,
-                                                  progress=lambda stage: self._stage(job_id, stage), **part)
+                                                  progress=lambda stage: self._stage(job_id, stage),
+                                                  **formatting, **part)
             return {"run_id": identifier, "exam_id": parent["exam_id"]}
 
         return self._start(worker, kind="pdf" if field == "batch_id" else "exam", exam_id=parent["exam_id"],
@@ -545,11 +553,15 @@ class UIApp:
             # Construct a structuring client only when split or dependency planning is needed.
             def preparation_factory():
                 return self._limited_client(make_client(self.root, "structuring"), job_id)
+            # Only the new Markdown pipeline constructs this separate formatter.
+            def formatter_factory():
+                return self._limited_client(make_client(self.root, "formatter"), job_id)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
                                            per_question=True, markdown_groups=True, markdown_subquestions=True,
                                            markdown_numbered_groups=True,
-                                           preparation_factory=preparation_factory)
+                                           preparation_factory=preparation_factory,
+                                           formatter_factory=formatter_factory)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)
 

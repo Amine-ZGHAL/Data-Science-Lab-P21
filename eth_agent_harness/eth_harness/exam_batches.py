@@ -63,22 +63,39 @@ def _solver_summary(run):
     if not inventory and run.get("execution_mode") == "markdown_questions":
         inventory = (run.get("markdown_split") or {}).get("questions", [])
     statuses = Counter(part.get("status") for part in parts)
+    missing_answers = {identifier for part in parts for identifier in
+                       (part.get("formatting") or {}).get("missing_answer_ids", [])}
     blocked_count = sum(bool(part.get("blocked_by")) for part in parts)
     plan = run.get("subquestion_plan") or {}
     if plan.get("policy") == "markdown-numbered-groups-v1":
         # The UI denominator is the grading inventory. One solver request can
         # now produce several child answers, so count those children here too.
-        statuses = Counter(run.get("markdown_question_statuses", {}).values())
+        statuses = Counter("missing" if identifier in missing_answers else status
+                           for identifier, status in run.get("markdown_question_statuses", {}).items())
         blocked = {part["question_id"] for part in parts if part.get("blocked_by")}
         blocked_count = sum(len(question["answer_labels"]) for question in plan["questions"]
                             if question["id"] in blocked)
-    return {"status": run["status"], "answer_count": len(run.get("answers", [])),
+    return {"status": run["status"], "answer_count": sum(answer["id"] not in missing_answers for answer in run.get("answers", [])),
             "question_count": len(inventory) or len(parts) or None,
             "completed_count": statuses["ok"] if parts else len(run.get("answers", [])),
             "failed_count": sum(count for status, count in statuses.items() if status not in {"ok", "running", "pending"}),
             "blocked_count": blocked_count,
             "usage": {key: run.get("usage", {}).get(key) for key in ("input_tokens", "output_tokens")},
             "latency_seconds": run.get("latency_seconds"), "api_calls": run.get("api_calls")}
+
+
+def _new_solver_requests(parts):
+    """Count only calls made in this attempt, including answer formatting."""
+    requests = []
+    for part in parts:
+        if "solver_request" not in part:
+            requests.append(part)
+            continue
+        if not part.get("solver_reused"):
+            requests.append(part["solver_request"])
+        if part.get("formatting") is not None:
+            requests.append(part["formatting"])
+    return requests
 
 
 def _grading_summary(record):
@@ -417,14 +434,15 @@ class BatchManager:
         retry = item["retry_phase"] == "solver"
         requested = [part for part in parts if part.get("api_calls", 0) > 0
                      and (not retry or part["question_id"] in item["_retry_affected"])]
+        new_requests = _new_solver_requests(requested)
         for part in requested:
             identifier = part["question_id"]
             item["solver_attempt_counts"][identifier] = item["solver_attempt_counts"].get(identifier, 0) + 1
         previous_latency = item["solver"]["latency_seconds"] if item["solver"] else 0
         item["attempts"]["solver"].append({"run_id": run["id"], "question_id": item["retry_question_id"],
                                             "question_ids": [part["question_id"] for part in requested],
-                                            "status": run["status"], "usage": _usage(requested) if retry else deepcopy(run.get("usage", {})),
-                                            "api_calls": sum(part["api_calls"] for part in requested) if retry else run.get("api_calls", 0),
+                                            "status": run["status"], "usage": _usage(new_requests) if retry else deepcopy(run.get("usage", {})),
+                                            "api_calls": sum(part["api_calls"] for part in new_requests) if retry else run.get("api_calls", 0),
                                             "latency_seconds": max(0, run.get("latency_seconds", 0) - (previous_latency or 0))})
         item["solver"] = _solver_summary(run)
         item["solver"].update(usage=_usage(item["attempts"]["solver"]),

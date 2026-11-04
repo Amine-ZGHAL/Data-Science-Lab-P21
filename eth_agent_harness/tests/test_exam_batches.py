@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from eth_harness.exam_batches import BatchManager, _solver_summary
+from eth_harness.exam_batches import BatchManager, _new_solver_requests, _solver_summary, _usage
 from eth_harness.storage import HarnessError
 
 
@@ -39,6 +39,28 @@ class NumberedGroupSummaryTests(unittest.TestCase):
         self.assertEqual(summary["blocked_count"], 3)
         self.assertEqual(summary["answer_count"], 2)
         self.assertEqual(summary["api_calls"], 2)
+
+    def test_missing_answer_markers_do_not_count_as_solver_coverage(self):
+        run = {"status": "ok", "answers": [{"id": "a"}, {"id": "b"}],
+               "solver_questions": {"questions": [{"question_id": "a"}, {"question_id": "b"}]},
+               "subquestion_plan": {"policy": "markdown-numbered-groups-v1", "questions": [
+                   {"id": "one", "answer_labels": ["a", "b"]}]},
+               "markdown_results": [{"question_id": "one", "status": "ok", "blocked_by": [],
+                                     "formatting": {"missing_answer_ids": ["b"]}}],
+               "markdown_question_statuses": {"a": "ok", "b": "ok"}}
+        summary = _solver_summary(run)
+        self.assertEqual((summary["question_count"], summary["answer_count"],
+                          summary["completed_count"], summary["failed_count"]), (2, 1, 1, 1))
+
+    def test_format_retry_usage_excludes_reused_solver_but_includes_new_dependent_calls(self):
+        request = lambda tokens: {"api_calls": 1, "usage": {"input_tokens": tokens, "output_tokens": tokens}}
+        reused, formatter, dependent, next_formatter = (request(n) for n in (100, 2, 10, 3))
+        requests = _new_solver_requests([
+            {"solver_request": reused, "solver_reused": True, "formatting": formatter},
+            {"solver_request": dependent, "solver_reused": False, "formatting": next_formatter}])
+        self.assertEqual(requests, [formatter, dependent, next_formatter])
+        self.assertEqual(sum(item["api_calls"] for item in requests), 3)
+        self.assertEqual(_usage(requests), {"input_tokens": 15, "output_tokens": 15})
 
 
 class Store:

@@ -9,12 +9,14 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from eth_harness.answer_formatter import ANSWER_FORMATTER_SYSTEM, DEFAULT_FORMATTER_MODEL
 from eth_harness.client import ClientError, Completion, EmptyAnswerError
 from eth_harness.exams import ExamStore, EXAM_BASELINE_SYSTEM, parse_exam_answers
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
 from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM
-from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+from eth_harness.markdown_subquestion_runs import (MARKDOWN_SUBQUESTION_SOLVER_SYSTEM,
+    MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM)
 from eth_harness.storage import HarnessError
 
 
@@ -25,6 +27,47 @@ ANSWERS = [
 MARKDOWN = "<!-- PDF page 1 -->\n# Invented arithmetic\n1a: Calculate 2+2.\n2: Choose A:3 or B:4.\n"
 
 
+def formatter_response(messages):
+    payload = json.loads(messages[1]["content"])
+    lines = payload["lines"]
+    starts = [(line["text"].strip()[4:], line["line_number"]) for line in lines
+              if line["text"].startswith("### ")]
+    answers = []
+    for expected in payload["expected_answers"]:
+        match = next(((index, start) for index, (label, start) in enumerate(starts)
+                      if label == (expected["subproblem"] or expected["problem"])), None)
+        if match:
+            index, start = match
+            end = starts[index + 1][1] - 1 if index + 1 < len(starts) else len(lines)
+            ranges = [{"start_line": start + 1, "end_line": end}]
+        else:
+            ranges = []
+        answers.append({"id": expected["id"], "ranges": ranges})
+    return Completion(json.dumps({"answers": answers}), 20, 10, "stop")
+
+
+class FakeFormatter:
+    model = DEFAULT_FORMATTER_MODEL
+
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, messages, max_tokens):
+        if messages[0]["content"] != ANSWER_FORMATTER_SYSTEM:
+            raise AssertionError("Formatter cannot solve or plan")
+        self.calls.append((copy.deepcopy(messages), max_tokens))
+        return formatter_response(messages)
+
+
+def exam_clients(solver, structurer=None, formatter=None):
+    """Use distinct role clients without coupling fixtures to construction order."""
+    formatter = formatter or FakeFormatter()
+
+    def make(root, role, **options):
+        return {"solver": solver, "structuring": structurer or solver, "formatter": formatter}[role]
+    return make
+
+
 class FakeClient:
     def __init__(self, content=None, finish_reason="stop", error=None, model="synthetic-model", questions=None):
         self.model = model
@@ -32,6 +75,7 @@ class FakeClient:
         self.finish_reason = finish_reason
         self.error = error
         self.calls = []
+        self.formatting_calls = []
         self.questions = questions or {"context": "# Invented arithmetic", "warnings": [], "questions": [
             {"question_id": "1a", "problem": "1", "subproblem": "a", "question": "Calculate 2+2.",
              "context": "", "choices": [], "source_pages": [1], "max_points": None},
@@ -41,6 +85,9 @@ class FakeClient:
         ]}
 
     def complete(self, messages, max_tokens):
+        if messages[0]["content"] == ANSWER_FORMATTER_SYSTEM:
+            self.formatting_calls.append((copy.deepcopy(messages), max_tokens))
+            return formatter_response(messages)
         self.calls.append((copy.deepcopy(messages), max_tokens))
         if self.error:
             raise self.error
@@ -98,7 +145,7 @@ class FakeClient:
                                                        if starts[0][1] > parent["start_line"] else []),
                                     "depends_on": [], "answer_labels": children or [""]})
             return Completion(json.dumps({"questions": targets, "warnings": []}), 123, 45, "stop")
-        if system == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM:
+        if system in (MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM):
             content = messages[1]["content"]
             question = json.loads(content[0]["text"] if isinstance(content, list) else content)
             try:
@@ -106,6 +153,17 @@ class FakeClient:
             except (ValueError, KeyError, TypeError):
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
+            if system == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM:
+                labels = [(question["subproblem"] + "".join("(" + part + ")" for part in label.split("/"))
+                           if question["subproblem"] and label else question["subproblem"] or label)
+                          for label in question["answer_labels"]]
+                parts = []
+                for label in labels:
+                    match = next((answer for answer in matching if answer["subproblem"] == label), None)
+                    match = match or (matching[0] if len(matching) == 1 else None)
+                    if match:
+                        parts.append("### " + (label or question["problem"]) + "\n" + match["answer"])
+                return Completion("\n".join(parts), 123, 45, self.finish_reason)
             normalized = []
             for expected in question["expected_answers"]:
                 match = next((answer for answer in matching if answer["subproblem"] == expected["subproblem"]), None)

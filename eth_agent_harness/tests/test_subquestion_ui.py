@@ -5,13 +5,14 @@ import json
 import threading
 from unittest.mock import patch
 
-from eth_harness.client import Completion
-from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+from eth_harness.client import Completion, ClientError
+from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
 from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
 from eth_harness.structured_exams import prepare_grading
 from eth_harness.ui_server import UIApp
 from marking_fixtures import is_marking
 from test_exam_ui import RecordingExamClient
+from test_exams import FakeFormatter, exam_clients
 from test_request_limiter import auto_advance_limiter
 import test_ui as fixtures
 
@@ -175,10 +176,10 @@ class NumberedClient(RecordingExamClient):
                     ("1.1", ["a", "b"], 4, 6, []),
                     ("1.2", ["c", "d"], 7, 9, ["1.1"]),
                     ("1.3", [""], 10, 11, []))], "warnings": []}), 20, 10, "stop")
-        if (self.fail_first and messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+        if (self.fail_first and messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
                 and data(messages)["subproblem"] == "1.1"):
             self.calls.append((deepcopy(messages), max_tokens))
-            return Completion("Invented malformed response.", 10, 5, "stop")
+            raise ClientError("Invented HTTP 502 from the solver")
         return super().complete(messages, max_tokens)
 
 
@@ -193,20 +194,24 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         self.app._request_limiter = auto_advance_limiter()
         self.exam_id = self.app.state()["exams"][0]["id"]
 
-    def solve(self, solver=None):
+    def solve(self, solver=None, formatter=None):
         solver = solver or NumberedClient()
         structurer = NumberedClient()
-        with patch("eth_harness.__main__.make_client", side_effect=[solver, structurer]):
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(solver, structurer, formatter)):
             job = self.finish(self.app, self.app.start_exam_run({
                 "exam_id": self.exam_id, "model": solver.model}))
         return self.app.exam_run_detail(job["run_id"]), solver
 
     def test_ui_sends_numbered_groups_preserves_all_dependency_answers_and_grades_each_part(self):
-        run, solver = self.solve()
+        formatter = FakeFormatter()
+        run, solver = self.solve(formatter=formatter)
         self.assertEqual(run["status"], "ok")
         self.assertEqual(run["subquestion_plan"]["policy"], NUMBERED_POLICY)
         requests = {data(messages)["subproblem"]: data(messages) for messages, _ in solver.calls}
         self.assertEqual(set(requests), {"1.1", "1.2", "1.3"})
+        self.assertTrue(all("expected_answers" not in request for request in requests.values()))
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
+                            for messages, _ in solver.calls))
         self.assertIn("(a) Calculate", requests["1.1"]["subquestion_markdown"])
         self.assertIn("(b) Calculate", requests["1.1"]["subquestion_markdown"])
         self.assertNotIn("### 1.2", requests["1.1"]["subquestion_markdown"])
@@ -220,6 +225,14 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         self.assertIn("Given x = 2", requests["1.2"]["context"])
         self.assertEqual(len(run["answers"]), 5)
         self.assertEqual(len(run["grading"]["items"]), 5)
+        self.assertEqual(run["formatter_model"], formatter.model)
+        self.assertEqual(len(formatter.calls), 3)
+        solver_texts = {result["raw_response"] for result in run["markdown_results"]}
+        for messages, cap in formatter.calls:
+            request = data(messages)
+            self.assertEqual(set(request), {"expected_answers", "lines"})
+            self.assertIn("".join(line["text"] for line in request["lines"]), solver_texts)
+            self.assertIsNone(cap)
         grader = PointsGrader()
         with patch("eth_harness.__main__.make_client", return_value=grader):
             self.finish(self.app, self.app.start_exam_assessment({"run_id": run["id"], "model": grader.model}))
@@ -232,12 +245,12 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
 
     def test_retry_replaces_whole_numbered_group_and_dependents_but_preserves_independent_question(self):
         parent, solver = self.solve(NumberedClient(fail_first=True))
-        self.assertEqual(parent["markdown_results"][0]["status"], "invalid_output")
+        self.assertEqual(parent["markdown_results"][0]["status"], "failed")
         self.assertEqual(parent["markdown_results"][1]["blocked_by"], ["md_1_q_1"])
         self.assertEqual(len(solver.calls), 2)
         self.source.unlink()
         retry = NumberedClient()
-        with patch("eth_harness.__main__.make_client", return_value=retry), \
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(retry)), \
                 patch("eth_harness.markdown_subquestions.prepare_subquestions", side_effect=AssertionError("No replanning")):
             job = self.finish(self.app, self.app.retry_exam_run({"run_id": parent["id"], "question_id": "md_1_q_1"}))
         child = self.app.exam_run_detail(job["run_id"])
@@ -248,3 +261,30 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual((child["status"], len(child["answers"])), ("ok", 5))
         self.assertEqual(child["subquestion_plan"], parent["subquestion_plan"])
         self.assertEqual(self.app.exam_run_detail(parent["id"]), parent)
+
+    def test_formatter_retry_reuses_original_solver_response_and_unblocks_related_group(self):
+        class BadFirstFormatter(FakeFormatter):
+            def complete(self, messages, max_tokens):
+                if data(messages)["expected_answers"][0]["subproblem"] == "1.1(a)":
+                    self.calls.append((deepcopy(messages), max_tokens))
+                    return Completion("Invented malformed formatting map.", 10, 5, "stop")
+                return super().complete(messages, max_tokens)
+
+        parent, solver = self.solve(formatter=BadFirstFormatter())
+        failed = parent["markdown_results"][0]
+        self.assertEqual(failed["solver_request"]["status"], "ok")
+        self.assertEqual(failed["formatting"]["status"], "invalid_output")
+        self.assertEqual(parent["markdown_results"][1]["blocked_by"], ["md_1_q_1"])
+        self.assertEqual(len(solver.calls), 2)
+        self.source.unlink()
+        retry, formatter = NumberedClient(), FakeFormatter()
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(retry, formatter=formatter)), \
+                patch("eth_harness.markdown_subquestions.prepare_subquestions", side_effect=AssertionError("No replanning")):
+            job = self.finish(self.app, self.app.retry_exam_run({"run_id": parent["id"], "question_id": "md_1_q_1"}))
+        child = self.app.exam_run_detail(job["run_id"])
+        self.assertEqual([data(messages)["subproblem"] for messages, _ in retry.calls], ["1.2"])
+        self.assertEqual(len(formatter.calls), 2)
+        self.assertEqual(child["markdown_results"][0]["solver_request"], failed["solver_request"])
+        self.assertTrue(child["markdown_results"][0]["solver_reused"])
+        self.assertEqual(child["markdown_results"][2], parent["markdown_results"][2])
+        self.assertEqual((child["status"], len(child["answers"])), ("ok", 5))

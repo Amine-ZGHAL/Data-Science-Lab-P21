@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from eth_harness.__main__ import DemoClient, dispatch, make_client, parser
+from eth_harness.answer_formatter import DEFAULT_FORMATTER_MODEL
 from eth_harness.client import Completion
 from eth_harness.experiment import evaluate_run, load_run, run_experiment
 from eth_harness.storage import HarnessError, load_answers, load_env, load_questions
@@ -105,6 +106,42 @@ class ClientConfigurationTests(unittest.TestCase):
             with patch.dict("os.environ", {"SWISSAI_STRUCTURING_MODEL": "invented-env-structurer"}, clear=True):
                 self.assertEqual(load_env(root)["SWISSAI_STRUCTURING_MODEL"], "invented-env-structurer")
 
+    def test_formatter_default_is_qwen_and_independent_of_other_roles(self):
+        self.config.update({"SWISSAI_STRUCTURING_MODEL": "invented-structuring-model",
+                            "SWISSAI_GRADER_MODEL": "invented-grader-model",
+                            "SWISSAI_EXTRACTOR_MODEL": "invented-extractor-model"})
+        for setting in (None, "", "   "):
+            with self.subTest(setting=setting):
+                if setting is None:
+                    self.config.pop("SWISSAI_FORMATTER_MODEL", None)
+                else:
+                    self.config["SWISSAI_FORMATTER_MODEL"] = setting
+                with patch("eth_harness.__main__.load_env", return_value=self.config):
+                    client = make_client(Path("/synthetic-config-root"), "formatter")
+                self.assertEqual(client.model, DEFAULT_FORMATTER_MODEL)
+                self.assertEqual(client.model, "SwissAI-Research/Qwen/Qwen3.8-27B")
+                self.assertIsNone(client.timeout)
+                self.assertIsNone(client.connect_timeout)
+
+    def test_formatter_override_and_saved_model_take_precedence(self):
+        self.config["SWISSAI_FORMATTER_MODEL"] = "invented-configured-formatter"
+        with patch("eth_harness.__main__.load_env", return_value=self.config):
+            configured = make_client(Path("/synthetic-config-root"), "formatter")
+            saved = make_client(Path("/synthetic-config-root"), "formatter", model="invented-saved-formatter")
+            solver = make_client(Path("/synthetic-config-root"), "solver")
+        self.assertEqual(configured.model, "invented-configured-formatter")
+        self.assertEqual(saved.model, "invented-saved-formatter")
+        self.assertEqual(solver.model, "invented-model")
+
+    def test_formatter_model_is_allowed_in_file_and_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("SWISSAI_FORMATTER_MODEL=invented-file-formatter\n")
+            with patch.dict("os.environ", {}, clear=True):
+                self.assertEqual(load_env(root)["SWISSAI_FORMATTER_MODEL"], "invented-file-formatter")
+            with patch.dict("os.environ", {"SWISSAI_FORMATTER_MODEL": "invented-env-formatter"}, clear=True):
+                self.assertEqual(load_env(root)["SWISSAI_FORMATTER_MODEL"], "invented-env-formatter")
+
     def test_supplied_env_template_is_accepted_by_loader(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             root = Path(directory)
@@ -112,6 +149,7 @@ class ClientConfigurationTests(unittest.TestCase):
             config = load_env(root)
         self.assertNotIn("SWISSAI_TIMEOUT_SECONDS", config)
         self.assertIn("SWISSAI_STRUCTURING_MODEL", config)
+        self.assertEqual(config["SWISSAI_FORMATTER_MODEL"], DEFAULT_FORMATTER_MODEL)
 
     def test_legacy_timeouts_from_file_and_environment_are_ignored(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -118,8 +118,10 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(job["run_id"], run_id)
         self.assertEqual(self.app.exam_run_detail(run_id), manual)
         self.assertEqual(len(solver.calls), 4)  # Boundaries, grouping and two solves.
+        self.assertEqual(len(solver.formatting_calls), 2)
         self.assertEqual(len(grader.calls), 6)
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.calls))
+        self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.formatting_calls))
         self.assertIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(grader.calls))
         self.assertNotIn("SYNTHETIC-MANUAL-NOTE", json.dumps(grader.calls))
         saved = self.app.exam_assessments(run_id)["assessments"]
@@ -260,22 +262,33 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
                 self.assertEqual(history["assessments"], [])
                 self.assertEqual(history["materials"], [])
 
-    def test_valid_answers_in_truncated_solver_run_can_be_assessed(self):
-        run_id = self.run_exam(exam_fixtures.FakeClient(finish_reason="length"))
+    def test_legacy_valid_answers_in_truncated_solver_run_can_be_assessed(self):
+        run_id = self.run_exam(exam_fixtures.FakeClient(finish_reason="length"), legacy=True)
         self.assertEqual(self.app.exam_run_detail(run_id)["status"], "truncated")
         assessment, grader = self.assess(run_id)
         self.assertEqual(len(grader.calls), 6)
         self.assertEqual(assessment["status"], "complete")
 
-    def test_failed_and_unstructured_solver_runs_rejected_before_client(self):
+    def test_legacy_failed_and_unstructured_solver_runs_rejected_before_client(self):
         clients = (exam_fixtures.FakeClient(error=ClientError("Synthetic solver failure")),
                    exam_fixtures.FakeClient(content="Unstructured invented answer: four."))
         for client in clients:
-            run_id = self.run_exam(client)
+            run_id = self.run_exam(client, legacy=True)
             with patch("eth_harness.__main__.make_client", side_effect=AssertionError("No grader for unusable run")) as make, \
                     self.assertRaises(HarnessError):
                 self.app.start_exam_assessment(self.assessment_payload(run_id))
             make.assert_not_called()
+
+    def test_incomplete_freeform_solver_response_is_not_formatted_or_graded(self):
+        solver = exam_fixtures.FakeClient(finish_reason="length")
+        run_id = self.run_exam(solver)
+        record = self.app.exam_run_detail(run_id)
+        self.assertEqual(record["answers"], [])
+        self.assertEqual(solver.formatting_calls, [])
+        self.assertTrue(all(item["status"] == "truncated" for item in record["markdown_results"]))
+        with patch("eth_harness.__main__.make_client", side_effect=AssertionError("No grader for incomplete work")), \
+                self.assertRaises(HarnessError):
+            self.app.start_exam_assessment(self.assessment_payload(run_id))
 
     def test_grader_failure_is_recorded_without_automatic_retry(self):
         run_id = self.run_exam()

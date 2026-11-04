@@ -81,6 +81,13 @@ shows each saved request and its outcomes; answers and grades remain separate by
 lettered part. Requests share the 10/minute queue. Historical whole-problem and
 individual-subquestion runs retain their saved grouping and retry behavior.
 The UI describes the running server's mode; restart it to use the new grouping.
+New Markdown runs let the solver answer in ordinary text. A separate Qwen formatter
+then maps that text to the planned answer parts for grading. It selects original
+text ranges; it cannot rewrite calculations or fill missing answers. The original
+response and formatting result are saved separately. **Retry formatting** reuses
+the saved solver response. Set `SWISSAI_FORMATTER_MODEL` to override the default
+`SwissAI-Research/Qwen/Qwen3.8-27B`. Formatting shares the 10/minute queue and has
+no app-set output-token cap. Existing runs keep their original response pipeline.
 The boundary split preserves printed points and choices as source text. The shared
 grading preparation reads those points and any printed allocations in official
 solution materials; supplied rubrics and matched structured points are preserved.
@@ -108,7 +115,7 @@ server timeouts still apply.
 Extracted exam text, structured JSON and grading materials also have no local
 text-length or file-size cap.
 Grading streams responses and closes each request as soon as its complete JSON
-result passes validation. Solver requests keep their existing response format.
+result passes validation. Markdown solver answers are formatted separately before grading.
 Use **Retry this subquestion and its parts**, **Retry this subquestion**, **Retry this question**, **Retry this problem**, **Retry this page group**, or **Retry this grade**
 beside a failed result to repeat only that part. Retries reuse the original model
 and saved inputs, preserve other results, and create a new history entry.

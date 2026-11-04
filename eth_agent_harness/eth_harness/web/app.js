@@ -5,7 +5,7 @@
   const token = document.querySelector('meta[name="ui-token"]').content;
   const state = {
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
-    busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions",
+    busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false,
     jobs: new Map(), jobTimers: new Map(), finishedJobs: [], submitting: false, maxActiveJobs: 4, rateLimit: 10, partSequence: 0, loadingModels: false, leaveResolve: null,
     assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
     assessmentVersion: 0, pendingMaterials: null, structured: null,
@@ -58,10 +58,11 @@
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
   function assessmentConcurrencyLabel(assessment) { return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} answers graded simultaneously` : "Answers graded sequentially"; }
   function numberedGroups(run) { return run?.subquestion_plan?.policy === "markdown-numbered-groups-v1"; }
+  function formattingRetry(run, part) { return run?.answer_formatting_policy === "verbatim-answer-format-v1" && part?.status !== "ok" && part?.solver_request?.status === "ok" && part.solver_request.finish_reason === "stop" && !!part.solver_request.raw_response?.trim() && !part.blocked_by?.length; }
   function executionLabel(run) { return run?.execution_mode === "page_batches" ? `Page groups · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_subquestions" ? `${numberedGroups(run) ? "Numbered subquestions" : "Markdown subquestions"} · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_questions" ? `Concurrent Markdown questions · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
   function markdownRunPreparation() {
     if (state.markdownSolverMode === "numbered_groups") return {
-      note: `Each Markdown request contains one subquestion, such as 1.1, with its nested parts (a), (b), (c) together. Subquestions 1.2 and 1.3 are separate requests. Shared givens and diagrams are included. Up to four independent questions run concurrently; related questions wait for the earlier solver answers they need. Unchanged Markdown reuses its saved plan across models. Answers and grades remain separate by part. All calls share the ${state.rateLimit} requests/minute queue. Choose a vision-capable solver for diagrams.`,
+      note: `Each Markdown request contains one subquestion, such as 1.1, with its nested parts (a), (b), (c) together. Subquestions 1.2 and 1.3 are separate requests. Shared givens and diagrams are included. Up to four independent questions run concurrently; related questions wait for the earlier solver answers they need. Unchanged Markdown reuses its saved plan across models. ${state.markdownAnswerFormatting ? "The solver answers freely; a separate Qwen formatter assigns its original text to the answer parts for grading. " : ""}Answers and grades remain separate by part. All calls share the ${state.rateLimit} requests/minute queue. Choose a vision-capable solver for diagrams.`,
       stage: "Loading saved subquestions or preparing their plan…",
     };
     if (state.markdownSolverMode === "whole_problems") return {
@@ -1317,6 +1318,10 @@
     const button = element("button", "secondary-button solver-part-retry", batch ? "Retry this page group" : grouped ? "Retry this subquestion and its parts" : subquestion ? "Retry this subquestion" : markdown ? "Retry this problem" : "Retry this question"); button.type = "button";
     button.dataset[batch ? "batchId" : "questionId"] = batch ? part.batch_id : part.question_id;
     button.title = batch ? "Send only this page group again. All its subparts are replaced together; other groups and the original run are preserved." : grouped ? "Solve this subquestion again with all its nested parts, then rerun subquestions that depend on it. Independent answers and the original run are preserved." : subquestion ? "Solve this saved subquestion and its dependent descendants again, using the saved plan and model. Independent answers and the original run are preserved." : markdown ? "Solve only this saved whole problem again, including its subparts. Markdown is not split again; other problems and the original run are preserved." : "Solve only this question again, using the saved model and inputs. Other answers and the original run are preserved.";
+    if (formattingRetry(run, part)) {
+      button.textContent = "Retry formatting";
+      button.title = "Format the saved solver response again without rerunning this solver request. Dependent subquestions can then continue.";
+    }
     button.disabled = solverRetryBlocked(); button.addEventListener("click", () => retrySolverPart(run, part, batch)); return button;
   }
   async function retrySolverPart(run, part, batch) {
@@ -1329,7 +1334,7 @@
       const result = await api("/api/exam-run-retry", {run_id: run.id, [batch ? "batch_id" : "question_id"]: batch ? part.batch_id : part.question_id});
       if (version === state.viewVersion && state.run?.id === run.id && submittedDraft === JSON.stringify([state.draft, state.materials, state.customAnswers])) renderRun(run, true);
       trackJob({id: result.job_id, exam_id: examId, run_id: run.id, source_run_id: run.id, kind: batch ? "pdf" : "exam", title, model: run.model, originVersion: version,
-        stage: batch ? "Retrying this page group…" : numberedGroups(run) ? "Retrying this subquestion, its nested parts and dependent subquestions…" : run.execution_mode === "markdown_subquestions" ? "Retrying this subquestion and dependent parts…" : run.execution_mode === "markdown_questions" ? "Retrying this whole problem…" : "Retrying this question…"});
+        stage: formattingRetry(run, part) ? "Formatting the saved solver answer…" : batch ? "Retrying this page group…" : numberedGroups(run) ? "Retrying this subquestion, its nested parts and dependent subquestions…" : run.execution_mode === "markdown_subquestions" ? "Retrying this subquestion and dependent parts…" : run.execution_mode === "markdown_questions" ? "Retrying this whole problem…" : "Retrying this question…"});
     } catch (error) { errorAt("page-error", error.message); }
     finally { state.submitting = false; syncControls(); }
   }
@@ -1496,13 +1501,14 @@
     const results = questions.map((question) => ({question, result: byResult.get(question.id) || {question_id: question.id, status: "pending"}}));
     const complete = results.filter(({result}) => result.status === "ok").length;
     const blocked = results.filter(({result}) => result.blocked_by?.length).length;
-    const failed = results.filter(({result}) => !result.blocked_by?.length && ["failed", "invalid_output", "truncated"].includes(result.status)).length;
+    const failed = results.filter(({result}) => !result.blocked_by?.length && !(formattingRetry(run, result) && !result.formatting) && ["failed", "invalid_output", "truncated"].includes(result.status)).length;
     const unfinished = results.length - complete - blocked - failed;
     const label = (id) => byQuestion.has(id) ? partLabel(byQuestion.get(id)) : id;
     $("question-results-summary").textContent = questions.length
       ? `${complete} / ${questions.length} ${grouped ? "numbered subquestions" : "subquestions"} answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${blocked ? ` · ${blocked} blocked by earlier failures` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. ${grouped ? "Each request keeps its nested parts together; answers and grades remain separate by part. " : ""}Independent questions run together; dependent questions wait and receive only the required earlier solver answers. ${run.subquestion_preparation?.source === "cached" ? "Reused saved question plan; no planning request was made for this run." : "Questions, givens and dependencies are saved before solving."}`
       : "No saved subquestion plan is available yet. Subquestions are planned before solving; check the preparation responses below.";
     if (run.structuring_model) container.append(element("p", "field-hint", `Boundary model: ${run.structuring_model}`));
+    if (run.answer_formatting_policy) container.append(element("p", "field-hint", `Answer formatter: ${run.formatter_model || "Qwen"}. The solver answers freely; formatting keeps its original wording. Missing answers are marked, never filled in.`));
     if (run.subquestion_preparation && (run.subquestion_structuring_model || run.structuring_model)) container.append(element("p", "field-hint", `Subquestion planning model: ${run.subquestion_structuring_model || run.structuring_model}`));
     if (run.markdown_preflight_error) container.append(element("p", "inline-error", run.markdown_preflight_error), element("p", "field-hint", "Adjust the linked diagrams and start a new run. The saved plans remain available to review; individual retries are unavailable for this run."));
     if (split.context) {
@@ -1514,8 +1520,8 @@
     [markdownPreparationRecord(run.question_preparation, "Whole-problem boundary response"), markdownPreparationRecord(run.subquestion_preparation, "Subquestion planning response")].filter(Boolean).forEach((record) => container.append(record));
     results.forEach(({question, result: item}) => {
       const record = element("details", "question-response markdown-question-response"); const summary = element("summary");
-      const status = item.blocked_by?.length ? "Blocked by earlier failure" : {ok: "Answered", truncated: "Incomplete", failed: "Failed", invalid_output: "Review response", running: "Running", pending: "Waiting"}[item.status] || "Unfinished";
-      summary.append(element("span", "question-response-title", partLabel(question)), element("span", `tag${["failed", "invalid_output", "truncated"].includes(item.status) ? " failed" : ""}`, status)); record.append(summary);
+      const status = item.blocked_by?.length ? "Blocked by earlier failure" : formattingRetry(run, item) ? (item.formatting ? "Formatting failed" : "Awaiting formatting") : {ok: "Answered", truncated: "Incomplete", failed: "Failed", invalid_output: "Review response", running: "Running", pending: "Waiting"}[item.status] || "Unfinished";
+      summary.append(element("span", "question-response-title", partLabel(question)), element("span", `tag${!(formattingRetry(run, item) && !item.formatting) && ["failed", "invalid_output", "truncated"].includes(item.status) ? " failed" : ""}`, status)); record.append(summary);
       const body = element("div", "question-response-body"); const usage = item.usage || {};
       const metadata = [Number.isInteger(question.start_line) && Number.isInteger(question.end_line) ? `Source lines ${question.start_line}–${question.end_line}` : null,
         question.source_pages?.length ? `Source pages ${question.source_pages.join(", ")}` : null,
@@ -1554,7 +1560,14 @@
         answerBlock.append(element("p", "answer-text question-answer-text", answer.answer || "No answer returned.")); body.append(answerBlock);
       });
       const raw = element("details", "assessment-reference"); raw.append(element("summary", "", "Original solver response"), element("pre", "markdown-source", item.raw_response || "No solver response was saved for this subquestion.")); body.append(raw);
-      if (!run.markdown_preflight_error && !item.blocked_by?.length && ["failed", "truncated", "invalid_output", "pending", "running", "missing"].includes(item.status)) body.append(solverPartRetry(run, item), element("p", "field-hint", grouped ? "Retry sends this entire subquestion with all its nested parts, then reruns dependent subquestions with fresh answers. Independent answers and the original run are preserved; no new preparation is needed." : "Retry uses the saved plan and reruns this subquestion and its dependent descendants with fresh dependency answers. Independent answers are reused in the new run; the original run is preserved."));
+      if (item.formatting) {
+        const formatting = item.formatting;
+        body.append(element("p", "field-hint", `Formatting: ${formatting.model} · ${formatting.status === "ok" ? "Ready for grading" : "Failed"} · ${quantity(formatting.latency_seconds)} s · ${quantity(formatting.usage?.output_tokens, 0)} output tokens`));
+        if (formatting.missing_answer_ids?.length) body.append(element("p", "field-hint", `${formatting.missing_answer_ids.length} part(s) had no answer in the solver response. No replacement answer was generated.`));
+        const mapping = element("details", "assessment-reference");
+        mapping.append(element("summary", "", "Formatter response"), element("pre", "markdown-source", formatting.raw_response || "No formatter response was saved.")); body.append(mapping);
+      }
+      if (!run.markdown_preflight_error && !item.blocked_by?.length && ["failed", "truncated", "invalid_output", "pending", "running", "missing"].includes(item.status)) body.append(solverPartRetry(run, item), element("p", "field-hint", formattingRetry(run, item) ? "Retry uses the saved answer and repeats only formatting for this subquestion. Dependent subquestions can then continue." : grouped ? "Retry sends this entire subquestion with all its nested parts, then reruns dependent subquestions with fresh answers. Independent answers and the original run are preserved; no new preparation is needed." : "Retry uses the saved plan and reruns this subquestion and its dependent descendants with fresh dependency answers. Independent answers are reused in the new run; the original run is preserved."));
       record.append(body); container.append(record);
     });
   }
@@ -1668,6 +1681,7 @@
     state.canAttachSolutionPages = data.can_attach_solution_pages === true;
     state.canAcceptGraderScore = data.can_accept_grader_score === true;
     state.markdownSolverMode = ["whole_problems", "numbered_groups"].includes(data.markdown_solver_mode) ? data.markdown_solver_mode : "subquestions";
+    state.markdownAnswerFormatting = data.markdown_answer_formatting === "verbatim-answer-format-v1";
     if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
     if (Number.isInteger(data.rate_limit?.requests_per_minute)) state.rateLimit = data.rate_limit.requests_per_minute;
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];

@@ -79,7 +79,11 @@ For a real exam:
    model. Up to four independent questions run concurrently; dependent questions
    wait and receive all the saved answers from their required earlier questions.
    Official solutions, rubrics and grading feedback stay out of solver requests.
-   The solver returns one labelled answer for each planned part, so answers and
+   The solver gives a free-text worked answer with natural part labels, without
+   producing JSON. A separate Qwen formatter maps original response lines to the
+   planned answer parts; the app copies those lines verbatim into the grader's
+   answer format. It never rewrites maths or generates missing answers. Missing
+   parts receive an explicit no-answer marker. Answers and
    grades remain separately viewable by lettered part. Open **Numbered subquestion
    responses** to inspect requests, diagrams, dependencies and outcomes.
    Historical whole-problem and individual-subquestion runs retain their saved
@@ -87,6 +91,15 @@ For a real exam:
    restart it to use the new grouping. Structured JSON inputs keep their existing
    question/subpart inventory and sequential separate requests; they are not
    regrouped. Select a vision-capable solver for diagrams.
+   `SWISSAI_FORMATTER_MODEL` selects this separate formatter (default:
+   `SwissAI-Research/Qwen/Qwen3.8-27B`), independently of the solver, structurer
+   and grader. It receives answer labels and raw solver output only. Mapping can
+   still associate text with the wrong part, so review the saved original when
+   needed. The formatter shares the same request limiter and has no output cap.
+   The UI shows its model, status and usage separately. Raw solver text is saved
+   before formatting; **Retry formatting** repeats only that stage for the target,
+   then allows dependent subquestions to continue. Old runs, direct PDF requests
+   and structured-JSON solving retain their existing response formats.
    The boundary splitter preserves printed point values and MCQ choices as text.
    Shared grading preparation reads these allocations and any printed marks in
    available official solutions before the grading votes. Supplied rubrics and
@@ -423,6 +436,8 @@ Code boundaries are deliberately small:
   givens and dependencies; caches plans by source content and grouping policy.
 - `markdown_subquestion_runs.py`: runs numbered questions with their lettered
   parts together and retries dependencies, retaining historical subquestion support.
+- `answer_formatter.py`: maps free-text solver output to answer fields through
+  original line ranges, preserving the source and validating saved mappings offline.
 - `exams.py`: discovers exams, freezes question snapshots, and links compatible
   saved Markdown runs to structured inventories.
 - `exam_scoring.py`: combines per-answer assessments over the full inventory.

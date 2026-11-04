@@ -234,7 +234,7 @@ function questionView() {
     api: async () => ({}),
   };
   vm.createContext(context);
-  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "executionLabel", "markdownRunPreparation",
+  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "formattingRetry", "executionLabel", "markdownRunPreparation",
     "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderMarkdownSubquestionResults", "refreshState"]) {
     const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
     assert.ok(start >= 0, `Missing app function ${name}`);
@@ -329,4 +329,43 @@ test("numbered subquestions show only diagrams actually sent, including an inten
   view.context.renderMarkdownSubquestionResults(run, false);
   const images = descendants(view.elements.get("question-results")).filter((node) => node.tagName === "img");
   assert.deepEqual(images.map((image) => image.alt), ["invented-first-selected-diagram.png"]);
+});
+
+test("formatting failures retain solver output and offer formatting-only retry", () => {
+  const view = questionView(), run = numberedRun();
+  run.answer_formatting_policy = "verbatim-answer-format-v1";
+  run.formatter_model = "Invented/Qwen";
+  const part = run.markdown_results[2];
+  part.raw_response = "Invented free answer with unescaped \\frac{x}{2}.";
+  part.solver_request = {status: "ok", finish_reason: "stop", raw_response: part.raw_response};
+  part.formatting = {model: run.formatter_model, status: "invalid_output", raw_response: "Invented malformed mapping", missing_answer_ids: [], usage: {output_tokens: 4}, latency_seconds: 2};
+  view.context.renderMarkdownSubquestionResults(run, false);
+  const content = view.elements.get("question-results");
+  assert.match(content.textContent, /Formatting failed/);
+  assert.match(content.textContent, /Invented free answer with unescaped/);
+  assert.match(content.textContent, /Invented\/Qwen/);
+  const retry = descendants(content).find((node) => node.tagName === "button");
+  assert.equal(retry.textContent, "Retry formatting");
+  assert.match(retry.title, /without rerunning this solver request/);
+  retry.handlers.click();
+  assert.deepEqual(view.retries, [{runId: run.id, questionId: "group3", batch: false}]);
+  part.formatting = null;
+  view.context.renderMarkdownSubquestionResults(run, false);
+  assert.match(view.elements.get("question-results").textContent, /Awaiting formatting/);
+  assert.doesNotMatch(view.elements.get("question-results-summary").textContent, /request error/);
+  assert.match(view.elements.get("question-results-summary").textContent, /1 unfinished/);
+  part.solver_request.status = "failed";
+  view.context.renderMarkdownSubquestionResults(run, false);
+  const solverRetry = descendants(view.elements.get("question-results")).find((node) => node.tagName === "button");
+  assert.equal(solverRetry.textContent, "Retry this subquestion and its parts");
+});
+
+test("new formatter workflow is advertised only when the running server supports it", async () => {
+  const view = questionView();
+  view.context.api = async () => ({markdown_solver_mode: "numbered_groups", markdown_answer_formatting: "verbatim-answer-format-v1"});
+  await view.context.refreshState();
+  assert.match(view.context.markdownRunPreparation().note, /solver answers freely.*Qwen formatter/);
+  view.context.api = async () => ({markdown_solver_mode: "numbered_groups"});
+  await view.context.refreshState();
+  assert.doesNotMatch(view.context.markdownRunPreparation().note, /Qwen formatter/);
 });

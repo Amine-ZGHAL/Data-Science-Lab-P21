@@ -10,9 +10,10 @@ from eth_harness.storage import HarnessError
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
 from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
-from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
 from eth_harness.ui_server import DEMO_EXAM, UIApp, make_server
-from test_exams import FakeClient
+from test_exams import FakeClient, FakeFormatter, exam_clients
+from test_request_limiter import auto_advance_limiter
 import test_ui as fixtures
 
 
@@ -76,6 +77,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.output.mkdir()
         (self.output / "invented.paddle.md").write_text(DEMO_EXAM)
         self.app = UIApp(self.root, exam_output=self.output)
+        self.app._request_limiter = auto_advance_limiter()
         self.exam_id = self.app.state()["exams"][0]["id"]
 
     def exam_payload(self, **changes):
@@ -132,7 +134,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             else:
                 question = json.loads(messages[1]["content"])
                 self.assertIn(question["question_id"], ("md_1_q_1", "md_2_q_1"))
-                self.assertEqual(messages[0]["content"], MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM)
+                self.assertEqual(messages[0]["content"], MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM)
                 self.assertEqual(question["previous_answers"], [])
                 if question["question_id"] == "md_1_q_1":
                     self.assertIn("(a) Find the net force", question["subquestion_markdown"])
@@ -195,11 +197,12 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         client.reasoning_effort = "low"
         structurer = RecordingExamClient()
         structurer.model = "invented-dedicated-structuring-model"
-        with patch("eth_harness.__main__.make_client", side_effect=[client, structurer]) as make:
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(client, structurer)) as make:
             job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(
                 model=client.model, reasoning_effort="low")))
         self.assertEqual(make.call_args_list, [
             call(self.root, "solver", model=client.model, reasoning_effort="low"),
+            call(self.root, "formatter"),
             call(self.root, "structuring"),
         ])
         record = self.app.exam_run_detail(job["run_id"])
@@ -210,7 +213,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(len(client.calls), 2)
         self.assertEqual(len(structurer.calls), 2)
         self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_SPLIT_SYSTEM)
-        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM for messages, _ in client.calls))
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM for messages, _ in client.calls))
         self.assertEqual(record["markdown_split"]["questions"][0]["markdown"],
                          "".join(DEMO_EXAM.splitlines(keepends=True)[2:6]))
         self.assertEqual([answer["id"] for answer in record["answers"]],
@@ -229,7 +232,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
     def test_new_solver_model_reuses_original_split_without_structuring_client(self):
         solver, structurer = RecordingExamClient(), RecordingExamClient()
         structurer.model = "invented-dedicated-structuring-model"
-        with patch("eth_harness.__main__.make_client", side_effect=[solver, structurer]):
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(solver, structurer)):
             first_job = self.finish(self.app, self.app.start_exam_run(self.exam_payload()))
         original = self.app.exam_run_detail(first_job["run_id"])
 
@@ -243,7 +246,8 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         with patch("eth_harness.__main__.make_client", return_value=second_solver) as make:
             second_job = self.finish(reopened, reopened.start_exam_run(
                 self.exam_payload(model=second_solver.model)))
-        make.assert_called_once_with(self.root, "solver", model=second_solver.model)
+        self.assertEqual(make.call_args_list, [call(self.root, "solver", model=second_solver.model),
+                                               call(self.root, "formatter")])
         record = reopened.exam_run_detail(second_job["run_id"])
         self.assertEqual(record["model"], second_solver.model)
         self.assertEqual(record["structuring_model"], structurer.model)
@@ -258,10 +262,10 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(record["subquestion_plan"], original["subquestion_plan"])
         self.assertEqual(record["subquestion_preparation"]["source"], "cached")
         self.assertEqual(len(second_solver.calls), 2)
-        self.assertEqual(record["api_calls"], 2)
-        self.assertTrue(all(answer["answer"] == "Invented fresh answer from the second model."
+        self.assertEqual(record["api_calls"], 4)
+        self.assertTrue(all(answer["answer"].strip() == "Invented fresh answer from the second model."
                             for answer in record["answers"]))
-        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
                             for messages, _ in second_solver.calls))
 
     def test_numbered_group_run_reuses_legacy_boundaries_but_prepares_new_grouping(self):
@@ -272,11 +276,12 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         solver, structurer = RecordingExamClient(), RecordingExamClient()
         solver.model = "invented-numbered-group-model"
         reopened = UIApp(self.root, exam_output=self.output)
-        with patch("eth_harness.__main__.make_client", side_effect=[solver, structurer]) as make:
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(solver, structurer)) as make:
             job = self.finish(reopened, reopened.start_exam_run(
                 self.exam_payload(model=solver.model, budget=None)))
         record = reopened.exam_run_detail(job["run_id"])
         self.assertEqual(make.call_args_list, [call(self.root, "solver", model=solver.model),
+                                               call(self.root, "formatter"),
                                                call(self.root, "structuring")])
         self.assertEqual(record["execution_mode"], "markdown_subquestions")
         self.assertEqual(record["markdown_split"], legacy["markdown_split"])
@@ -288,7 +293,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_NUMBERED_GROUP_SYSTEM)
         self.assertEqual(len(solver.calls), 2)
         self.assertEqual(len(record["answers"]), 3)
-        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM and budget is None
+        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM and budget is None
                             for messages, budget in solver.calls))
         self.assertEqual(reopened.exam_run_detail(legacy_id), legacy)
 
@@ -302,7 +307,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                                               "context_ranges": [], "warnings": []}), 10, 5, "stop")
 
         solver = RecordingExamClient()
-        with patch("eth_harness.__main__.make_client", side_effect=[solver, InvalidStructurer()]):
+        with patch("eth_harness.__main__.make_client", side_effect=exam_clients(solver, InvalidStructurer())):
             job = self.finish(self.app, self.app.start_exam_run(self.exam_payload()))
         record = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(solver.calls, [])
@@ -416,7 +421,7 @@ class ExamHTTPTests(fixtures.UITestCase):
         self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job", "active_jobs",
                                                 "max_active_jobs", "rate_limit", "can_delete_runs",
                                                 "can_attach_solution_pages", "can_accept_grader_score",
-                                                "markdown_solver_mode"})
+                                                "markdown_solver_mode", "markdown_answer_formatting"})
         self.assertIs(json.loads(body)["can_delete_runs"], True)
         self.assertIs(json.loads(body)["can_attach_solution_pages"], True)
         self.assertIs(json.loads(body)["can_accept_grader_score"], True)

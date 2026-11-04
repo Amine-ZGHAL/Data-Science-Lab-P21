@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 
+from .answer_formatter import DEFAULT_FORMATTER_MODEL
 from .client import BASE_URL, ClientError, Completion, SwissClient
 from .experiment import evaluate_run, run_experiment
 from .solver import HARNESS_PLACEHOLDER_MESSAGE
@@ -20,6 +21,8 @@ def make_client(root: Path, role: str, model: str | None = None, temperature=0.0
     key = env.get("SWISSAI_API_KEY", "")
     model_setting = "SWISSAI_" + role.upper() + "_MODEL"
     chosen = model or env.get(model_setting, "")
+    if role == "formatter" and not chosen.strip():
+        chosen = DEFAULT_FORMATTER_MODEL
     if not key or "REPLACE" in key or not chosen or "REPLACE" in chosen:
         raise HarnessError(f"Set the API key and {model_setting} locally in .env, or select a model explicitly; never paste keys into chat.")
     # Keep the legacy env key readable without imposing its old timeout on live runs.
