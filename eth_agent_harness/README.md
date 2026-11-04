@@ -138,6 +138,18 @@ reported, with retry counts and links to earlier solver runs retained in history
 Retries share the same request-rate limit and do not change the solver's input
 using grading feedback.
 
+Existing comparisons can be upgraded to official PDF solutions after solving.
+The app matches each exam's filename metadata to the exact
+`exams/Exam_<id>_sol.pdf` filename; ambiguous or missing matches need attention.
+The dedicated `SWISSAI_STRUCTURING_MODEL` locates each problem's solution regions,
+including continuations, and the app crops them into separate reference files.
+These mappings and crops are cached for reuse across models. Each grading request
+receives only its problem's solution crops, including related subparts; adjacent
+problems on the same page are excluded. The solver is not rerun. All usable saved runs
+get new assessments under the same reference policy, while earlier assessments
+remain in history. If a server update is needed during a comparison, let active
+work finish before restarting and applying the upgrade.
+
 ### Original PDF pages, without the extractor
 
 Open **PDF pages**; the folder defaults to the project's `exams/` directory.

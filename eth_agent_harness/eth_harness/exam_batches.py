@@ -31,11 +31,15 @@ SCORE_FIELDS = {
     "pending_count", "conflict_count", "points_are_subtotal", "review_required", "warnings",
 }
 RECORD_FIELDS = {"schema_version", "id", "name", "created_at", "updated_at", "status",
-                 "exams", "models", "grader_model", "items", "summary"}
+                 "exams", "models", "grader_model", "items", "summary", "reference_policy"}
 ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run_id", "assessment_id",
                "solver", "grading", "score", "human_score", "error", "started_at", "finished_at",
                "_known_assessments", "_phase_started_at", "_retry_affected", "retry_phase", "retry_question_id",
-               "attempts", "solver_attempt_counts", "grading_attempt_counts"}
+               "attempts", "solver_attempt_counts", "grading_attempt_counts",
+               "grading_reference_policy", "grading_history"}
+REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
+GRADING_HISTORY_FIELDS = {"reference_policy", "assessment_id", "grading", "score", "human_score",
+                          "attempts", "attempt_counts"}
 
 
 def _now():
@@ -142,6 +146,7 @@ class BatchManager:
                 continue
             try:
                 record = strict_json(_read_text(path, None))
+                self._migrate(record)
                 self._validate(record, path.stem)
                 for item in record["items"]:
                     if item["status"] in ACTIVE:
@@ -153,11 +158,22 @@ class BatchManager:
                 self.warnings = ["Some campaign records could not be loaded. Their files were preserved locally."]
 
     @staticmethod
+    def _migrate(record):
+        """Old campaigns retain their existing assessment context and budgets."""
+        if isinstance(record, dict) and record.get("schema_version") == 1:
+            record.setdefault("reference_policy", "available_materials")
+            for item in record.get("items", []):
+                if isinstance(item, dict):
+                    item.setdefault("grading_reference_policy", "available_materials")
+                    item.setdefault("grading_history", [])
+
+    @staticmethod
     def _validate(record, identifier):
         if (not isinstance(record, dict) or set(record) != RECORD_FIELDS or record.get("id") != identifier
                 or record.get("schema_version") != 1 or not _text(record.get("name"))
                 or not isinstance(record.get("items"), list) or not record["items"]
-                or not isinstance(record.get("exams"), list) or not isinstance(record.get("models"), list)):
+                or not isinstance(record.get("exams"), list) or not isinstance(record.get("models"), list)
+                or record.get("reference_policy") not in REFERENCE_POLICIES):
             raise HarnessError("Invalid campaign record.")
         pairs = set()
         for exam in record["exams"]:
@@ -181,6 +197,23 @@ class BatchManager:
                     or not isinstance(item["attempts"], dict) or set(item["attempts"]) != {"solver", "grading"}
                     or not isinstance(item["_retry_affected"], list)):
                 raise HarnessError("Invalid campaign retry metadata.")
+            if (item["grading_reference_policy"] not in REFERENCE_POLICIES
+                    or not isinstance(item["grading_history"], list)):
+                raise HarnessError("Invalid campaign reference metadata.")
+            for old in item["grading_history"]:
+                if (not isinstance(old, dict) or set(old) != GRADING_HISTORY_FIELDS
+                        or old["reference_policy"] not in REFERENCE_POLICIES):
+                    raise HarnessError("Invalid previous campaign grading metadata.")
+                # Apply the same aggregate-only validation to archived reports.
+                archived = deepcopy(item)
+                archived.update(grading=old["grading"], score=old["score"], human_score=old["human_score"],
+                                grading_attempt_counts=old["attempt_counts"], grading_history=[])
+                archived["attempts"]["grading"] = old["attempts"]
+                snapshot = deepcopy(record)
+                snapshot["items"] = [archived]
+                snapshot["exams"] = [exam for exam in record["exams"] if exam["exam_id"] == item["exam_id"]]
+                snapshot["models"] = [item["model"]]
+                BatchManager._validate(snapshot, identifier)
             for phase in ("solver", "grading"):
                 counts = item[phase + "_attempt_counts"]
                 if (not isinstance(counts, dict) or any(not _text(key) or type(value) is not int
@@ -263,6 +296,7 @@ class BatchManager:
         record = {"schema_version": 1, "id": "batch_" + uuid.uuid4().hex,
                   "name": payload["name"].strip(), "created_at": created, "updated_at": created,
                   "status": "running", "models": list(payload["models"]), "grader_model": payload["grader_model"],
+                  "reference_policy": "available_materials",
                   "exams": [{"exam_id": identifier, "label": catalog[identifier].get("title") or identifier}
                             for identifier in payload["exam_ids"]], "items": [], "summary": {}}
         # Complete different exams first so their reusable split plans can be
@@ -276,7 +310,8 @@ class BatchManager:
                                         "_known_assessments": [], "_phase_started_at": None,
                                         "_retry_affected": [], "retry_phase": None, "retry_question_id": None,
                                         "attempts": {"solver": [], "grading": []},
-                                        "solver_attempt_counts": {}, "grading_attempt_counts": {}})
+                                        "solver_attempt_counts": {}, "grading_attempt_counts": {},
+                                        "grading_reference_policy": "available_materials", "grading_history": []})
         with self._lock:
             self._save(record)
             self._records[record["id"]] = record
@@ -300,6 +335,45 @@ class BatchManager:
         self.start()
         self._wake.set()
         return result
+
+    def use_solution_pdfs(self, identifier):
+        """Regrade saved answers with matching official PDFs, preserving history.
+
+        The policy switch is explicit and idempotent. It cannot interrupt live
+        work, repeat solving, or replenish a solver's per-question retry budget.
+        """
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            current = self._records[identifier]
+            if current["reference_policy"] == "solution_pdf":
+                return self._public(current)
+            if any(item["status"] not in TERMINAL for item in current["items"]):
+                raise HarnessError("Wait for this campaign to finish before changing its grading references.")
+            record = deepcopy(current)
+            record["reference_policy"] = "solution_pdf"
+            for item in record["items"]:
+                if item["assessment_id"] or item["attempts"]["grading"] or item["score"]:
+                    item["grading_history"].append({
+                        "reference_policy": item["grading_reference_policy"],
+                        "assessment_id": item["assessment_id"], "grading": deepcopy(item["grading"]),
+                        "score": deepcopy(item["score"]), "human_score": deepcopy(item["human_score"]),
+                        "attempts": deepcopy(item["attempts"]["grading"]),
+                        "attempt_counts": deepcopy(item["grading_attempt_counts"]),
+                    })
+                item.update(grading_reference_policy="solution_pdf", assessment_id=None, grading=None,
+                            score=None, human_score=None, grading_attempt_counts={}, _known_assessments=[])
+                item["attempts"]["grading"] = []
+                self._clear_retry(item)
+                if item["run_id"]:
+                    run = self._run(item)
+                    if run["status"] != "running" and run.get("answers"):
+                        item.update(status="queued_grading", job_id=None, error=None, finished_at=None)
+            self._save(record)
+            self._records[identifier] = record
+            self._wake.set()
+            return self._public(record)
 
     def _run(self, item):
         run = self.app.exam_store.run(item["run_id"])
@@ -476,7 +550,10 @@ class BatchManager:
             elif item["retry_phase"] == "grading":
                 result = self.app.retry_exam_assessment({"assessment_id": item["assessment_id"], "question_id": item["retry_question_id"]})
             else:
-                result = (self.app.start_exam_assessment({"run_id": item["run_id"], "model": record["grader_model"]})
+                assessment_payload = {"run_id": item["run_id"], "model": record["grader_model"]}
+                if record["reference_policy"] == "solution_pdf":
+                    assessment_payload["solution_pdf"] = True
+                result = (self.app.start_exam_assessment(assessment_payload)
                           if grading else self.app.start_exam_run({"exam_id": item["exam_id"], "model": item["model"]}))
         except HarnessError:
             if not self._capacity():

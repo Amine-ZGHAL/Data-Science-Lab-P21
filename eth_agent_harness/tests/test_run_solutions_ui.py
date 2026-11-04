@@ -11,7 +11,7 @@ from eth_harness.pdf_pages import PdfLibrary
 from eth_harness.pdf_runs import prepare_pages, run_pages
 from eth_harness.storage import HarnessError
 from eth_harness.ui_server import UIApp, make_server
-from test_multimodal_grading import StreamingClient, image_urls, reference, verdict
+from test_multimodal_grading import StreamingClient, image_snapshot, image_urls, reference, verdict
 from test_pdf_pages import invented_pdf
 from test_pdf_runs import response
 from test_question_solver import FakeClient, completed
@@ -132,6 +132,59 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
         for key in ("marking_cases", "grading_cases"):
             self.assertTrue(captured[key][0]["reference_images"])
             self.assertTrue(all(not case.get("reference_images") for case in captured[key][1:]))
+
+    def test_matching_solution_preparation_uses_structuring_role_before_marking_and_grading(self):
+        captured = {}
+        materials = [{**material, "reference_solution": "OLD_REFERENCE_SENTINEL"}
+                     for material in self.materials()]
+        original_materials = deepcopy(materials)
+        crop = image_snapshot("solution_pdf_maps/invented/problem_1/region_0001.png")
+        grader = StreamingClient(*(verdict() for _ in range(3 * len(materials))))
+        grader.model = "invented-grader"
+
+        def map_solution(root, run, library, client_factory, **kwargs):
+            captured["mapper_model"] = client_factory().model
+            return {"assigned_answers": len(run["answers"])}
+
+        def attach(root, run, cases):
+            captured["original_cases"] = deepcopy(cases)
+            return [{**deepcopy(case), "reference_solution": "", "reference_images": [deepcopy(crop)]}
+                    for case in cases]
+
+        def prepare(run, materials, cases, inventory, client, **kwargs):
+            captured["marking_materials"] = deepcopy(materials)
+            captured["marking_cases"] = deepcopy(cases)
+            return {"materials": materials, "cases": cases, "inventory": inventory, "marking": None}
+
+        with patch("eth_harness.__main__.make_client", side_effect=lambda root, role, **kwargs:
+                   grader if role == "grader" else SimpleNamespace(model="invented-" + role)) as make, \
+                patch("eth_harness.solution_pdf_preparation.prepare_run_solution_pdf", side_effect=map_solution), \
+                patch("eth_harness.solution_pdf_preparation.apply_run_solution_pdf", side_effect=attach), \
+                patch("eth_harness.ui_server.prepare_marking", side_effect=prepare):
+            job = self.finish(self.app, self.app.start_exam_assessment(
+                {"run_id": self.run_id, "model": "invented-grader", "solution_pdf": True,
+                 "materials": materials}))
+        saved = self.app.assessment_store.get(job["assessment_id"])
+        self.assertEqual(saved["status"], "complete")
+        self.assertEqual(captured["mapper_model"], "invented-structuring")
+        self.assertEqual([call.args[1] for call in make.call_args_list], ["grader", "structuring"])
+        self.assertTrue(all(case["reference_solution"] == "OLD_REFERENCE_SENTINEL"
+                            for case in captured["original_cases"]))
+        for values in (captured["marking_materials"], captured["marking_cases"], saved["materials"], saved["cases"]):
+            self.assertTrue(all(item["reference_solution"] == "" for item in values))
+        for cases in (captured["marking_cases"], saved["cases"]):
+            self.assertTrue(all(case["reference_images"] == [crop] for case in cases))
+        self.assertEqual(len(grader.calls), 3 * len(materials))
+        self.assertNotIn("OLD_REFERENCE_SENTINEL", json.dumps(grader.calls))
+        for messages, _ in grader.calls:
+            self.assertIn(crop["data_url"], image_urls(messages))
+        self.assertEqual(materials, original_materials)
+        self.assertEqual(self.app.exam_store.run(self.run_id), self.run)
+
+    def test_invalid_matching_solution_option_is_rejected_before_live_work(self):
+        for value in (None, "yes", 1, []):
+            with self.subTest(value=value), self.assertRaises(HarnessError):
+                self.app.start_exam_assessment({"run_id": self.run_id, "model": "invented-grader", "solution_pdf": value})
 
     def test_old_assessment_retry_keeps_original_reference_free_cases_after_attachment(self):
         selected = self.materials()[:1]

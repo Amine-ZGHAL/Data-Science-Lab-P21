@@ -28,6 +28,21 @@
     }
     return label(item?.status);
   }
+  function gradingReferences(item) {
+    const policy = item?.grading_reference_policy || "available_materials";
+    if (policy !== "solution_pdf") return {policy, status: "available", short: "Available grading materials", text: "Reference policy: available grading materials."};
+    const grading = item?.grading;
+    if (!grading) {
+      const pending = !TERMINAL.has(item?.status);
+      return {policy, status: pending ? "pending" : "unavailable", short: pending ? "Solution references pending" : "Solution references unavailable",
+        text: pending ? "Solution PDF references are pending preparation; no solution-referenced grade is available yet." : "Solution PDF references were not prepared; no solution-referenced grade is available."};
+    }
+    const count = grading.reference_count, total = grading.total;
+    if (!finite(count)) return {policy, status: "unknown", short: "Reference coverage unknown", text: "Solution PDF reference coverage is not recorded."};
+    if (count <= 0) return {policy, status: "missing", short: "Solution references missing", text: "No official solution PDF references were supplied; this is not a solution-referenced score."};
+    if (finite(total) && total > 0 && count === total) return {policy, status: "ready", short: "Official solution PDF references", text: `Official solution PDF references supplied for all ${number(total, 0)} grading answers.`};
+    return {policy, status: "partial", short: "Partial solution references", text: `Official solution PDF references supplied for ${number(count, 0)}${finite(total) ? ` of ${number(total, 0)}` : ""} grading answers; full coverage is not confirmed.`};
+  }
   function sumKnown(values) {
     const known = values.filter(finite);
     return {value: known.length ? known.reduce((total, value) => total + value, 0) : null, partial: known.length !== values.length};
@@ -80,6 +95,8 @@
       const versions = new Set(runs.map((item) => item.exam_sha256).filter(Boolean));
       if (versions.size > 1) warnings.push(`${exam.label || exam.exam_id}: the source changed between model runs, so these results use different exam versions.`);
       const scores = runs.filter((item) => item.score).map((item) => item.score);
+      const referencePolicies = new Set(runs.filter((item) => item.score).map((item) => item.grading_reference_policy || "available_materials"));
+      if (referencePolicies.size > 1) warnings.push(`${exam.label || exam.exam_id}: current grades use different reference policies, so their scores are not directly comparable.`);
       const first = scores[0];
       const differs = scores.some((score) => score.policy !== first.policy || score.total !== first.total ||
         (finite(score.max_points) && finite(first.max_points) && Math.abs(score.max_points - first.max_points) > Math.max(1, score.max_points, first.max_points) * 1e-9));
@@ -87,7 +104,7 @@
     });
     return warnings;
   }
-  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, itemLabel};
+  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, itemLabel, gradingReferences};
   if (typeof module !== "undefined" && module.exports) { module.exports = helpers; return; }
 
   const $ = (id) => document.getElementById(id);
@@ -132,6 +149,7 @@
         appendText(cell, "small", display.detail);
         if (item?.score?.policy === "equal_weight") appendText(cell, "small", "Equal weight per question");
         if (item?.score && item.score.status !== "complete") appendText(cell, "small", `${item.score.graded_count || 0} / ${item.score.total || 0} parts scored`);
+        if (item?.grading_reference_policy === "solution_pdf") appendText(cell, "small", gradingReferences(item).short);
         if (item) {
           const retries = retrySummary(item);
           if (retries.solverTotal || retries.gradingTotal) appendText(cell, "small", `Retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading`);
@@ -182,6 +200,7 @@
       const solver = item.solver, grading = item.grading;
       appendText(status, "span", solver ? `Solver: ${solver.completed_count || 0} / ${solver.question_count || 0} parts completed · ${solver.failed_count || 0} failed${solver.blocked_count ? ` · ${solver.blocked_count} blocked` : ""}` : "Solver waiting");
       card.append(status);
+      appendText(card, "p", gradingReferences(item).text, "field-hint");
       if (item.retry_phase && item.retry_question_id && !TERMINAL.has(item.status)) appendText(card, "p", `Retry target: ${item.retry_question_id}`, "field-hint");
       const retries = retrySummary(item);
       if (retries.solverTotal || retries.gradingTotal) {
@@ -210,6 +229,24 @@
       const modes = grading?.modes;
       if (modes && (Array.isArray(modes) ? modes.includes("reference_free") : modes.reference_free > 0)) appendText(card, "p", "Some answers were graded using a generated reference because no matching official solution or rubric was available.", "field-hint");
       if (item.human_score?.finalized) appendText(card, "p", `Finalized score: ${number(item.human_score.percent)}% · ${number(item.human_score.points)} / ${number(item.human_score.max_points)}. The comparison above retains the automatic grade.`, "field-hint");
+      if (item.grading_history?.length) {
+        const history = node("details", undefined, "batch-attempts");
+        appendText(history, "summary", `Earlier grading · ${item.grading_history.length} archived ${item.grading_history.length === 1 ? "assessment" : "assessments"}`);
+        appendText(history, "p", "These earlier grades and their usage are kept separately. They are excluded from the current comparison and means.", "field-hint");
+        item.grading_history.forEach((previous, index) => {
+          const prior = {grading_reference_policy: previous.reference_policy, grading: previous.grading, score: previous.score, status: previous.grading?.status || "failed"};
+          const display = scoreText(prior);
+          appendText(history, "p", `${index + 1}. ${previous.reference_policy === "solution_pdf" ? "Solution PDF policy" : "Available materials policy"} · ${display.main} · ${display.detail}`, "field-hint");
+          appendText(history, "p", gradingReferences(prior).text, "field-hint");
+          if (previous.grading && finite(previous.grading.reference_count)) appendText(history, "p", `${previous.grading.reference_count} answers had supplied reference solutions.`, "field-hint");
+          if (previous.assessment_id) appendText(history, "p", `Saved assessment: ${previous.assessment_id}`, "field-hint");
+          const grade = previous.grading;
+          if (grade) appendText(history, "p", `Earlier grading usage: ${number(grade.usage?.input_tokens, 0)} input / ${number(grade.usage?.output_tokens, 0)} output tokens · ${number(grade.api_calls, 0)} calls · ${duration(grade.latency_seconds)} summed request time.`, "field-hint");
+          const oldRetries = retrySummary({grading_attempt_counts: previous.attempt_counts});
+          if (oldRetries.gradingTotal) appendText(history, "p", `${oldRetries.gradingTotal} earlier grading retries.`, "field-hint");
+        });
+        card.append(history);
+      }
       if (item.error) appendText(card, "p", item.error, "field-hint batch-run-error");
       (item.score?.warnings || []).forEach((warning) => appendText(card, "p", warning, "field-hint"));
       $("batch-runs").append(card);
@@ -219,6 +256,11 @@
     $("batch-detail").hidden = false; $("batch-name").textContent = batch.name || "Exam comparison";
     $("batch-status").textContent = label(batch.status);
     $("batch-method").textContent = `Baseline · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
+    const referencePolicy = $("batch-reference-policy");
+    if (batch.reference_policy === "solution_pdf") {
+      const ready = (batch.items || []).filter((item) => gradingReferences(item).status === "ready").length;
+      referencePolicy.textContent = `Requested references: matching solution PDF pages for each problem, sent only to the grader. Full reference coverage recorded for ${ready} / ${batch.items?.length || 0} runs; other references are pending, incomplete or unavailable. Saved solver answers are reused. Earlier grades are archived separately and never averaged into the current scores.`;
+    } else referencePolicy.textContent = "Reference policy: available grading materials. Official solution coverage is shown per run; answers without official references receive provisional automatic judgement.";
     $("batch-retry-policy").textContent = (batch.items || []).some((item) => item.solver_attempt_counts || item.grading_attempt_counts)
       ? "Failed solver questions and grading answers get up to two retries after the initial attempt. Valid incorrect answers are kept. Scores use the latest saved attempt; prior attempts stay in history."
       : "No automatic retry metadata was saved for this experiment.";

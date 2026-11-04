@@ -14,6 +14,7 @@ class BatchHTTPTests(UIHTTPTests):
         self.manager.get.return_value = {"id": "batch_fixture", "rows": []}
         self.manager.create.return_value = {"id": "batch_fixture"}
         self.manager.resume.return_value = {"id": "batch_fixture", "status": "queued"}
+        self.manager.use_solution_pdfs.return_value = {"id": "batch_fixture", "reference_policy": "solution_pdf"}
 
     def test_batch_page_and_assets_are_explicitly_served(self):
         status, headers, body = self.request("/batch-results", authenticated=False)
@@ -48,3 +49,11 @@ class BatchHTTPTests(UIHTTPTests):
         for headers in ({"Origin": "https://example.invalid"}, {"Sec-Fetch-Site": "cross-site"}):
             self.assertEqual(self.request("/api/exam-batches", "POST", {}, headers=headers)[0], 400)
         self.manager.create.assert_not_called()
+
+    def test_solution_upgrade_is_authenticated_and_rejects_extra_fields(self):
+        payload = {"batch_id": "batch_fixture"}
+        self.assertEqual(self.request("/api/exam-batches-solutions", "POST", payload, authenticated=False)[0], 400)
+        self.manager.use_solution_pdfs.assert_not_called()
+        self.assertEqual(self.request("/api/exam-batches-solutions", "POST", {**payload, "solution": "unrequested"})[0], 400)
+        self.assertEqual(self.request("/api/exam-batches-solutions", "POST", payload)[0], 200)
+        self.manager.use_solution_pdfs.assert_called_once_with("batch_fixture")

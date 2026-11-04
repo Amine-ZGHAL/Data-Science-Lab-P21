@@ -400,8 +400,11 @@ class UIApp:
             raise HarnessError("Live assessment is disabled in the synthetic demo.")
         required = {"run_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
-                or set(payload) - required - {"budget", "materials", "test_answers"}):
+                or set(payload) - required - {"budget", "materials", "test_answers", "solution_pdf"}):
             raise HarnessError("Assessment requires a saved run, grader model and selected answer materials.")
+        use_solution_pdf = payload.get("solution_pdf", False)
+        if type(use_solution_pdf) is not bool:
+            raise HarnessError("Choose whether to use the matching official solution PDF.")
         model, budget = payload["model"], payload.get("budget")
         validate_settings(model, budget, allow_default=True)
         run = self.exam_store.run(payload["run_id"])
@@ -429,9 +432,18 @@ class UIApp:
                         else "Preparing the selected answers for majority grading")
             client = self._limited_client(make_client(self.root, "grader", model=model.strip() or None), job_id)
             grading_materials, grading_cases = materials, cases
+            if use_solution_pdf:
+                from .solution_pdf_preparation import prepare_run_solution_pdf, apply_run_solution_pdf
+                prepare_run_solution_pdf(
+                    self.root, run, self.pdf_library,
+                    lambda: self._limited_client(make_client(self.root, "structuring"), job_id),
+                    progress=lambda stage: self._stage(job_id, stage))
+                grading_cases = apply_run_solution_pdf(self.root, run, grading_cases)
+                grading_materials = [{**material, "reference_solution": ""}
+                                     for material in grading_materials]
             inventory = plan["inventory"] if plan else None
             metadata = {}
-            prepared = prepare_marking(run, materials, cases, inventory, client,
+            prepared = prepare_marking(run, grading_materials, grading_cases, inventory, client,
                                        questions=bundle["questions"] if bundle else None,
                                        progress=lambda stage: self._stage(job_id, stage))
             grading_materials, grading_cases = prepared["materials"], prepared["cases"]
@@ -928,6 +940,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
                         raise HarnessError("Select a saved batch to resume its queued experiments.")
                     result = app.batch_manager.resume(payload["batch_id"])
+                elif self.path == "/api/exam-batches-solutions":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
+                        raise HarnessError("Select a saved batch to grade with its official solution PDFs.")
+                    result = app.batch_manager.use_solution_pdfs(payload["batch_id"])
                 elif self.path == "/api/pdf-folder":
                     result = app.set_pdf_folder(payload)
                 elif self.path == "/api/pdf-preview":

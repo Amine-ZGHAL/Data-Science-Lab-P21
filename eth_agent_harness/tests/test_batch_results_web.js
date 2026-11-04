@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const sourcePath = path.join(__dirname, "../eth_harness/web/batch-results.js");
-const {modelSummary, scoreText, runURL, sumKnown, comparisonWarnings, retrySummary, itemLabel} = require(sourcePath);
+const {modelSummary, scoreText, runURL, sumKnown, comparisonWarnings, retrySummary, itemLabel, gradingReferences} = require(sourcePath);
 
 function score(points, max_points, extra = {}) {
   return {status: "complete", policy: "provided_points", points, max_points, percent: points / max_points * 100, ...extra};
@@ -76,6 +76,30 @@ test("retry totals count extra actual attempts per question without counting ini
   assert.equal(itemLabel({status: "partial", retry_phase: "grading"}), "Incomplete");
 });
 
+test("solution reference labels distinguish requested, missing, partial and confirmed coverage", () => {
+  const item = {grading_reference_policy: "solution_pdf", status: "queued_grading"};
+  assert.equal(gradingReferences(item).status, "pending");
+  assert.match(gradingReferences(item).short, /pending/);
+  item.status = "failed"; assert.equal(gradingReferences(item).status, "unavailable");
+  item.grading = {reference_count: 0, total: 3}; assert.equal(gradingReferences(item).status, "missing");
+  item.grading.reference_count = 2; assert.equal(gradingReferences(item).status, "partial");
+  item.grading.reference_count = 3; assert.equal(gradingReferences(item).status, "ready");
+  delete item.grading.total; assert.equal(gradingReferences(item).status, "partial");
+  delete item.grading.reference_count; assert.equal(gradingReferences(item).status, "unknown");
+  item.grading_reference_policy = "available_materials"; assert.equal(gradingReferences(item).status, "available");
+});
+
+test("reference-policy mismatches warn and archived grades never enter current means or usage", () => {
+  const old = {reference_policy: "available_materials", score: score(10, 10), grading: {usage: {input_tokens: 9000, output_tokens: 900}}};
+  const batch = fixture([{exam_id: "one", grading_reference_policy: "solution_pdf", score: score(2, 10), grading: {usage: {input_tokens: 200, output_tokens: 20}}, grading_history: [old]},
+    {exam_id: "one", model: "Other", grading_reference_policy: "available_materials", score: score(3, 10)}]);
+  const summary = modelSummary(batch, "Invented/Model");
+  assert.equal(summary.mean, 20); assert.equal(summary.input.value, 200);
+  assert.match(comparisonWarnings(batch)[0], /different reference policies/);
+  batch.items[0].score = null; batch.items[0].grading = null;
+  assert.equal(modelSummary(batch, "Invented/Model").mean, null);
+});
+
 class Element {
   constructor(tag) { this.tagName = tag; this.children = []; this.handlers = {}; this._text = ""; this.hidden = false; }
   set textContent(value) { this._text = String(value); this.children = []; }
@@ -139,6 +163,32 @@ test("retry history links to initial runs and reports cumulative usage once", as
   function collect(element) { if (element.tagName === "a") links.push(element.href); element.children.forEach(collect); }
   collect(view.elements.get("batch-runs"));
   assert.ok(links.includes("/#exam=one&run=initial-run"));
+});
+
+test("pending solution regrading shows old scores only in a separate archive", async () => {
+  const batch = fixture([{status: "queued_grading", run_id: "unchanged-solver-run", grading_reference_policy: "solution_pdf", grading: null, score: null,
+    grading_history: [{reference_policy: "available_materials", assessment_id: "prior-assessment", grading: {status: "complete", reference_count: 0, usage: {input_tokens: 400, output_tokens: 50}}, score: score(9, 10)}]}],
+    {reference_policy: "solution_pdf", status: "running"});
+  const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(view.elements.get("batch-reference-policy").textContent, /Full reference coverage recorded for 0 \/ 1 runs/);
+  assert.match(view.elements.get("batch-reference-policy").textContent, /Saved solver answers are reused/);
+  assert.match(view.elements.get("batch-matrix").textContent, /Solution references pending/);
+  assert.doesNotMatch(view.elements.get("batch-matrix").textContent, /90%/);
+  assert.match(view.elements.get("batch-runs").textContent, /Earlier grading · 1 archived assessment/);
+  assert.match(view.elements.get("batch-runs").textContent, /Available materials policy · 90%/);
+  assert.match(view.elements.get("batch-runs").textContent, /excluded from the current comparison and means/);
+});
+
+test("official reference coverage is displayed per run and never inferred from policy alone", async () => {
+  const batch = fixture([{grading_reference_policy: "solution_pdf", score: score(2, 10), grading: {reference_count: 2, total: 2}},
+    {grading_reference_policy: "solution_pdf", score: score(3, 10), grading: {reference_count: 1, total: 2}}], {reference_policy: "solution_pdf"});
+  const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(view.elements.get("batch-reference-policy").textContent, /coverage recorded for 1 \/ 2 runs/);
+  assert.match(view.elements.get("batch-matrix").textContent, /Official solution PDF references/);
+  assert.match(view.elements.get("batch-matrix").textContent, /Partial solution references/);
+  assert.match(view.elements.get("batch-runs").textContent, /full coverage is not confirmed/);
 });
 
 test("switching batches ignores a late response from the previous selection", async () => {

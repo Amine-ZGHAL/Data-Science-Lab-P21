@@ -517,6 +517,138 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(["solver", "grader"], [kind for kind, _ in self.app.calls])
         self.assertEqual(1, len(self.manager.get(batch["id"])["items"][0]["attempts"]["grading"]))
 
+    def complete_campaign(self):
+        batch = self.create()
+        self.manager.tick()
+        run = self.app.finish_solver("1")
+        self.solver_parts(run, {"A": "ok", "B": "ok"})
+        self.manager.tick()
+        assessment = self.app.finish_grader("2")
+        self.grading_results(assessment, {"A": "graded", "B": "graded"})
+        self.manager.tick()
+        return self.manager.get(batch["id"])
+
+    def test_reference_upgrade_regrades_same_saved_answers_and_archives_old_score(self):
+        batch = self.complete_campaign()
+        original = deepcopy(batch["items"][0])
+        saved_run = deepcopy(self.app.exam_store.runs[original["run_id"]])
+        saved_assessment = deepcopy(self.app.exam_store.assessments[original["assessment_id"]])
+        upgraded = self.manager.use_solution_pdfs(batch["id"])
+        self.assertEqual("solution_pdf", upgraded["reference_policy"])
+        item = upgraded["items"][0]
+        self.assertEqual("solution_pdf", item["grading_reference_policy"])
+        self.assertEqual("queued_grading", item["status"])
+        self.assertIsNone(item["score"])
+        self.assertIsNone(item["assessment_id"])
+        self.assertEqual(original["run_id"], item["run_id"])
+        self.assertEqual(original["solver_attempt_counts"], item["solver_attempt_counts"])
+        self.assertEqual(original["attempts"]["solver"], item["attempts"]["solver"])
+        self.assertEqual({}, item["grading_attempt_counts"])
+        self.assertEqual([], item["attempts"]["grading"])
+        old = item["grading_history"][0]
+        self.assertEqual("available_materials", old["reference_policy"])
+        self.assertEqual(original["assessment_id"], old["assessment_id"])
+        self.assertEqual(original["score"], old["score"])
+        self.assertEqual(original["grading_attempt_counts"], old["attempt_counts"])
+        self.assertEqual(saved_run, self.app.exam_store.runs[original["run_id"]])
+        self.assertEqual(saved_assessment, self.app.exam_store.assessments[original["assessment_id"]])
+        self.assertNotIn(SECRET, json.dumps(upgraded))
+        self.manager.tick()
+        self.assertEqual(("grader", {"run_id": original["run_id"], "model": "invented-grader",
+                                    "solution_pdf": True}), self.app.calls[-1])
+        self.assertEqual(1, sum(kind.startswith("solver") for kind, _ in self.app.calls))
+
+    def test_reference_upgrade_is_idempotent_even_while_regrading(self):
+        batch = self.complete_campaign()
+        self.manager.use_solution_pdfs(batch["id"])
+        self.manager.tick()
+        repeated = self.manager.use_solution_pdfs(batch["id"])
+        self.assertEqual("grading", repeated["items"][0]["status"])
+        self.assertEqual(1, len(repeated["items"][0]["grading_history"]))
+        self.manager.tick()
+        self.assertEqual(3, len(self.app.calls))
+
+    def test_reference_upgrade_never_interrupts_current_campaign(self):
+        batch = self.create()
+        with self.assertRaises(HarnessError):
+            self.manager.use_solution_pdfs(batch["id"])
+        self.manager.tick()
+        with self.assertRaises(HarnessError):
+            self.manager.use_solution_pdfs(batch["id"])
+        self.assertEqual("available_materials", self.manager.get(batch["id"])["reference_policy"])
+        self.assertEqual(1, len(self.app.calls))
+
+    def test_reference_upgrade_has_independent_two_retry_budget(self):
+        batch = self.create()
+        self.manager.tick()
+        run = self.app.finish_solver("1")
+        self.solver_parts(run, {"A": "ok"})
+        self.manager.tick()
+        for number in (2, 3, 4):
+            assessment = self.app.finish_grader(str(number))
+            self.grading_results(assessment, {"A": "failed"})
+            self.manager.tick()
+        original = self.manager.get(batch["id"])["items"][0]
+        self.assertEqual({"A": 3}, original["grading_attempt_counts"])
+        self.manager.use_solution_pdfs(batch["id"])
+        self.manager.tick()
+        self.assertEqual("grader", self.app.calls[-1][0])
+        for number in (5, 6, 7):
+            assessment = self.app.finish_grader(str(number))
+            self.grading_results(assessment, {"A": "failed"})
+            self.manager.tick()
+        item = self.manager.get(batch["id"])["items"][0]
+        self.assertEqual({"A": 3}, item["grading_attempt_counts"])
+        self.assertEqual({"A": 3}, item["grading_history"][0]["attempt_counts"])
+        self.assertEqual(original["solver_attempt_counts"], item["solver_attempt_counts"])
+        self.assertEqual("partial", item["status"])
+        self.assertEqual(3, len(item["attempts"]["grading"]))
+        self.assertEqual(3, len(item["grading_history"][0]["attempts"]))
+
+    def test_reference_upgrade_does_not_repeat_failed_solver_without_answers(self):
+        batch = self.create()
+        self.manager.tick()
+        self.app.finish_solver("1", status="failed", answers=False)
+        self.manager.tick()
+        self.manager.use_solution_pdfs(batch["id"])
+        self.manager.tick()
+        item = self.manager.get(batch["id"])["items"][0]
+        self.assertEqual("failed", item["status"])
+        self.assertEqual([], item["grading_history"])
+        self.assertEqual(1, len(self.app.calls))
+
+    def test_reference_upgrade_survives_restart_and_loads_legacy_campaign(self):
+        batch = self.complete_campaign()
+        path = self.manager.area / (batch["id"] + ".json")
+        legacy = json.loads(path.read_text())
+        legacy.pop("reference_policy")
+        for item in legacy["items"]:
+            item.pop("grading_reference_policy")
+            item.pop("grading_history")
+        path.write_text(json.dumps(legacy))
+        replacement = BatchManager(self.app, autostart=False)
+        self.addCleanup(replacement.close)
+        self.assertEqual("available_materials", replacement.get(batch["id"])["reference_policy"])
+        upgraded = replacement.use_solution_pdfs(batch["id"])
+        restarted = BatchManager(self.app, autostart=False)
+        self.addCleanup(restarted.close)
+        restored = restarted.get(batch["id"])
+        self.assertEqual(upgraded["items"], restored["items"])
+        restarted.tick()
+        self.assertTrue(self.app.calls[-1][1]["solution_pdf"])
+
+    def test_reference_upgrade_archive_rejects_private_content(self):
+        batch = self.complete_campaign()
+        self.manager.use_solution_pdfs(batch["id"])
+        path = self.manager.area / (batch["id"] + ".json")
+        bad = json.loads(path.read_text())
+        bad["items"][0]["grading_history"][0]["grading"]["answer"] = SECRET
+        path.write_text(json.dumps(bad))
+        replacement = BatchManager(self.app, autostart=False)
+        self.addCleanup(replacement.close)
+        self.assertEqual([], replacement.list())
+        self.assertTrue(replacement.warnings)
+
 
 if __name__ == "__main__":
     unittest.main()
