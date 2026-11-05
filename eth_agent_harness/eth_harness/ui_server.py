@@ -949,6 +949,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     raise HarnessError("Incomplete request.")
                 payload = strict_json(data.decode("utf-8"))
                 if self.path == "/api/exam-batches":
+                    from .exam_batches import creation_reference_policy
+                    creation_reference_policy(payload)
                     result = app.batch_manager.create(payload)
                 elif self.path == "/api/exam-batches-resume":
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:

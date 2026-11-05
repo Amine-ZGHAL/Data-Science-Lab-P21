@@ -17,6 +17,19 @@ SECRET = "SYNTHETIC-PRIVATE-CONTENT-DO-NOT-REPORT"
 
 
 class NumberedGroupSummaryTests(unittest.TestCase):
+    def test_summary_exposes_pipeline_provenance_without_private_inputs_or_answers(self):
+        run = {"status": "ok", "execution_mode": "markdown_subquestions",
+               "answer_formatting_policy": "verbatim-answer-format-v1", "formatter_model": "synthetic-qwen",
+               "subquestion_plan": {"policy": "markdown-numbered-groups-v1", "questions": []},
+               "question_text": SECRET, "raw_response": SECRET,
+               "answers": [{"id": "1a", "answer": SECRET}]}
+        summary = _solver_summary(run)
+        self.assertEqual("markdown_subquestions", summary["execution_mode"])
+        self.assertEqual("verbatim-answer-format-v1", summary["answer_formatting_policy"])
+        self.assertEqual("synthetic-qwen", summary["formatter_model"])
+        self.assertEqual("markdown-numbered-groups-v1", summary["subquestion_policy"])
+        self.assertNotIn(SECRET, json.dumps(summary))
+
     def test_summary_counts_children_while_requests_remain_grouped(self):
         run = {
             "status": "truncated", "answers": [{"id": "one"}, {"id": "two"}],
@@ -180,9 +193,70 @@ class BatchTests(unittest.TestCase):
         self.manager = BatchManager(self.app, autostart=False)
         self.addCleanup(self.manager.close)
 
-    def create(self, *, exams=(EXAM_A,), models=("invented-model",)):
+    def create(self, *, exams=(EXAM_A,), models=("invented-model",), **options):
         return self.manager.create({"name": "Invented comparison", "exam_ids": list(exams),
-                                    "models": list(models), "grader_model": "invented-grader"})
+                                    "models": list(models), "grader_model": "invented-grader", **options})
+
+    def test_creation_defaults_to_available_materials(self):
+        for options in ({}, {"reference_policy": "available_materials"}):
+            with self.subTest(options=options):
+                batch = self.create(**options)
+                self.assertEqual("available_materials", batch["reference_policy"])
+                self.assertTrue(all(item["grading_reference_policy"] == "available_materials"
+                                    for item in batch["items"]))
+
+    def test_creation_with_official_solutions_grades_first_assessment_with_references(self):
+        batch = self.create(reference_policy="solution_pdf")
+        self.assertEqual("solution_pdf", batch["reference_policy"])
+        self.assertEqual("solution_pdf", batch["items"][0]["grading_reference_policy"])
+        self.assertEqual([], batch["items"][0]["grading_history"])
+        self.manager.tick()
+        self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "invented-model"}), self.app.calls[-1])
+        self.app.finish_solver("1")
+        self.manager.tick()
+        self.assertEqual(("grader", {"run_id": "run_" + "0" * 31 + "1",
+                                    "model": "invented-grader", "solution_pdf": True}), self.app.calls[-1])
+        self.app.finish_grader("2")
+        self.manager.tick()
+        current = self.manager.get(batch["id"])
+        self.assertEqual("complete", current["status"])
+        self.assertEqual([], current["items"][0]["grading_history"])
+        self.assertNotIn(SECRET, json.dumps(current))
+
+    def test_creation_reference_policy_survives_restart_before_first_solve(self):
+        batch = self.create(reference_policy="solution_pdf")
+        restarted = BatchManager(self.app, autostart=False)
+        self.addCleanup(restarted.close)
+        current = restarted.get(batch["id"])
+        self.assertEqual("solution_pdf", current["reference_policy"])
+        self.assertEqual("solution_pdf", current["items"][0]["grading_reference_policy"])
+        restarted.tick()
+        self.app.finish_solver("1")
+        restarted.tick()
+        self.assertTrue(self.app.calls[-1][1]["solution_pdf"])
+
+    def test_creation_rejects_invalid_reference_policy_without_saving_or_starting(self):
+        for value in (None, True, 1, [], {}, "", "solution", "closed_api"):
+            with self.subTest(value=value):
+                with self.assertRaises(HarnessError):
+                    self.create(reference_policy=value)
+        with self.assertRaises(HarnessError):
+            self.create(reference_policy="solution_pdf", solutions=SECRET)
+        self.assertEqual([], self.manager.list())
+        self.assertEqual([], self.app.calls)
+
+    def test_official_solution_preparation_failure_never_falls_back_to_reference_free(self):
+        batch = self.create(reference_policy="solution_pdf")
+        self.manager.tick()
+        self.app.finish_solver("1")
+        self.app.raise_start = HarnessError("Missing invented solution PDF")
+        self.manager.tick()
+        self.manager.tick()
+        item = self.manager.get(batch["id"])["items"][0]
+        self.assertEqual("failed", item["status"])
+        self.assertEqual("solution_pdf", item["grading_reference_policy"])
+        self.assertIsNone(item["assessment_id"])
+        self.assertEqual(["solver"], [kind for kind, _ in self.app.calls])
 
     @staticmethod
     def solver_parts(run, statuses, *, dependencies=None):
@@ -683,6 +757,20 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(upgraded["items"], restored["items"])
         restarted.tick()
         self.assertTrue(self.app.calls[-1][1]["solution_pdf"])
+
+    def test_legacy_solver_summary_loads_with_unknown_provenance(self):
+        batch = self.complete_campaign()
+        path = self.manager.area / (batch["id"] + ".json")
+        legacy = json.loads(path.read_text())
+        fields = ("execution_mode", "answer_formatting_policy", "formatter_model", "subquestion_policy")
+        for key in fields:
+            legacy["items"][0]["solver"].pop(key)
+        path.write_text(json.dumps(legacy))
+        restarted = BatchManager(self.app, autostart=False)
+        self.addCleanup(restarted.close)
+        restored = restarted.get(batch["id"])
+        self.assertTrue(all(restored["items"][0]["solver"][key] is None for key in fields))
+        self.assertEqual([], restarted.warnings)
 
     def test_reference_upgrade_archive_rejects_private_content(self):
         batch = self.complete_campaign()

@@ -22,6 +22,93 @@ def rubric(identifier, points, maximum, *, value="partially_correct"):
 
 
 class ExamScoringTests(unittest.TestCase):
+    @staticmethod
+    def group(*maxima, parent=10, supported=True, identifier="problem-1"):
+        return [{**question("q" + str(index), maximum=maximum), "problem": "1",
+                 "point_group": {"id": identifier, "max_points": parent, "supported": supported}}
+                for index, maximum in enumerate(maxima, 1)]
+
+    def test_printed_parent_preserves_missing_points_without_awarding_a_full_score(self):
+        score = build_exam_score(self.group(2, 6), [verdict("q1"), verdict("q2")])
+        self.assertEqual((score["points"], score["max_points"]), (8, 10))
+        self.assertEqual(score["status"], "incomplete")
+        self.assertEqual(score["graded_count"], 2)
+        self.assertIsNone(score["percent"])
+        self.assertTrue(score["points_are_subtotal"])
+        self.assertTrue(any("allocations" in warning for warning in score["warnings"]))
+
+    def test_unknown_child_allocation_is_not_inferred_from_parent_remainder(self):
+        score = build_exam_score(self.group(2, None), [verdict("q1"), verdict("q2")])
+        self.assertEqual((score["points"], score["max_points"], score["pending_count"]), (2, 10, 1))
+        self.assertEqual(score["policy"], "provided_points")
+        self.assertEqual(score["status"], "incomplete")
+        self.assertIsNone(score["items"][1]["max_points"])
+        self.assertIsNone(score["items"][1]["points"])
+        self.assertEqual(score["items"][1]["status"], "points_unknown")
+        self.assertIsNone(score["percent"])
+
+    def test_parent_only_points_do_not_turn_into_equal_weight_full_credit(self):
+        score = build_exam_score(self.group(None, None), [verdict("q1"), verdict("q2")])
+        self.assertEqual((score["policy"], score["status"], score["max_points"]),
+                         ("provided_points", "incomplete", 10))
+        self.assertIsNone(score["points"])
+        self.assertIsNone(score["percent"])
+
+    def test_unknown_points_do_not_hide_grading_failure_counts(self):
+        score = build_exam_score(self.group(2, None), [verdict("q1"), verdict("q2", "unassessable", status="failed")])
+        self.assertEqual(score["failed_count"], 1)
+        self.assertEqual(score["pending_count"], 0)
+        self.assertEqual((score["points"], score["max_points"]), (2, 10))
+        self.assertIsNone(score["percent"])
+
+    def test_unallocated_group_with_no_parent_makes_exam_maximum_unknown(self):
+        first, second = self.group(2, 8)
+        third = {**question("q3"), "point_group": {"id": "problem-2", "max_points": None, "supported": True}}
+        score = build_exam_score([first, second, third], [verdict("q1"), verdict("q2"), verdict("q3")])
+        self.assertEqual(score["status"], "incomplete")
+        self.assertEqual(score["points"], 10)
+        self.assertIsNone(score["max_points"])
+        self.assertIsNone(score["percent"])
+
+    def test_complete_groups_count_each_parent_once(self):
+        first, second = self.group(2, 8)
+        third = {**question("q3", maximum=5), "point_group": {"id": "problem-2", "max_points": 5, "supported": True}}
+        score = build_exam_score([first, second, third], [verdict("q1"), verdict("q2"), verdict("q3", "incorrect")])
+        self.assertEqual((score["status"], score["points"], score["max_points"]), ("complete", 10, 15))
+        self.assertAlmostEqual(score["percent"], 100 * 10 / 15)
+
+    def test_unsupported_or_overallocated_parent_cannot_be_scored(self):
+        for inventory in (self.group(2, 8, supported=False), self.group(4, 8)):
+            with self.subTest(inventory=inventory):
+                score = build_exam_score(inventory, [verdict("q1"), verdict("q2")])
+                self.assertEqual(score["status"], "unavailable")
+                self.assertEqual(score["max_points"], 10)
+                self.assertIsNone(score["points"])
+                self.assertIsNone(score["percent"])
+
+    def test_no_points_anywhere_still_permits_provisional_equal_weights(self):
+        score = build_exam_score(self.group(None, None, parent=None), [verdict("q1"), verdict("q2", "incorrect")])
+        self.assertEqual((score["policy"], score["status"], score["percent"]), ("equal_weight", "complete", 50))
+
+    def test_group_validation_rejects_conflicting_metadata_and_detaches_it(self):
+        inventory = self.group(2, 8)
+        detached = validate_inventory(inventory)
+        detached[0]["point_group"]["max_points"] = 20
+        self.assertEqual(inventory[0]["point_group"]["max_points"], 10)
+        with self.assertRaises(HarnessError):
+            validate_inventory(detached)
+        for invalid in (None, {}, {"id": "bad/id", "max_points": 10, "supported": True},
+                        {"id": "valid", "max_points": 0, "supported": True},
+                        {"id": "valid", "max_points": 10, "supported": "true"}):
+            with self.subTest(invalid=invalid), self.assertRaises(HarnessError):
+                validate_inventory([{**question("q1"), "point_group": invalid}])
+
+    def test_float_roundoff_does_not_make_complete_group_incomplete(self):
+        score = build_exam_score(self.group(0.1, 0.2, parent=0.3), [verdict("q1"), verdict("q2")])
+        self.assertEqual(score["status"], "complete")
+        self.assertEqual(score["percent"], 100)
+        self.assertLessEqual(score["points"], score["max_points"])
+
     def test_complete_official_rubric_scores_are_aggregated_without_review_gate(self):
         inventory = [question("q1", maximum=2, rubric_maximum=2), question("q2", rubric_maximum=6)]
         results = [rubric("q1", 2, 2, value="correct"), rubric("q2", 3, 6)]

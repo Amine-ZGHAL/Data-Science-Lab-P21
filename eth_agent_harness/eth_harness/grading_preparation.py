@@ -331,6 +331,11 @@ def prepare_marking(run, materials, cases, inventory, client, *, progress=None, 
             marking["warnings"].append(batch["label"] + ": Read subpart maxima do not cover the whole printed problem total; check for missing subparts.")
         for question in response["questions"]:
             item = inventory_by_id[question["question_id"]]
+            # Preserve the printed parent maximum independently of child marks.
+            # A missing child allocation must not shrink the exam denominator.
+            # Request failures supply no evidence of unsupported scoring rules.
+            item["point_group"] = {"id": batch["id"], "max_points": parent_maximum,
+                                   "supported": response["supported"] or status == "failed"}
             if question["max_points"] is None:
                 marking["warnings"].append("No explicit printed maximum was available for " + question["question_id"] + ".")
             elif response["supported"]:

@@ -38,6 +38,8 @@ ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run
                "attempts", "solver_attempt_counts", "grading_attempt_counts",
                "grading_reference_policy", "grading_history", "_grading_recovery_targets"}
 REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
+CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
+SOLVER_PROVENANCE_FIELDS = {"execution_mode", "answer_formatting_policy", "formatter_model", "subquestion_policy"}
 GRADING_HISTORY_FIELDS = {"reference_policy", "assessment_id", "grading", "score", "human_score",
                           "attempts", "attempt_counts"}
 
@@ -49,6 +51,18 @@ def _now():
 def _text(value, *, empty=False):
     return (isinstance(value, str) and (empty or bool(value.strip()))
             and not any(ord(char) < 32 for char in value))
+
+
+def creation_reference_policy(payload):
+    """Validate the creation envelope without loading exams or starting work."""
+    if (not isinstance(payload, dict)
+            or not CREATE_FIELDS <= set(payload)
+            or not set(payload) <= CREATE_FIELDS | {"reference_policy"}):
+        raise HarnessError("Select a campaign name, available exams, distinct models and a grader model.")
+    policy = payload.get("reference_policy", "available_materials")
+    if not isinstance(policy, str) or policy not in REFERENCE_POLICIES:
+        raise HarnessError("Select available materials or official solution PDFs for campaign grading.")
+    return policy
 
 
 def _usage(records):
@@ -76,6 +90,9 @@ def _solver_summary(run):
         blocked_count = sum(len(question["answer_labels"]) for question in plan["questions"]
                             if question["id"] in blocked)
     return {"status": run["status"], "answer_count": sum(answer["id"] not in missing_answers for answer in run.get("answers", [])),
+            "execution_mode": run.get("execution_mode"),
+            "answer_formatting_policy": run.get("answer_formatting_policy"),
+            "formatter_model": run.get("formatter_model"), "subquestion_policy": plan.get("policy"),
             "question_count": len(inventory) or len(parts) or None,
             "completed_count": statuses["ok"] if parts else len(run.get("answers", [])),
             "failed_count": sum(count for status, count in statuses.items() if status not in {"ok", "running", "pending"}),
@@ -193,6 +210,9 @@ class BatchManager:
                     item.setdefault("grading_reference_policy", "available_materials")
                     item.setdefault("grading_history", [])
                     item.setdefault("_grading_recovery_targets", [])
+                    if isinstance(item.get("solver"), dict):
+                        for key in SOLVER_PROVENANCE_FIELDS:
+                            item["solver"].setdefault(key, None)
 
     @staticmethod
     def _validate(record, identifier):
@@ -257,11 +277,15 @@ class BatchManager:
                               "status", "usage", "latency_seconds", "api_calls"}
                     if not isinstance(attempt, dict) or set(attempt) != fields:
                         raise HarnessError("Campaign attempts may contain aggregate metadata only.")
-            for key, fields in (("solver", {"status", "answer_count", "question_count", "completed_count", "failed_count", "blocked_count", "usage", "latency_seconds", "api_calls"}),
+            for key, fields in (("solver", {"status", "answer_count", "question_count", "completed_count", "failed_count", "blocked_count", "usage", "latency_seconds", "api_calls"} | SOLVER_PROVENANCE_FIELDS),
                                 ("grading", {"status", "model", "completed_count", "failed_count", "total", "usage", "latency_seconds", "api_calls", "modes", "voting_policy", "reference_count", "rubric_count"}),
                                 ("human_score", {"finalized", "points", "max_points", "percent"})):
                 if item[key] is not None and (not isinstance(item[key], dict) or set(item[key]) != fields):
                     raise HarnessError("Campaign reports may contain aggregate metadata only.")
+            if item["solver"] is not None and any(
+                    value is not None and (not _text(value) or len(value) > 512)
+                    for key in SOLVER_PROVENANCE_FIELDS for value in (item["solver"][key],)):
+                raise HarnessError("Invalid campaign solver provenance.")
         if pairs != {(exam, model) for exam in exam_ids for model in record["models"]}:
             raise HarnessError("The campaign matrix is incomplete.")
 
@@ -311,8 +335,8 @@ class BatchManager:
     def create(self, payload):
         if getattr(self.app, "demo_only", False):
             raise HarnessError("Live campaigns are disabled in the synthetic demo.")
-        if (not isinstance(payload, dict) or set(payload) != {"name", "exam_ids", "models", "grader_model"}
-                or not _text(payload["name"]) or not _text(payload["grader_model"], empty=True)
+        reference_policy = creation_reference_policy(payload)
+        if (not _text(payload["name"]) or not _text(payload["grader_model"], empty=True)
                 or len(payload["grader_model"]) > 512
                 or not isinstance(payload["exam_ids"], list) or not payload["exam_ids"]
                 or not isinstance(payload["models"], list) or not payload["models"]
@@ -328,7 +352,7 @@ class BatchManager:
         record = {"schema_version": 1, "id": "batch_" + uuid.uuid4().hex,
                   "name": payload["name"].strip(), "created_at": created, "updated_at": created,
                   "status": "running", "models": list(payload["models"]), "grader_model": payload["grader_model"],
-                  "reference_policy": "available_materials",
+                  "reference_policy": reference_policy,
                   "exams": [{"exam_id": identifier, "label": catalog[identifier].get("title") or identifier}
                             for identifier in payload["exam_ids"]], "items": [], "summary": {}}
         # Complete different exams first so their reusable split plans can be
@@ -343,7 +367,7 @@ class BatchManager:
                                         "_retry_affected": [], "retry_phase": None, "retry_question_id": None,
                                         "attempts": {"solver": [], "grading": []},
                                         "solver_attempt_counts": {}, "grading_attempt_counts": {},
-                                        "grading_reference_policy": "available_materials", "grading_history": [],
+                                        "grading_reference_policy": reference_policy, "grading_history": [],
                                         "_grading_recovery_targets": []})
         with self._lock:
             self._save(record)

@@ -8,6 +8,7 @@ from .storage import HarnessError, finite_number
 
 
 INVENTORY_FIELDS = {"question_id", "answer_id", "problem", "subproblem", "max_points", "rubric_max_points"}
+POINT_GROUP_FIELDS = {"id", "max_points", "supported"}
 VERDICT_FRACTIONS = {"correct": 1.0, "partially_correct": 0.5, "incorrect": 0.0}
 
 
@@ -15,9 +16,10 @@ def validate_inventory(inventory: object) -> list[dict]:
     """Validate expected questions independently of which answers were returned."""
     if not isinstance(inventory, list) or not inventory:
         raise HarnessError("Exam scoring requires a nonempty question inventory.")
-    detached, questions, answers = [], set(), set()
+    detached, questions, answers, groups = [], set(), set(), {}
     for item in inventory:
-        if (not isinstance(item, dict) or set(item) not in (INVENTORY_FIELDS, INVENTORY_FIELDS | {"solver_status"})
+        if (not isinstance(item, dict) or not INVENTORY_FIELDS <= set(item)
+                or set(item) - INVENTORY_FIELDS - {"solver_status", "point_group"}
                 or not valid_question_id(item["question_id"]) or item["question_id"] in questions
                 or not bounded_text(item["problem"])
                 or not bounded_text(item["subproblem"], empty=True)
@@ -29,10 +31,20 @@ def validate_inventory(inventory: object) -> list[dict]:
         if "solver_status" in item and (not isinstance(item["solver_status"], str)
                 or item["solver_status"] not in {"pending", "running", "ok", "failed", "truncated", "invalid_output"}):
             raise HarnessError("Invalid solver completion status in exam inventory.")
+        group = item.get("point_group")
+        if "point_group" in item:
+            if (not isinstance(group, dict) or set(group) != POINT_GROUP_FIELDS
+                    or not valid_question_id(group["id"]) or type(group["supported"]) is not bool
+                    or (group["max_points"] is not None and
+                        (not finite_number(group["max_points"]) or group["max_points"] <= 0))):
+                raise HarnessError("Invalid printed problem point group.")
+            previous = groups.setdefault(group["id"], group)
+            if previous != group:
+                raise HarnessError("Conflicting printed problem point groups.")
         questions.add(item["question_id"])
         if item["answer_id"] is not None:
             answers.add(item["answer_id"])
-        detached.append(dict(item))
+        detached.append({**item, **({"point_group": dict(group)} if group is not None else {})})
     return detached
 
 
@@ -76,23 +88,65 @@ def _sum(values) -> float:
     return total
 
 
+def _weights(inventory, maxima):
+    """Keep whole-problem totals without inventing missing child allocations.
+
+    Point groups are frozen by the marking reader for new assessments. Legacy
+    inventories keep their original equal-weight fallback so saved records still
+    validate; newly prepared mixed allocations never silently become equal weights.
+    """
+    grouped = any("point_group" in item for item in inventory)
+    has_points = any(value is not None for value in maxima) or any(
+        item.get("point_group", {}).get("max_points") is not None for item in inventory)
+    policy = ("provided_points" if (grouped and has_points) or all(value is not None for value in maxima)
+              else "equal_weight")
+    weights = maxima if policy == "provided_points" else [1.0] * len(inventory)
+    if not grouped:
+        return policy, weights, _sum(weights), False, 0, []
+    groups = {}
+    for index, item in enumerate(inventory):
+        metadata = item.get("point_group")
+        key = ("group", metadata["id"]) if metadata else ("question", item["question_id"])
+        group = groups.setdefault(key, {"metadata": metadata, "indices": [], "problem": item["problem"]})
+        group["indices"].append(index)
+    totals, incomplete, conflicts, warnings = [], False, 0, []
+    for group in groups.values():
+        metadata = group["metadata"]
+        values = [weights[index] for index in group["indices"]]
+        allocated = _sum(value for value in values if value is not None)
+        complete = all(value is not None for value in values)
+        parent = metadata["max_points"] if metadata and policy == "provided_points" else None
+        totals.append(parent if parent is not None else allocated if complete else None)
+        if metadata and not metadata["supported"]:
+            conflicts += 1
+            warnings.append("Printed marking rules or point allocations for problem " + group["problem"]
+                            + " cannot be applied reliably; the exam score is unavailable.")
+        elif parent is not None and allocated > parent and not math.isclose(allocated, parent, rel_tol=1e-9, abs_tol=1e-9):
+            conflicts += 1
+            warnings.append("Subpart maxima exceed the printed total for problem " + group["problem"] + ".")
+        elif not complete or (parent is not None and not math.isclose(allocated, parent, rel_tol=1e-9, abs_tol=1e-9)):
+            incomplete = True
+            warnings.append("Point allocations do not fully cover problem " + group["problem"]
+                            + "; no exam percentage is available until its allocations are complete.")
+    maximum = _sum(totals) if all(value is not None for value in totals) else None
+    return policy, weights, maximum, incomplete, conflicts, warnings
+
+
 def build_exam_score(inventory: list, results: list) -> dict:
     """Score automatically; review flags remain informational, never an approval gate.
 
-    All questions use official points when available for every question. Otherwise
-    every question receives equal weight. A missing solver answer earns zero;
-    missing grading results, failures and unassessable work remain unscored.
+    New point groups retain parent totals and incomplete allocations. Equal
+    weighting is available when no official points are known. Legacy inventories
+    retain their saved policy. Missing grading results and failures remain unscored.
     """
     inventory = validate_inventory(inventory)
     by_answer = _results_by_answer(results, inventory)
     maxima = [item["rubric_max_points"] if item["rubric_max_points"] is not None else item["max_points"]
               for item in inventory]
-    policy = "provided_points" if all(value is not None for value in maxima) else "equal_weight"
-    weights = maxima if policy == "provided_points" else [1.0] * len(inventory)
-    maximum = _sum(weights)
+    policy, weights, maximum, allocations_incomplete, allocation_conflicts, allocation_warnings = _weights(inventory, maxima)
     items = []
     counts = dict(graded_count=0, missing_count=0, failed_count=0,
-                  unassessable_count=0, pending_count=0, conflict_count=0)
+                  unassessable_count=0, pending_count=0, conflict_count=allocation_conflicts)
     estimated = False
     for expected, weight in zip(inventory, weights):
         result = by_answer.get(expected["answer_id"])
@@ -117,6 +171,9 @@ def build_exam_score(inventory: list, results: list) -> dict:
         elif result["verdict"] == "unassessable":
             counts["unassessable_count"] += 1
             item["status"] = "unassessable"
+        elif weight is None:
+            counts["pending_count"] += 1
+            item["status"] = "points_unknown"
         elif result["mode"] == "rubric":
             item.update(points=(result["points"] / result["max_points"]) * weight,
                         basis="rubric", status="graded")
@@ -132,10 +189,14 @@ def build_exam_score(inventory: list, results: list) -> dict:
             counts["graded_count"] += 1
         items.append(item)
     status = ("unavailable" if counts["conflict_count"] else
-              "complete" if counts["graded_count"] == len(items) else "incomplete")
+              "complete" if counts["graded_count"] == len(items) and not allocations_incomplete else "incomplete")
     points = (_sum(item["points"] for item in items if item["points"] is not None)
               if counts["graded_count"] and status != "unavailable" else None)
-    warnings = []
+    if (any("point_group" in item for item in inventory)
+            and points is not None and maximum is not None and points > maximum
+            and math.isclose(points, maximum, rel_tol=1e-9, abs_tol=1e-9)):
+        points = maximum  # Decimal point allocations can differ by float roundoff.
+    warnings = list(allocation_warnings)
     if policy == "equal_weight":
         warnings.append("Official points are missing for some questions; all questions receive equal weight.")
     if estimated:

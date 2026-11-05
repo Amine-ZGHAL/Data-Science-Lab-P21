@@ -103,8 +103,8 @@ For a real exam:
    The boundary splitter preserves printed point values and MCQ choices as text.
    Shared grading preparation reads these allocations and any printed marks in
    available official solutions before the grading votes. Supplied rubrics and
-   matched structured points are preserved; incomplete allocations use provisional
-   equal weights.
+   matched structured points are preserved. Missing allocations leave the exam
+   score incomplete; equal weighting applies only when no official points are known.
 3. Open a saved run to see its model, settings, answer parts, status, runtime and
    token usage and diagrams. Per-question progress and outcomes are saved after each request;
    one failure does not discard other answers. Previous outcomes and grades are
@@ -140,6 +140,13 @@ three votes per answer. The mean includes only complete exam scores; incomplete
 scores remain subtotals and failures are never silently counted as zero. Coverage
 is shown alongside every mean. Batch records and results stay in ignored local
 storage. This page compares baseline models; the agent harness remains a placeholder.
+New comparisons created through `/api/exam-batches` can set
+`"reference_policy": "solution_pdf"` alongside `name`, `exam_ids`, `models` and
+`grader_model`. This requires the matching official solution crops from the first
+grading pass; missing references fail explicitly. Omitting the policy keeps the
+existing available-materials behavior. Solver summaries record the execution mode,
+grouping policy and formatter model so the pipeline can be checked without opening
+exam answers.
 Batch experiments retry a failed solver question or failed grading answer at
 most **twice after its initial attempt**. A valid answer judged incorrect is not
 retried. Successful independent answers are preserved. Numbered-question retries
@@ -221,9 +228,12 @@ answer grading starts. The reading pass sees no candidate answers and makes no
 new solver request. Official solutions remain grader-only. Each explicit subpart
 maximum becomes a numeric rubric criterion
 for the existing three-vote grading. Supplied rubrics are preserved; conflicting
-printed totals are flagged. A parent problem total is never assigned to every
-subpart. Missing, unreadable or unsupported allocations keep the existing
-provisional fallback; without complete weights, the exam uses equal weighting.
+printed totals are flagged. A parent problem total is counted once and retained
+even when its subparts do not account for all its points: a 10-point problem with
+only 2- and 6-point subparts remains an incomplete subtotal out of 10, never 8/8.
+Missing allocations are not invented, and incomplete allocations have no exam
+percentage. Unsupported or conflicting allocations make the score unavailable.
+When no official points are known, provisional equal weighting remains available.
 Reading evidence, instructions, warnings and separate request usage are saved in
 assessment history, including which source types were read. Older assessments
 stay unchanged; start a new assessment on the saved run to read its printed marks

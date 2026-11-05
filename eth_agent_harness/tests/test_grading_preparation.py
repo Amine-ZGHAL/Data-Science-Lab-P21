@@ -95,6 +95,31 @@ class SharedMarkingPreparationTests(unittest.TestCase):
         self.assertEqual(result["marking"]["batches"][0]["source_kinds"],
                          ["question_images", "solution_text", "solution_images"])
 
+    def test_incomplete_printed_allocations_reach_the_score_denominator(self):
+        for mode in ("markdown", "pdf", "structured"):
+            with self.subTest(mode=mode):
+                result = prepare_marking(*prepared(mode), StreamingClient(
+                    read_response(("solver_a", 2), ("solver_b", 6), parent=10)))
+                grades = [{"question_id": "solver_" + part, "mode": "rubric", "status": "graded",
+                           "verdict": "correct", "points": maximum, "max_points": maximum}
+                          for part, maximum in (("a", 2), ("b", 6))]
+                score = build_exam_score(result["inventory"], grades)
+                self.assertEqual((score["points"], score["max_points"], score["status"]), (8, 10, "incomplete"))
+                self.assertIsNone(score["percent"])
+                self.assertTrue(score["points_are_subtotal"])
+
+    def test_missing_printed_allocation_remains_unknown_after_preparation(self):
+        result = prepare_marking(*prepared(), StreamingClient(read_response(("solver_a", 2), ("solver_b", None))))
+        grades = [{"question_id": "solver_a", "mode": "rubric", "status": "graded",
+                   "verdict": "correct", "points": 2, "max_points": 2},
+                  {"question_id": "solver_b", "mode": "solution", "status": "graded",
+                   "verdict": "correct", "points": None, "max_points": None}]
+        score = build_exam_score(result["inventory"], grades)
+        self.assertEqual((score["points"], score["max_points"], score["status"]), (2, 10, "incomplete"))
+        self.assertIsNone(score["percent"])
+        self.assertIsNone(result["inventory"][1]["max_points"])
+        self.assertFalse(result["materials"][1]["rubric"])
+
     def test_structured_source_and_external_ids_preserve_canonical_targets_and_answer_mapping(self):
         inputs = prepared("structured", canonical=True, missing=True)
         client = CompleteOnlyClient(read_response(("canonical_a", 2), ("canonical_b", 8)))

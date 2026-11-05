@@ -125,7 +125,9 @@ class PrintedMarkingTests(unittest.TestCase):
         self.assertEqual(result["marking"]["batches"][0]["status"], "needs_review")
         self.assertTrue(result["marking"]["warnings"])
         self.assertTrue(any("whole-problem total" in warning for warning in result["marking"]["warnings"]))
-        self.assertEqual(build_exam_score(result["inventory"], [])["policy"], "equal_weight")
+        score = build_exam_score(result["inventory"], [])
+        self.assertEqual((score["policy"], score["status"], score["max_points"]), ("provided_points", "incomplete", 10))
+        self.assertIsNone(score["percent"])
 
     def test_incomplete_target_set_preserves_visible_subpart_points_below_parent(self):
         inputs = prepared()

@@ -115,6 +115,20 @@ class AssessmentStoreTests(unittest.TestCase):
         self.assertIsNone(result["summary"]["points"])
         self.assertIsNone(result["summary"]["max_points"])
 
+    def test_parent_point_coverage_survives_storage_and_targeted_retry(self):
+        inventory = [{"question_id": str(index), "answer_id": str(index), "problem": "1",
+                      "subproblem": str(index), "max_points": index, "rubric_max_points": index,
+                      "point_group": {"id": "problem-1", "max_points": 5, "supported": True}}
+                     for index in (1, 2)]
+        first = self.store.assess(self.run, materials(), FakePipeline(failed={"2"}), inventory=inventory)
+        second = self.store.retry(first["id"], FakePipeline(), question_id="2")
+        self.assertEqual(second["grading_context"]["inventory"], inventory)
+        self.assertEqual(second["status"], "complete")  # Both grading requests completed.
+        self.assertEqual(second["exam_score"]["status"], "incomplete")  # Printed coverage did not.
+        self.assertEqual((second["exam_score"]["points"], second["exam_score"]["max_points"]), (3, 5))
+        self.assertIsNone(second["exam_score"]["percent"])
+        self.assertEqual(AssessmentStore(self.root).get(second["id"]), second)
+
     def test_interrupted_run_retries_only_missing_parts(self):
         class Interrupted(FakePipeline):
             def grade(self, case):

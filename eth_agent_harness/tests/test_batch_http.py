@@ -52,6 +52,28 @@ class BatchHTTPTests(UIHTTPTests):
             self.assertEqual(self.request("/api/exam-batches", "POST", {}, headers=headers)[0], 400)
         self.manager.create.assert_not_called()
 
+    def test_batch_creation_accepts_explicit_solution_policy_with_local_authentication(self):
+        payload = {"name": "Invented official comparison", "exam_ids": ["exam_fixture"],
+                   "models": ["synthetic-model"], "grader_model": "synthetic-grader",
+                   "reference_policy": "solution_pdf"}
+        self.assertEqual(self.request("/api/exam-batches", "POST", payload, authenticated=False)[0], 400)
+        self.assertEqual(self.request("/api/exam-batches", "POST", payload,
+                                      headers={"Origin": "https://example.invalid"})[0], 400)
+        self.manager.create.assert_not_called()
+        self.assertEqual(self.request("/api/exam-batches", "POST", payload)[0], 200)
+        self.manager.create.assert_called_once_with(payload)
+
+    def test_batch_creation_rejects_unknown_policy_and_extra_fields_before_dispatch(self):
+        payload = {"name": "Invented official comparison", "exam_ids": ["exam_fixture"],
+                   "models": ["synthetic-model"], "grader_model": "synthetic-grader"}
+        for bad in ({**payload, "reference_policy": "unknown"},
+                    {**payload, "reference_policy": {}},
+                    {**payload, "reference_policy": "solution_pdf", "solutions": "unrequested"},
+                    {"reference_policy": "solution_pdf"}):
+            with self.subTest(payload=bad):
+                self.assertEqual(self.request("/api/exam-batches", "POST", bad)[0], 400)
+        self.manager.create.assert_not_called()
+
     def test_solution_upgrade_is_authenticated_and_rejects_extra_fields(self):
         payload = {"batch_id": "batch_fixture"}
         self.assertEqual(self.request("/api/exam-batches-solutions", "POST", payload, authenticated=False)[0], 400)
