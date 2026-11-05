@@ -158,6 +158,13 @@ retry; separate assessments can run concurrently. Existing attempt counts are
 retained, including the interrupted calls. Recovery does not rerun solvers or
 retry unrelated failed answers.
 
+To retry already recorded grading failures for selected batch entries, use
+`/api/exam-batches-retry-failed` with the same `batch_id` and `item_ids` selection.
+This explicitly selects the remaining failed answers, including failures outside
+an earlier unfinished-answer recovery. It preserves completed grades and frozen
+references, updates the batch results, and retains every answer's existing retry
+allowance. Repeated requests while that recovery is active do not launch duplicates.
+
 Existing comparisons can be upgraded to official PDF solutions after solving.
 The app matches each exam's filename metadata to the exact
 `exams/Exam_<id>_sol.pdf` filename; ambiguous or missing matches need attention.

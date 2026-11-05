@@ -962,6 +962,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
                         raise HarnessError("Select the interrupted batch entries whose unfinished grades should resume.")
                     result = app.batch_manager.retry_unfinished_grading(payload)
+                elif self.path == "/api/exam-batches-retry-failed":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
+                        raise HarnessError("Select the batch entries whose failed grades should retry.")
+                    result = app.batch_manager.retry_failed_grading(payload)
                 elif self.path == "/api/pdf-folder":
                     result = app.set_pdf_folder(payload)
                 elif self.path == "/api/pdf-preview":

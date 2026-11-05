@@ -239,6 +239,147 @@ class GradingRecoveryTests(unittest.TestCase):
         self.assertEqual(self.manager.get(self.batch["id"]), before)
         self.assertEqual(len(self.app.calls), 2)
 
+    def finish_missing_recovery(self):
+        self.restart()
+        self.manager.retry_unfinished_grading(self.payload)
+        self.manager.tick()
+        self.finish_retry()
+        self.manager.tick()
+        final = self.finish_retry()
+        self.manager.tick()
+        return final
+
+    def test_failed_recovery_replaces_old_scope_and_preserves_every_completed_grade(self):
+        original = deepcopy(self.finish_missing_recovery())
+        before = self.item()
+        accepted = self.manager.retry_failed_grading(self.payload)["items"][0]
+        self.assertEqual(accepted["grading_attempt_counts"], before["grading_attempt_counts"])
+        self.assertEqual(accepted["retry_question_id"], "old_failed")
+        self.assertNotIn(SECRET, json.dumps(accepted))
+        self.manager.tick()
+        self.assertEqual(self.app.calls[-1][1]["assessment_id"], original["id"])
+        self.assertEqual(self.app.calls[-1][1]["question_id"], "old_failed")
+        child = self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "complete")
+        self.assertEqual(self.item()["assessment_id"], child["id"])
+        self.assertEqual(child["cases"], original["cases"])
+        self.assertEqual(child["materials"], original["materials"])
+        self.assertEqual([row for row in child["results"] if row["question_id"] != "old_failed"],
+                         [row for row in original["results"] if row["question_id"] != "old_failed"])
+        self.assertEqual(self.item()["grading_attempt_counts"],
+                         {"done": 1, "old_failed": 2, "missing_a": 2, "missing_b": 2})
+        self.assertEqual(len(self.app.calls), 5)
+
+    def test_failed_recovery_is_idempotent_queued_running_and_after_queued_restart(self):
+        self.finish_missing_recovery()
+        accepted = self.manager.retry_failed_grading(self.payload)
+        self.assertEqual(self.manager.retry_failed_grading(self.payload), accepted)
+        self.restart()
+        self.assertEqual(self.manager.retry_failed_grading(self.payload)["items"], accepted["items"])
+        self.manager.tick()
+        self.manager.retry_failed_grading(self.payload)
+        self.manager.tick()
+        self.assertEqual(len(self.app.calls), 5)
+        self.assertEqual(self.item()["grading_attempt_counts"]["old_failed"], 1)
+
+    def test_failed_recovery_exhausts_remaining_allowance_without_reset(self):
+        self.finish_missing_recovery()
+        self.manager.retry_failed_grading(self.payload)
+        self.manager.tick()
+        for _ in range(2):
+            self.finish_retry("failed")
+            self.manager.tick()
+        self.assertEqual(self.item()["grading_attempt_counts"]["old_failed"], 3)
+        before = self.item()
+        with self.assertRaisesRegex(HarnessError, "no grading retries"):
+            self.manager.retry_failed_grading(self.payload)
+        self.assertEqual(self.item(), before)
+        self.assertEqual(len(self.app.calls), 6)
+
+    def test_failed_recovery_chains_only_checkpointed_failure_ids(self):
+        self.parent["cases"].append({"question_id": "old_failed_b", "reference_solution": SECRET})
+        self.parent["results"].append(self.result("old_failed_b", "failed"))
+        latest = self.finish_missing_recovery()
+        self.manager.retry_failed_grading(self.payload)
+        self.manager.tick()
+        self.assertEqual(self.app.calls[-1][1]["assessment_id"], latest["id"])
+        self.assertEqual(self.app.calls[-1][1]["question_id"], "old_failed")
+        first = self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.app.calls[-1][1]["assessment_id"], first["id"])
+        self.assertEqual(self.app.calls[-1][1]["question_id"], "old_failed_b")
+        self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "complete")
+        self.assertEqual(len(self.app.calls), 6)
+
+    def test_failed_recovery_rejects_wrong_parent_active_work_and_no_failures(self):
+        latest = self.finish_missing_recovery()
+        before = self.item()
+        latest["model"] = "unrelated-grader"
+        with self.assertRaises(HarnessError):
+            self.manager.retry_failed_grading(self.payload)
+        latest["model"] = "invented-grader"
+        self.app.jobs["unrelated"] = {"status": "running", "run_id": self.run["id"]}
+        with self.assertRaises(HarnessError):
+            self.manager.retry_failed_grading(self.payload)
+        self.app.jobs.pop("unrelated")
+        latest["results"] = [self.result(row["question_id"]) for row in latest["results"]]
+        with self.assertRaisesRegex(HarnessError, "no failed grades"):
+            self.manager.retry_failed_grading(self.payload)
+        self.assertEqual(self.item(), before)
+
+    def test_failed_recovery_rejects_initial_or_unrelated_active_campaign_pass(self):
+        self.restart()
+        with self.assertRaises(HarnessError):
+            self.manager.retry_failed_grading(self.payload)
+        self.manager.retry_unfinished_grading(self.payload)
+        self.manager.tick()
+        with self.assertRaises(HarnessError):
+            self.manager.retry_failed_grading(self.payload)
+        self.assertEqual(len(self.app.calls), 3)
+
+    def test_failed_recovery_validates_selection_and_keeps_unselected_entries_untouched(self):
+        latest = self.finish_missing_recovery()
+        record = self.manager._records[self.batch["id"]]
+        other = deepcopy(record["items"][0])
+        other.update(id="c" * 32, model="unselected-model", run_id="run_" + "d" * 32)
+        record["models"].append(other["model"])
+        record["items"].append(other)
+        self.manager._save(record)
+        for payload in ({}, {**self.payload, "item_ids": []},
+                        {**self.payload, "item_ids": [self.item_id, self.item_id]},
+                        {**self.payload, "item_ids": [self.item_id, "missing-entry"]}):
+            with self.assertRaises(HarnessError):
+                self.manager.retry_failed_grading(payload)
+        before = deepcopy(other)
+        self.manager.retry_failed_grading(self.payload)
+        self.assertEqual(self.manager._records[self.batch["id"]]["items"][1], before)
+        self.assertEqual(self.item()["assessment_id"], latest["id"])
+
+    def test_failed_recovery_exhausted_second_selection_rejects_atomically(self):
+        latest = self.finish_missing_recovery()
+        record = self.manager._records[self.batch["id"]]
+        other = deepcopy(record["items"][0])
+        other.update(id="c" * 32, model="second-model", run_id="run_" + "d" * 32,
+                     assessment_id="assessment_" + "d" * 32)
+        other["grading_attempt_counts"]["old_failed"] = 3
+        record["models"].append(other["model"])
+        record["items"].append(other)
+        run = deepcopy(self.run)
+        run.update(id=other["run_id"], model=other["model"])
+        self.app.exam_store.runs[run["id"]] = run
+        assessment = deepcopy(latest)
+        assessment.update(id=other["assessment_id"], run_id=run["id"])
+        self.app.assessment_store.assessments[assessment["id"]] = assessment
+        self.manager._save(record)
+        before = self.manager.get(self.batch["id"])
+        with self.assertRaisesRegex(HarnessError, "no grading retries"):
+            self.manager.retry_failed_grading({**self.payload, "item_ids": [self.item_id, other["id"]]})
+        self.assertEqual(self.manager.get(self.batch["id"]), before)
+        self.assertEqual(len(self.app.calls), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

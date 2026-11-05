@@ -440,6 +440,68 @@ class BatchManager:
                 self._wake.set()
             return self._public(self._records[identifier])
 
+    def retry_failed_grading(self, payload):
+        """Retry saved failures in selected entries without resetting attempts.
+
+        This explicit action may replace an earlier missing-only recovery scope.
+        It always starts from the campaign's latest saved assessment, so completed
+        grades and the frozen official references flow into each retry child.
+        """
+        if (not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}
+                or not isinstance(payload["item_ids"], list) or not payload["item_ids"]
+                or any(not _text(value) for value in payload["item_ids"])
+                or len(set(payload["item_ids"])) != len(payload["item_ids"])):
+            raise HarnessError("Select a campaign and distinct entries with failed grades.")
+        identifier = payload["batch_id"]
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            record = deepcopy(self._records[identifier])
+            by_id = {item["id"]: item for item in record["items"]}
+            if any(value not in by_id for value in payload["item_ids"]):
+                raise HarnessError("Select grading entries from this campaign.")
+            active = self.app.status().get("active_jobs", [])
+            changed = False
+            for value in payload["item_ids"]:
+                item = by_id[value]
+                if not item["run_id"] or not item["assessment_id"]:
+                    raise HarnessError("This campaign entry has no saved grading checkpoint.")
+                self._run(item)
+                assessment = self.app.assessment_store.get(item["assessment_id"])
+                if (assessment["run_id"] != item["run_id"] or assessment.get("kind", "grading") != "grading"
+                        or (record["grader_model"] and assessment["model"] != record["grader_model"])
+                        or assessment["status"] == "running"):
+                    raise HarnessError("The saved assessment does not belong to a finished campaign grading pass.")
+                failed = [result["question_id"] for result in assessment.get("results", [])
+                          if result.get("status") == "failed"]
+                scope = item["_grading_recovery_targets"]
+                if (item["status"] in {"queued_grading", "starting_grader", "grading"}
+                        and item["retry_phase"] == "grading" and scope and failed
+                        and item["retry_question_id"] in scope and set(failed).issubset(scope)):
+                    # The same saved failures are already queued or running.
+                    continue
+                if item["status"] not in {"partial", "failed", "complete"}:
+                    raise HarnessError("Wait for this campaign grading entry to finish before retrying failed grades.")
+                if any(job.get("run_id") == item["run_id"] for job in active):
+                    raise HarnessError("Wait for the active grading job before retrying its failed grades.")
+                if not failed:
+                    raise HarnessError("This campaign entry has no failed grades to retry.")
+                counts = item["grading_attempt_counts"]
+                if any(counts.get(question_id, 0) < 1 for question_id in failed):
+                    raise HarnessError("A failed grade has no recorded attempt history; it cannot be retried safely.")
+                if any(counts[question_id] >= MAX_QUESTION_ATTEMPTS for question_id in failed):
+                    raise HarnessError("A failed answer has no grading retries remaining.")
+                item["_grading_recovery_targets"] = failed
+                item.update(job_id=None, error=None, finished_at=None)
+                self._queue_grading_retry(item, assessment)
+                changed = True
+            if changed:
+                self._save(record)
+                self._records[identifier] = record
+                self._wake.set()
+            return self._public(self._records[identifier])
+
     def use_solution_pdfs(self, identifier):
         """Regrade saved answers with matching official PDFs, preserving history.
 
