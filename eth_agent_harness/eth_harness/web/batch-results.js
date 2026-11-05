@@ -259,7 +259,7 @@
     const referencePolicy = $("batch-reference-policy");
     if (batch.reference_policy === "solution_pdf") {
       const ready = (batch.items || []).filter((item) => gradingReferences(item).status === "ready").length;
-      referencePolicy.textContent = `Requested references: matching solution PDF pages for each problem, sent only to the grader. Full reference coverage recorded for ${ready} / ${batch.items?.length || 0} runs; other references are pending, incomplete or unavailable. Saved solver answers are reused. Earlier grades are archived separately and never averaged into the current scores.`;
+      referencePolicy.textContent = `Requested references: matching solution PDF pages for each problem, sent only to the grader. Full reference coverage recorded for ${ready} / ${batch.items?.length || 0} runs; other references are pending, incomplete or unavailable. Each assessment grades its run's saved solver answers. Any earlier grades are archived separately and excluded from the current scores.`;
     } else referencePolicy.textContent = "Reference policy: available grading materials. Official solution coverage is shown per run; answers without official references receive provisional automatic judgement.";
     $("batch-retry-policy").textContent = (batch.items || []).some((item) => item.solver_attempt_counts || item.grading_attempt_counts)
       ? "Failed solver questions and grading answers get up to two retries after the initial attempt. Valid incorrect answers are kept. Scores use the latest saved attempt; prior attempts stay in history."
