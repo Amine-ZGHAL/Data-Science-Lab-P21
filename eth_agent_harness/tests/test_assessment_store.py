@@ -11,6 +11,7 @@ from eth_harness.assessment_store import AssessmentStore
 from eth_harness.grading_adapters import build_cases
 from eth_harness.grading_contracts import grading_mode
 from eth_harness.storage import HarnessError
+from test_majority_grading import FakeClient as MajorityClient, reference, scripted_majority, verdict
 
 
 def invented_run():
@@ -128,6 +129,92 @@ class AssessmentStoreTests(unittest.TestCase):
         self.assertEqual((second["exam_score"]["points"], second["exam_score"]["max_points"]), (3, 5))
         self.assertIsNone(second["exam_score"]["percent"])
         self.assertEqual(AssessmentStore(self.root).get(second["id"]), second)
+        unnecessary = FakePipeline()
+        with self.assertRaises(HarnessError):
+            self.store.retry(second["id"], unnecessary)
+        self.assertFalse(unnecessary.calls)  # A point-allocation gap is not an unresolved grade.
+
+    def unassessable_majority_parent(self):
+        references = [{"answer_id": str(index), "question": "", "reference_solution": text, "rubric": []}
+                      for index, text in ((1, "Two plus two is four."), (2, "Three plus three is six."))]
+        client = MajorityClient(verdict("correct"), verdict("correct"), RuntimeError("Invented failed ballot"),
+                                verdict("correct"), verdict("partially_correct"), verdict("incorrect"))
+        client.model = "invented-grader"
+        parent = self.store.assess(self.run, references, scripted_majority(client), concurrency=1)
+        self.assertEqual(parent["status"], "complete")  # All requests returned valid responses.
+        self.assertEqual(parent["results"][0]["verdict"], "correct")
+        self.assertEqual(parent["results"][0]["status"], "needs_review")
+        self.assertEqual(parent["results"][1]["verdict"], "unassessable")
+        self.assertIsNone(parent["results"][1]["voting"]["winner"])
+        return parent
+
+    def test_bulk_retry_includes_unassessable_majority_but_preserves_substantive_review_grade(self):
+        parent = self.unassessable_majority_parent()
+        self.assertEqual(self.store.retryable(parent["id"]), parent)
+        client = MajorityClient(verdict("correct"), verdict("correct"), verdict("correct"))
+        client.model = "invented-grader"
+        child = self.store.retry(parent["id"], scripted_majority(client))
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(child["results"][0], parent["results"][0])
+        self.assertEqual(child["results"][1]["verdict"], "correct")
+        self.assertEqual(child["cases"], parent["cases"])
+        self.assertEqual(child["materials"], parent["materials"])
+        self.assertEqual(child["parent_id"], parent["id"])
+        self.assertEqual(self.store.get(parent["id"]), parent)
+        self.assertEqual(self.store.get(child["id"]), child)
+
+    def test_targeted_retry_accepts_unassessable_majority_with_fresh_votes(self):
+        parent = self.unassessable_majority_parent()
+        client = MajorityClient(verdict("correct"), verdict("correct"), verdict("correct"))
+        client.model = "invented-grader"
+        child = self.store.retry(parent["id"], scripted_majority(client), question_id="2")
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(child["results"][0], parent["results"][0])
+        self.assertEqual(child["results"][1]["verdict"], "correct")
+        self.assertEqual(child["results"][1]["reference_solution"], parent["results"][1]["reference_solution"])
+
+    def test_bulk_retry_collects_failed_and_unassessable_without_changing_summary_schema(self):
+        class MixedPipeline(FakePipeline):
+            def grade(self, case):
+                result = super().grade(case)
+                result.update(status="needs_review", verdict="unassessable")
+                return result
+
+        parent = self.store.assess(self.run, materials(), MixedPipeline(failed={"1"}))
+        self.assertEqual(parent["status"], "partial")
+        retry = FakePipeline()
+        child = self.store.retry(parent["id"], retry)
+        self.assertEqual({case["question_id"] for case in retry.calls}, {"1", "2"})
+        self.assertEqual(child["status"], "complete")
+        self.assertEqual(set(child["summary"]), set(parent["summary"]))
+        self.assertEqual(self.store.get(parent["id"]), parent)
+
+    def test_unassessable_reference_is_regenerated_but_valid_reference_survives_vote_disagreement(self):
+        no_reference = [{"answer_id": "1", "question": "Two plus two?", "reference_solution": "", "rubric": []}]
+        for assessable in (False, True):
+            with self.subTest(reference_assessable=assessable):
+                initial = [reference(assessable=assessable,
+                                     text="Two plus two is four." if assessable else "An unreliable guess.")]
+                if assessable:
+                    initial.extend([verdict("correct"), verdict("partially_correct"), verdict("incorrect")])
+                first_client = MajorityClient(*initial)
+                first_client.model = "invented-grader"
+                parent = self.store.assess(self.run, no_reference, scripted_majority(first_client))
+                self.assertEqual(parent["results"][0]["verdict"], "unassessable")
+                replies = [verdict("correct"), verdict("correct"), verdict("correct")]
+                if not assessable:
+                    replies.insert(0, reference(text="Two plus two is four."))
+                next_client = MajorityClient(*replies)
+                next_client.model = "invented-grader"
+                child = self.store.retry(parent["id"], scripted_majority(next_client))
+                result = child["results"][0]
+                self.assertEqual(len(next_client.calls), 3 if assessable else 4)
+                self.assertEqual(result["verdict"], "correct")
+                self.assertEqual(result["reference_reused"], assessable)
+                self.assertEqual(result["reference_solution"], "Two plus two is four.")
+                self.assertEqual(result["voting"]["reference_generation"]["status"],
+                                 "reused" if assessable else "generated")
+                self.assertEqual(self.store.get(parent["id"]), parent)
 
     def test_interrupted_run_retries_only_missing_parts(self):
         class Interrupted(FakePipeline):

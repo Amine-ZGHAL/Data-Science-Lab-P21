@@ -103,6 +103,11 @@ def _summary(cases, results):
             "max_points": sum(item["max_points"] for item in scored) if scored else None}
 
 
+def needs_grading_retry(result):
+    """A saved response can be valid yet still contain no substantive grade."""
+    return result["status"] == "failed" or result["verdict"] == "unassessable"
+
+
 def _failed(case, generated_reference=None, exception=None):
     return {"question_id": case["question_id"],
             "mode": grading_mode(case),
@@ -322,7 +327,8 @@ class AssessmentStore:
 
     def retryable(self, identifier, *, question_id=None):
         record = self.get(identifier)
-        if question_id is None and record["status"] == "complete":
+        resolved = {result["question_id"] for result in record["results"] if not needs_grading_retry(result)}
+        if question_id is None and all(case["question_id"] in resolved for case in record["cases"]):
             raise HarnessError("This assessment has no failed or unfinished answers to retry.")
         if record["prompt_version"] not in {PROMPT_VERSION, MAJORITY_PROMPT_VERSION}:
             raise HarnessError("The grading method has changed. Start a new assessment instead.")
@@ -358,7 +364,7 @@ class AssessmentStore:
 
     def _execute(self, record, pipeline, progress, *, concurrency=MAX_ANSWER_CONCURRENCY,
                  question_id=None):
-        completed = {item["question_id"] for item in record["results"] if item["status"] != "failed"}
+        completed = {item["question_id"] for item in record["results"] if not needs_grading_retry(item)}
         todo = [case for case in record["cases"]
                 if (case["question_id"] == question_id if question_id is not None
                     else case["question_id"] not in completed)]
@@ -372,6 +378,18 @@ class AssessmentStore:
             previous = previous_results.get(case["question_id"])
             reference = (previous["reference_solution"] if previous and previous["mode"] == "reference_free"
                          and previous["reference_solution"].strip() else None)
+            if reference is not None:
+                generation = previous.get("voting", {}).get("reference_generation")
+                if generation is not None and generation["status"] not in {"generated", "reused"}:
+                    # A nonempty guess can accompany assessable=false. Never
+                    # promote that rejected reference into an accepted one.
+                    reference = None
+                elif (generation is None and not previous["reference_reused"]
+                      and previous["api_calls"] < 2):
+                    # Legacy reference-free responses have no generation
+                    # metadata; an unreused reference is usable only once the
+                    # separate assessment request was actually attempted.
+                    reference = None
             try:
                 options = {"generated_reference": reference} if reference is not None else {}
                 result = pipeline.grade(copy.deepcopy(case), **options)

@@ -204,7 +204,8 @@
       if (item.retry_phase && item.retry_question_id && !TERMINAL.has(item.status)) appendText(card, "p", `Retry target: ${item.retry_question_id}`, "field-hint");
       const retries = retrySummary(item);
       if (retries.solverTotal || retries.gradingTotal) {
-        appendText(card, "p", `Question retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading. At most two retries after the initial attempt for each failed part.`, "field-hint");
+        const retryPolicy = batch.grading_retry_policy === "until_graded" ? "Solver failures get up to two retries; unresolved grades retry until a grade is obtained." : "At most two retries after the initial attempt for each failed part.";
+        appendText(card, "p", `Question retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading. ${retryPolicy}`, "field-hint");
         const history = node("details", undefined, "batch-attempts"); appendText(history, "summary", "Attempt history");
         ["solver", "grading"].forEach((phase) => {
           retries[phase].forEach((retry) => appendText(history, "p", `${phase === "solver" ? "Solver" : "Grading"} ${retry.question_id}: ${retry.retries} ${retry.retries === 1 ? "retry" : "retries"} (${retry.attempts} attempts)`, "field-hint"));
@@ -262,7 +263,9 @@
       referencePolicy.textContent = `Requested references: matching solution PDF pages for each problem, sent only to the grader. Full reference coverage recorded for ${ready} / ${batch.items?.length || 0} runs; other references are pending, incomplete or unavailable. Each assessment grades its run's saved solver answers. Any earlier grades are archived separately and excluded from the current scores.`;
     } else referencePolicy.textContent = "Reference policy: available grading materials. Official solution coverage is shown per run; answers without official references receive provisional automatic judgement.";
     $("batch-retry-policy").textContent = (batch.items || []).some((item) => item.solver_attempt_counts || item.grading_attempt_counts)
-      ? "Failed solver questions and grading answers get up to two retries after the initial attempt. Valid incorrect answers are kept. Scores use the latest saved attempt; prior attempts stay in history."
+      ? (batch.grading_retry_policy === "until_graded"
+        ? "Failed solver questions get up to two retries. Failed, unfinished or unassessable grading answers retry without an attempt cap until a grade is obtained. Valid incorrect answers are kept. Retries share the request limit and preserve prior attempts. Missing solver answers or unknown point allocations can still leave the exam score incomplete."
+        : "Failed solver questions and grading answers get up to two retries after the initial attempt. Valid incorrect answers are kept. Scores use the latest saved attempt; prior attempts stay in history.")
       : "No automatic retry metadata was saved for this experiment.";
     const summary = batch.summary || {}, progress = $("batch-progress"); progress.replaceChildren();
     [[summary.completed || 0, "complete"], [summary.active || 0, "active"], [summary.pending || 0, "queued"], [summary.partial || 0, "incomplete"], [(summary.failed || 0) + (summary.interrupted || 0), "failed / interrupted"]].forEach(([count, text]) => appendText(progress, "span", `${count} ${text}`));

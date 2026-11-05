@@ -147,9 +147,20 @@ grading pass; missing references fail explicitly. Omitting the policy keeps the
 existing available-materials behavior. Solver summaries record the execution mode,
 grouping policy and formatter model so the pipeline can be checked without opening
 exam answers.
-Batch experiments retry a failed solver question or failed grading answer at
-most **twice after its initial attempt**. A valid answer judged incorrect is not
-retried. Successful independent answers are preserved. Numbered-question retries
+Batch experiments retry a failed solver question at most **twice after its initial
+attempt**. New comparisons retry failed, unfinished or unassessable grades
+**until a substantive grade is obtained**, without a grading-attempt cap.
+An uncertain vote split therefore triggers another three-vote pass. Valid grades,
+including incorrect answers and substantive grades flagged for review, are kept.
+Retries retain frozen answers and references, preserve attempt history, share the
+request limiter and pause briefly between repeated attempts. New solving and
+initial grading take priority so unresolved retries do not block the rest of a batch.
+Existing comparisons keep their saved policy until explicitly enabled through
+`POST /api/exam-batches-grading-retries` with `{"batch_id": "..."}`. Repeating
+that action does not reset attempts or launch duplicate work. Missing solver
+answers or incomplete point allocations can still leave an exam score incomplete;
+grading retries do not fabricate either. Successful independent answers are
+preserved. Numbered-question retries
 replace every lettered answer in that question and refresh dependent questions.
 Historical whole-problem and individual-subquestion retries keep their saved grouping. The latest saved attempt is
 reported, with retry counts and links to earlier solver runs retained in history.

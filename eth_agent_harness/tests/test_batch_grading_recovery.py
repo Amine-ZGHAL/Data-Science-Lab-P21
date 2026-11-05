@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from eth_harness.exam_batches import BatchManager
 from eth_harness.storage import HarnessError
@@ -19,7 +20,8 @@ class GradingRecoveryTests(unittest.TestCase):
         self.manager = BatchManager(self.app, autostart=False)
         self.addCleanup(self.manager.close)
         self.batch = self.manager.create({"name": "Invented recovery", "exam_ids": [EXAM_A],
-                                         "models": ["invented-solver"], "grader_model": "invented-grader"})
+                                         "models": ["invented-solver"], "grader_model": "invented-grader",
+                                         "grading_retry_policy": "bounded"})
         self.manager.tick()
         self.run = self.app.finish_solver("1")
         self.manager.tick()
@@ -70,6 +72,117 @@ class GradingRecoveryTests(unittest.TestCase):
         self.app.assessment_store.assessments[child["id"]] = child
         job.update(status="done", assessment_id=child["id"])
         return child
+
+    def prepare_exhausted_grading(self):
+        self.parent["status"] = "partial"
+        self.app.jobs["2"].update(status="done", assessment_id=self.parent["id"])
+        stored = self.manager._records[self.batch["id"]]["items"][0]
+        stored["grading_attempt_counts"]["old_failed"] = 2
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "partial")
+        self.assertEqual(self.item()["grading_attempt_counts"]["old_failed"], 3)
+
+    def launch_due_retry(self):
+        ready = self.item()["retry_not_before"]
+        with patch("eth_harness.exam_batches._now", return_value=ready):
+            self.manager.tick()
+
+    def test_continuous_grading_requeues_exhausted_and_missing_cases_fairly(self):
+        self.prepare_exhausted_grading()
+        original = deepcopy(self.parent)
+        before = deepcopy(self.item())
+        enabled = self.manager.enable_continuous_grading(self.batch["id"])
+        self.assertEqual(enabled["grading_retry_policy"], "until_graded")
+        self.assertEqual(self.item()["grading_attempt_counts"], before["grading_attempt_counts"])
+        self.assertEqual(self.item()["attempts"], before["attempts"])
+        self.assertEqual(self.item()["retry_question_id"], "missing_a")
+        self.assertEqual(self.manager.enable_continuous_grading(self.batch["id"]), enabled)
+        self.manager.tick()  # Delayed retries cannot spin against instant failures.
+        self.assertEqual(len(self.app.calls), 2)
+        targets = []
+        for _ in range(10):
+            targets.append(self.item()["retry_question_id"])
+            self.launch_due_retry()
+            child = self.finish_retry("failed")
+            self.manager.tick()
+            self.assertEqual(child["cases"], original["cases"])
+            self.assertEqual(child["results"][0], original["results"][0])
+        self.assertEqual(targets[:6], ["missing_a", "missing_b"] * 3)
+        self.assertEqual(targets[6:9], ["old_failed", "missing_a", "missing_b"])
+        self.assertGreater(self.item()["grading_attempt_counts"]["old_failed"], 3)
+        self.assertEqual(self.item()["status"], "queued_grading")
+        self.assertEqual(self.parent, original)
+        self.assertEqual(sum(kind == "solver" for kind, _ in self.app.calls), 1)
+        self.assertNotIn(SECRET, json.dumps(self.manager.get(self.batch["id"])))
+
+    def test_continuous_grading_survives_restart_and_finishes_without_resampling_successes(self):
+        self.prepare_exhausted_grading()
+        self.manager.enable_continuous_grading(self.batch["id"])
+        self.launch_due_retry()
+        self.finish_retry()
+        self.manager.tick()
+        before = deepcopy(self.item())
+        self.restart()
+        self.assertEqual(self.manager.get(self.batch["id"])["grading_retry_policy"], "until_graded")
+        self.assertEqual(self.item()["retry_not_before"], before["retry_not_before"])
+        self.assertEqual(self.item()["grading_attempt_counts"], before["grading_attempt_counts"])
+        self.launch_due_retry()
+        self.finish_retry()
+        self.manager.tick()
+        self.launch_due_retry()
+        self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "complete")
+        self.assertEqual(self.item()["grading_attempt_counts"],
+                         {"done": 1, "old_failed": 4, "missing_a": 1, "missing_b": 1})
+        self.assertIsNone(self.item()["retry_not_before"])
+        count = len(self.app.calls)
+        self.manager.enable_continuous_grading(self.batch["id"])
+        self.manager.tick()
+        self.assertEqual(len(self.app.calls), count)
+
+    def test_enabling_continuous_grading_does_not_interrupt_active_pass(self):
+        before = deepcopy(self.item())
+        self.manager.enable_continuous_grading(self.batch["id"])
+        self.assertEqual(self.item(), before)
+        self.manager.tick()
+        self.assertEqual(len(self.app.calls), 2)
+        self.app.jobs["2"].update(status="done", assessment_id=self.parent["id"])
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "queued_grading")
+        self.assertEqual(self.item()["grading_attempt_counts"],
+                         {"done": 1, "old_failed": 1, "missing_a": 1, "missing_b": 1})
+
+    def test_continuous_grading_retries_unassessable_but_preserves_substantive_review_verdict(self):
+        self.prepare_exhausted_grading()
+        self.parent["results"] = [self.result(case["question_id"]) for case in self.parent["cases"]]
+        for result in self.parent["results"]:
+            result["verdict"] = "correct"
+        self.parent["results"][0].update(status="needs_review", verdict="partially_correct")
+        self.parent["results"][1].update(status="complete", verdict="unassessable")
+        self.parent["status"] = "complete"
+        self.parent["exam_score"].update(status="complete", percent=100)
+        self.manager.enable_continuous_grading(self.batch["id"])
+        self.assertEqual(self.item()["retry_question_id"], "old_failed")
+        self.launch_due_retry()
+        child = self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(child["results"][0], self.parent["results"][0])
+        self.assertEqual(self.item()["status"], "complete")
+
+    def test_legacy_campaign_load_preserves_bounded_grading_retry_policy(self):
+        self.prepare_exhausted_grading()
+        path = self.manager.area / (self.batch["id"] + ".json")
+        old = json.loads(path.read_text())
+        old.pop("grading_retry_policy")
+        for item in old["items"]:
+            item.pop("retry_not_before")
+        path.write_text(json.dumps(old))
+        self.restart()
+        self.assertEqual(self.manager.get(self.batch["id"])["grading_retry_policy"], "bounded")
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "partial")
+        self.assertEqual(len(self.app.calls), 2)
 
     def test_only_missing_answers_chain_and_keep_references_and_completed_grades(self):
         original = deepcopy(self.parent)

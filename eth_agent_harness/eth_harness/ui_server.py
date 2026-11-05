@@ -956,6 +956,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
                         raise HarnessError("Select a saved batch to resume its queued experiments.")
                     result = app.batch_manager.resume(payload["batch_id"])
+                elif self.path == "/api/exam-batches-grading-retries":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
+                        raise HarnessError("Select a saved batch to keep retrying unresolved grades.")
+                    result = app.batch_manager.enable_continuous_grading(payload["batch_id"])
                 elif self.path == "/api/exam-batches-solutions":
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
                         raise HarnessError("Select a saved batch to grade with its official solution PDFs.")

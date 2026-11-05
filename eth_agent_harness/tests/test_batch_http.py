@@ -17,6 +17,20 @@ class BatchHTTPTests(UIHTTPTests):
         self.manager.use_solution_pdfs.return_value = {"id": "batch_fixture", "reference_policy": "solution_pdf"}
         self.manager.retry_unfinished_grading.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.retry_failed_grading.return_value = {"id": "batch_fixture", "status": "running"}
+        self.manager.enable_continuous_grading.return_value = {"id": "batch_fixture", "grading_retry_policy": "until_graded"}
+
+    def test_continuous_grading_requires_local_authentication_and_exact_batch_selection(self):
+        path, payload = "/api/exam-batches-grading-retries", {"batch_id": "batch_fixture"}
+        for authenticated, headers, data in (
+            (False, {}, payload), (True, {"Origin": "https://example.invalid"}, payload),
+            (True, {}, {}), (True, {}, {**payload, "reset_attempts": True}),
+        ):
+            self.assertEqual(self.request(path, "POST", data, authenticated=authenticated, headers=headers)[0], 400)
+        self.manager.enable_continuous_grading.assert_not_called()
+        status, _, body = self.request(path, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["grading_retry_policy"], "until_graded")
+        self.manager.enable_continuous_grading.assert_called_once_with("batch_fixture")
 
     def test_batch_page_and_assets_are_explicitly_served(self):
         status, headers, body = self.request("/batch-results", authenticated=False)

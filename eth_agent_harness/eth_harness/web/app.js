@@ -1253,10 +1253,10 @@
         }
         body.append(card);
       });
-      if (assessment.status === "running" || (assessment.results || []).some((result) => result.status === "failed")) {
-        const retry = element("button", "secondary-button assessment-retry", assessment.status === "running" ? "Retry unfinished answers" : "Retry failed answers"); retry.type = "button"; retry.dataset.action = "retry";
+      if (assessment.status === "running" || (assessment.results || []).some((result) => result.status === "failed" || result.verdict === "unassessable")) {
+        const retry = element("button", "secondary-button assessment-retry", "Retry unresolved answers"); retry.type = "button"; retry.dataset.action = "retry";
         retry.addEventListener("click", () => retryAssessment(assessment.id)); body.append(retry);
-        body.append(element("p", "field-hint", "Available when this run is not being graded. Creates a new assessment with the same model and materials; completed results are reused and only failed or unfinished answers are requested again."));
+        body.append(element("p", "field-hint", "Available when this run is not being graded. Creates a new assessment with the same model and materials; resolved grades are reused and only failed, unfinished or unassessable answers are requested again."));
       }
       entry.append(body); target.append(entry);
     });

@@ -173,12 +173,25 @@ test("pending solution regrading shows old scores only in a separate archive", a
   const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
   await settle();
   assert.match(view.elements.get("batch-reference-policy").textContent, /Full reference coverage recorded for 0 \/ 1 runs/);
-  assert.match(view.elements.get("batch-reference-policy").textContent, /Saved solver answers are reused/);
+  assert.match(view.elements.get("batch-reference-policy").textContent, /Each assessment grades its run's saved solver answers/);
   assert.match(view.elements.get("batch-matrix").textContent, /Solution references pending/);
   assert.doesNotMatch(view.elements.get("batch-matrix").textContent, /90%/);
   assert.match(view.elements.get("batch-runs").textContent, /Earlier grading · 1 archived assessment/);
   assert.match(view.elements.get("batch-runs").textContent, /Available materials policy · 90%/);
   assert.match(view.elements.get("batch-runs").textContent, /excluded from the current comparison and means/);
+});
+
+test("continuous grading policy shows uncapped unresolved retries while preserving solver allowance", async () => {
+  const batch = fixture([{status: "queued_grading", run_id: "saved-run", retry_phase: "grading",
+    solver_attempt_counts: {q1: 1}, grading_attempt_counts: {q1: 8}}],
+    {status: "running", grading_retry_policy: "until_graded"});
+  const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(view.elements.get("batch-retry-policy").textContent, /without an attempt cap/);
+  assert.match(view.elements.get("batch-retry-policy").textContent, /Valid incorrect answers are kept/);
+  assert.match(view.elements.get("batch-retry-policy").textContent, /unknown point allocations/);
+  assert.match(view.elements.get("batch-runs").textContent, /Solver failures get up to two retries/);
+  assert.match(view.elements.get("batch-runs").textContent, /unresolved grades retry until a grade is obtained/);
 });
 
 test("official reference coverage is displayed per run and never inferred from policy alone", async () => {

@@ -195,7 +195,8 @@ class BatchTests(unittest.TestCase):
 
     def create(self, *, exams=(EXAM_A,), models=("invented-model",), **options):
         return self.manager.create({"name": "Invented comparison", "exam_ids": list(exams),
-                                    "models": list(models), "grader_model": "invented-grader", **options})
+                                    "models": list(models), "grader_model": "invented-grader",
+                                    "grading_retry_policy": "bounded", **options})
 
     def test_creation_defaults_to_available_materials(self):
         for options in ({}, {"reference_policy": "available_materials"}):
@@ -204,6 +205,41 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual("available_materials", batch["reference_policy"])
                 self.assertTrue(all(item["grading_reference_policy"] == "available_materials"
                                     for item in batch["items"]))
+
+    def test_new_campaign_defaults_to_continuous_grading_retries(self):
+        batch = self.manager.create({"name": "New comparison", "exam_ids": [EXAM_A],
+                                     "models": ["solver"], "grader_model": "grader"})
+        self.assertEqual(batch["grading_retry_policy"], "until_graded")
+        self.assertIsNone(batch["items"][0]["retry_not_before"])
+        for value in (None, True, [], "unlimited", ""):
+            with self.subTest(value=value), self.assertRaises(HarnessError):
+                self.create(grading_retry_policy=value)
+
+    def test_continuous_grading_retries_do_not_starve_new_solver_work(self):
+        batch = self.create(models=("m1", "m2"), grading_retry_policy="until_graded")
+        self.app.external = 3
+        self.manager.tick()
+        self.app.finish_solver("1")
+        self.manager.tick()
+        assessment = self.app.finish_grader("2")
+        self.grading_results(assessment, {"A": "failed"})
+        self.manager.tick()
+        current = self.manager.get(batch["id"])
+        self.assertEqual("queued_grading", current["items"][0]["status"])
+        self.assertEqual("solving", current["items"][1]["status"])
+        self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "m2"}), self.app.calls[-1])
+
+    def test_continuous_grading_never_removes_solver_attempt_limit(self):
+        batch = self.create(grading_retry_policy="until_graded")
+        self.manager.tick()
+        for number in (1, 2, 3):
+            run = self.app.finish_solver(str(number))
+            self.solver_parts(run, {"A": "failed"})
+            self.manager.tick()
+        item = self.manager.get(batch["id"])["items"][0]
+        self.assertEqual({"A": 3}, item["solver_attempt_counts"])
+        self.assertEqual("failed", item["status"])
+        self.assertEqual(len(self.app.calls), 3)
 
     def test_creation_with_official_solutions_grades_first_assessment_with_references(self):
         batch = self.create(reference_policy="solution_pdf")
