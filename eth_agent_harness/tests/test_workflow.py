@@ -25,6 +25,21 @@ class ClientConfigurationTests(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
+    def test_all_factory_roles_share_the_same_lazy_request_schedule(self):
+        from eth_harness.request_limiter import RateLimitedClient
+        roles = ("solver", "grader", "formatter", "extractor", "structuring")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("eth_harness.__main__.load_env", return_value=self.config):
+                clients = [make_client(root, role, model="invented-" + role) for role in roles]
+            self.assertFalse((root / "private").exists())
+            for role, client in zip(roles, clients):
+                with self.subTest(role=role):
+                    self.assertIsInstance(client, RateLimitedClient)
+                    self.assertEqual(client._limiter._shared.path,
+                                     root.resolve() / "private" / "api-request-schedule.sqlite3")
+                    self.assertEqual(client._limiter._spacing, 6.5)
+
     def test_existing_configuration_has_no_local_socket_timeouts(self):
         with patch("eth_harness.__main__.load_env", return_value=self.config):
             client = make_client(Path("/synthetic-config-root"), "solver")

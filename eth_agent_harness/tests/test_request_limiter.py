@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
 
+from eth_harness.client import ClientError
 from eth_harness.request_limiter import RateLimitedClient, RequestLimiter
 
 
@@ -59,7 +60,7 @@ def auto_advance_limiter():
                 condition.notify_all()
 
     clock = Clock()
-    return RequestLimiter(clock=clock, wait=clock.wait)
+    return RequestLimiter(clock=clock, wait=clock.wait, spacing_seconds=0)
 
 
 class SyntheticClient:
@@ -93,13 +94,15 @@ class StreamingClient(SyntheticClient):
 class RequestLimiterTests(unittest.TestCase):
     def test_default_budget_and_expiry_at_rolling_boundary(self):
         clock = VirtualClock(auto_advance=True)
-        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait, spacing_seconds=0)
         for _ in range(10):
             limiter.acquire()
         self.assertEqual(clock(), 0)
         self.assertEqual(limiter.snapshot(), {
             "requests_per_minute": 10, "window_seconds": 60.0,
             "requests_in_window": 10, "waiting": 0, "retry_after_seconds": 60.0,
+            "spacing_seconds": 0.0, "cooldown_seconds": 0.0,
+            "provider_rate_limits": 0, "shared_across_processes": False,
         })
         clock.advance(20)
         self.assertEqual(limiter.snapshot()["retry_after_seconds"], 40)
@@ -109,7 +112,7 @@ class RequestLimiterTests(unittest.TestCase):
 
     def test_rolling_window_keeps_later_requests_when_earliest_expires(self):
         clock = VirtualClock(auto_advance=True)
-        limiter = RequestLimiter(2, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(2, clock=clock, wait=clock.wait, spacing_seconds=0)
         limiter.acquire()
         clock.advance(10)
         limiter.acquire()
@@ -121,7 +124,7 @@ class RequestLimiterTests(unittest.TestCase):
 
     def test_global_budget_does_not_reset_between_models_or_request_types(self):
         clock = VirtualClock(auto_advance=True)
-        limiter = RequestLimiter(2, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(2, clock=clock, wait=clock.wait, spacing_seconds=0)
         left_source = SyntheticClient("synthetic-left", clock=clock)
         right_source = StreamingClient("synthetic-right", clock=clock)
         left, right = RateLimitedClient(left_source, limiter), RateLimitedClient(right_source, limiter)
@@ -133,7 +136,7 @@ class RequestLimiterTests(unittest.TestCase):
 
     def test_concurrent_request_starts_share_ten_slots_without_active_call_cap(self):
         clock = VirtualClock()
-        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait, spacing_seconds=0)
         started = []
         monitor = threading.Condition()
         release = threading.Event()
@@ -176,7 +179,7 @@ class RequestLimiterTests(unittest.TestCase):
 
     def test_waiting_threads_are_admitted_fifo(self):
         clock = VirtualClock()
-        limiter = RequestLimiter(1, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(1, clock=clock, wait=clock.wait, spacing_seconds=0)
         limiter.acquire()
         admitted = []
         events = [threading.Event() for _ in range(4)]
@@ -214,7 +217,7 @@ class RequestLimiterTests(unittest.TestCase):
 
     def test_wait_notification_runs_once_outside_lock_and_cannot_cancel_request(self):
         clock = VirtualClock(auto_advance=True)
-        limiter = RequestLimiter(1, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(1, clock=clock, wait=clock.wait, spacing_seconds=0)
         limiter.acquire()
         callbacks = []
         snapshot_finished = threading.Event()
@@ -242,7 +245,7 @@ class RequestLimiterTests(unittest.TestCase):
         def interrupted_wait(condition, timeout):
             raise InterruptedError("Synthetic cancellation")
 
-        limiter = RequestLimiter(1, clock=clock, wait=interrupted_wait)
+        limiter = RequestLimiter(1, clock=clock, wait=interrupted_wait, spacing_seconds=0)
         limiter.acquire()
         with self.assertRaises(InterruptedError):
             limiter.acquire()
@@ -253,9 +256,100 @@ class RequestLimiterTests(unittest.TestCase):
 
 
 class RateLimitedClientTests(unittest.TestCase):
+    def test_defaults_smooth_all_request_types_without_bursts(self):
+        clock = VirtualClock(auto_advance=True)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+        source = StreamingClient(clock=clock)
+        client = RateLimitedClient(source, limiter)
+        client.complete([])
+        client.list_models()
+        client.complete_json([], validate=lambda value: None)
+        self.assertEqual([call[1] for call in source.calls], [0, 6.5, 13])
+        for _ in range(40):
+            client.complete([])
+        starts = [call[1] for call in source.calls]
+        for end in starts:
+            self.assertLessEqual(sum(end - 60 < start <= end for start in starts), 10)
+
+    def test_429_waits_and_retries_same_call_with_shared_cooldown(self):
+        clock = VirtualClock(auto_advance=True)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+
+        class RejectedOnce(SyntheticClient):
+            def complete(self, messages, max_tokens=None):
+                result = super().complete(messages, max_tokens)
+                if len(self.calls) == 1:
+                    raise ClientError("Rate limited", http_status=429, retry_after_seconds=95)
+                return result
+
+        source = RejectedOnce(clock=clock)
+        client = RateLimitedClient(source, limiter)
+        self.assertEqual(client.complete([], max_tokens=None), "synthetic-completion")
+        self.assertEqual([call[1] for call in source.calls], [0, 95])
+        other = SyntheticClient(clock=clock)
+        RateLimitedClient(other, limiter).list_models()
+        self.assertEqual(other.calls[0][1], 101.5)
+        self.assertEqual(limiter.snapshot()["provider_rate_limits"], 1)
+
+    def test_streaming_429_fallback_backoff_and_no_retry_for_other_failures(self):
+        clock = VirtualClock(auto_advance=True)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+
+        class Rejections(StreamingClient):
+            def complete_json(self, *args, **kwargs):
+                self.calls.append(clock())
+                if len(self.calls) <= 3:
+                    raise ClientError("Rate limited", http_status=429)
+                raise ClientError("Server failure", http_status=502)
+
+        source = Rejections()
+        with self.assertRaises(ClientError) as error:
+            RateLimitedClient(source, limiter).complete_json([], validate=lambda value: None)
+        self.assertEqual(error.exception.http_status, 502)
+        self.assertEqual(source.calls, [0, 60, 180, 420])
+
+    def test_shared_cooldown_blocks_other_workers_and_survives_older_success(self):
+        clock = VirtualClock(auto_advance=True)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+        started = limiter.acquire()
+        clock.advance(1)
+        limiter.rate_limited(90)
+        limiter.succeeded(started)
+        self.assertEqual(limiter.snapshot()["cooldown_seconds"], 90)
+        self.assertEqual(limiter.acquire(), 91)
+        limiter.rate_limited()
+        self.assertEqual(limiter.snapshot()["cooldown_seconds"], 120)
+
+    def test_factory_and_ui_wrappers_do_not_double_charge(self):
+        clock = VirtualClock(auto_advance=True)
+        factory_gate = RequestLimiter(clock=clock, wait=clock.wait)
+        ui_gate = RequestLimiter(clock=clock, wait=clock.wait)
+        client = RateLimitedClient(RateLimitedClient(SyntheticClient(), factory_gate), ui_gate)
+        client.complete([])
+        self.assertEqual(ui_gate.snapshot()["requests_in_window"], 1)
+        self.assertEqual(factory_gate.snapshot()["requests_in_window"], 0)
+
+    def test_independent_process_gates_share_pacing_and_cooldown(self):
+        import tempfile
+        from pathlib import Path
+        from eth_harness.shared_request_schedule import SharedRequestSchedule
+        clock = VirtualClock(auto_advance=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "schedule.sqlite3"
+            first = RequestLimiter(clock=clock, wait=clock.wait,
+                                   shared_schedule=SharedRequestSchedule(path, clock=clock))
+            second = RequestLimiter(clock=clock, wait=clock.wait,
+                                    shared_schedule=SharedRequestSchedule(path, clock=clock))
+            self.assertEqual(first.acquire(), 0)
+            self.assertEqual(second.acquire(), 6.5)
+            first.rate_limited(100)
+            self.assertEqual(second.snapshot()["cooldown_seconds"], 100)
+            self.assertEqual(second.acquire(), 106.5)
+            self.assertTrue(second.snapshot()["shared_across_processes"])
+
     def test_failed_call_consumes_its_slot_without_retry(self):
         clock = VirtualClock(auto_advance=True)
-        limiter = RequestLimiter(1, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(1, clock=clock, wait=clock.wait, spacing_seconds=0)
         source = SyntheticClient(clock=clock, error=True)
         client = RateLimitedClient(source, limiter)
         for _ in range(2):
@@ -282,7 +376,7 @@ class RateLimitedClientTests(unittest.TestCase):
 
     def test_start_callback_runs_after_admission_before_api_and_errors_are_isolated(self):
         clock = VirtualClock(auto_advance=True)
-        limiter = RequestLimiter(1, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(1, clock=clock, wait=clock.wait, spacing_seconds=0)
         source = SyntheticClient(clock=clock)
         notifications = []
 

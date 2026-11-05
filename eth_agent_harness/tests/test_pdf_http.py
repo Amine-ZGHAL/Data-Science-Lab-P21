@@ -23,6 +23,7 @@ from eth_harness.ui_server import make_server
 from test_pdf_pages import invented_pdf
 from test_pdf_runs import LabelledClient
 from test_question_solver import FakeClient, completed
+from test_request_limiter import auto_advance_limiter
 
 
 def answers(problem, parts):
@@ -64,6 +65,7 @@ class PdfHTTPTests(unittest.TestCase):
     def new_server(self, *, configured=False):
         server = make_server(self.root, port=0, exam_output=self.base / "absent-extractor",
                              pdf_folder=self.folder if configured else None)
+        server.app._request_limiter = auto_advance_limiter()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
         thread.start()
         def close():

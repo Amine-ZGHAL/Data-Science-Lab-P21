@@ -243,6 +243,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
             answer["answer"] = "Invented fresh answer from the second model."
         second_solver.content = json.dumps(second_answers)
         reopened = UIApp(self.root, exam_output=self.output)
+        reopened._request_limiter = auto_advance_limiter()
         with patch("eth_harness.__main__.make_client", return_value=second_solver) as make:
             second_job = self.finish(reopened, reopened.start_exam_run(
                 self.exam_payload(model=second_solver.model)))
@@ -276,6 +277,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         solver, structurer = RecordingExamClient(), RecordingExamClient()
         solver.model = "invented-numbered-group-model"
         reopened = UIApp(self.root, exam_output=self.output)
+        reopened._request_limiter = auto_advance_limiter()
         with patch("eth_harness.__main__.make_client", side_effect=exam_clients(solver, structurer)) as make:
             job = self.finish(reopened, reopened.start_exam_run(
                 self.exam_payload(model=solver.model, budget=None)))

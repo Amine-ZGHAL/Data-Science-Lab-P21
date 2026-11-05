@@ -25,6 +25,7 @@ from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
 from .grading_preparation import prepare_marking
 from .request_limiter import RateLimitedClient, RequestLimiter
+from .shared_request_schedule import SharedRequestSchedule
 from .grading_adapters import apply_test_answers, build_cases
 from .grading_contracts import validate_materials
 from .grading_pipeline import GradingPipeline, MAJORITY_PROMPT_VERSION, MajorityGradingPipeline
@@ -94,7 +95,8 @@ class UIApp:
         self._jobs: dict[str, dict] = {}
         self._active: dict[str, None] = {}
         self._deleted_runs: set[str] = set()
-        self._request_limiter = RequestLimiter()
+        self._request_limiter = RequestLimiter(shared_schedule=None if demo_only else
+            SharedRequestSchedule(self.private / "api-request-schedule.sqlite3"))
         self.pdf_library = PdfLibrary(None if demo_only else pdf_folder)
         if demo_only:
             # A separate invented catalog: never discover real extractor outputs.
@@ -124,8 +126,14 @@ class UIApp:
             self._jobs[job_id]["stage"] = stage
 
     def _limited_client(self, client, job_id=None):
-        on_wait = (lambda: self._stage(job_id, "Waiting for a shared API slot "
-                                      f"({self._request_limiter.snapshot()['requests_per_minute']} requests/minute)")) if job_id else None
+        def waiting():
+            limits = self._request_limiter.snapshot()
+            if limits["cooldown_seconds"] > 0:
+                message = "Swiss AI requested a cooldown; queued for automatic retry"
+            else:
+                message = "Queued for the next API slot (normal pacing, not an API error)"
+            self._stage(job_id, message)
+        on_wait = waiting if job_id else None
         on_start = (lambda: self._stage(job_id, "Waiting for model response")) if job_id else None
         return RateLimitedClient(client, self._request_limiter, on_wait=on_wait, on_start=on_start)
 

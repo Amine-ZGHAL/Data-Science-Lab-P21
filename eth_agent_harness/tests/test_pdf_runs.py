@@ -20,6 +20,7 @@ from eth_harness.structured_exams import prepare_grading
 from eth_harness.ui_server import UIApp
 from test_pdf_pages import invented_pdf
 from test_question_solver import FakeClient, completed
+from test_request_limiter import auto_advance_limiter
 from test_multimodal_grading import StreamingClient, image_urls, text_content, verdict
 
 
@@ -265,6 +266,7 @@ class PdfUIWorkflowTests(PdfFixtures, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.app = UIApp(self.root, exam_output=self.base / "unused-extractor")
+        self.app._request_limiter = auto_advance_limiter()
 
     def await_job(self, identifier):
         for _ in range(200):

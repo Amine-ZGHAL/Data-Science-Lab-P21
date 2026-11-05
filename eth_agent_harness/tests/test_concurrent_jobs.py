@@ -16,6 +16,7 @@ from eth_harness.ui_server import UIApp
 from test_pdf_pages import invented_pdf
 from test_pdf_runs import PdfFixtures, response
 from test_question_solver import completed
+from test_request_limiter import auto_advance_limiter
 
 
 class HeldWorker:
@@ -39,6 +40,7 @@ class HeldWorker:
 class JobsFixture:
     def setup_jobs(self):
         self.app = UIApp(self.root, exam_output=self.root / "unused-extractor")
+        self.app._request_limiter = auto_advance_limiter()
         self.started_jobs = []
         self.workers = []
         for target in ("eth_harness.__main__.load_env", "eth_harness.storage.load_env",

@@ -66,6 +66,7 @@ class ClientDiagnosticTests(unittest.TestCase):
         self.assertIsInstance(error, ValueError)
         self.assertEqual(str(error), "existing safe message")
         self.assert_diagnostic(error, "unknown")
+        self.assertIsNone(error.retry_after_seconds)
         for bad_code, bad_status, bad_finish in (
             (CANARY, 600, CANARY), ([], True, []), (None, "429", None),
         ):
@@ -84,7 +85,58 @@ class ClientDiagnosticTests(unittest.TestCase):
                     self.complete()
                 self.assert_diagnostic(caught.exception, expected, status=status)
                 self.response.read.assert_not_called()
-                self.response.getheader.assert_not_called()
+                if status == 429:
+                    self.response.getheader.assert_called_once_with("Retry-After")
+                else:
+                    self.response.getheader.assert_not_called()
+                self.assert_one_request()
+
+    def test_retry_after_metadata_accepts_only_finite_nonnegative_numbers(self):
+        for value, expected in ((0, 0.0), (12, 12.0), (3.5, 3.5),
+                                (None, None), (True, None), (-1, None),
+                                (float("inf"), None), (float("nan"), None),
+                                (10 ** 1000, None), (CANARY, None), ([], None)):
+            with self.subTest(value_type=type(value).__name__, expected=expected):
+                error = ClientError("safe message", code="rate_limit", http_status=429,
+                                    retry_after_seconds=value)
+                self.assertEqual(error.retry_after_seconds, expected)
+                self.assert_diagnostic(error, "rate_limit", status=429)
+
+    def test_rate_limit_preserves_delay_for_stream_and_nonstream_without_retry(self):
+        for stream in (False, True):
+            for header, expected in (("90", 90.0), (" 3.5 ", 3.5), ("0", 0.0),
+                                     ("Thu, 05 Nov 2026 12:02:00 GMT", 120.0),
+                                     ("Thu, 05 Nov 2026 11:00:00 GMT", 0.0)):
+                with self.subTest(stream=stream, header=header):
+                    self.factory.reset_mock()
+                    self.response.status = 429
+                    self.headers["Retry-After"] = header
+                    self.response.read.return_value = CANARY.encode()
+                    # This timestamp is exactly 2026-11-05 12:00:00 UTC.
+                    with patch("eth_harness.client.time.time", return_value=1793880000), \
+                         self.assertRaises(ClientError) as caught:
+                        self.stream(event(CANARY)) if stream else self.complete()
+                    self.assertEqual(caught.exception.retry_after_seconds, expected)
+                    self.assert_diagnostic(caught.exception, "rate_limit", status=429)
+                    if "GMT" in header:
+                        self.assertNotIn(header, repr(vars(caught.exception)))
+                    self.response.read.assert_not_called()
+                    self.response.readline.assert_not_called()
+                    self.assert_one_request()
+
+    def test_invalid_retry_after_is_discarded_without_losing_rate_limit_error(self):
+        for header in (None, "", "-1", "nan", "inf", "1e999", CANARY,
+                       "30\r\n" + CANARY, "１２", [], 30,
+                       "Thu, 05 Nov 2026 12:02:00"):
+            with self.subTest(header_type=type(header).__name__):
+                self.factory.reset_mock()
+                self.response.status = 429
+                self.headers["Retry-After"] = header
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertIsNone(caught.exception.retry_after_seconds)
+                self.assert_diagnostic(caught.exception, "rate_limit", status=429)
+                self.response.read.assert_not_called()
                 self.assert_one_request()
 
     def test_socket_timeout_preserves_category_without_raw_exception_text(self):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 import http.client
 import json
 import math
@@ -18,6 +19,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -33,7 +35,8 @@ class ClientError(ValueError):
     """A safe-to-display error that never includes request or response bodies."""
 
     def __init__(self, message: str = "", *, code: str | None = None,
-                 http_status: int | None = None, finish_reason: str | None = None) -> None:
+                 http_status: int | None = None, finish_reason: str | None = None,
+                 retry_after_seconds: float | None = None) -> None:
         # Persist only bounded, typed diagnostics. Callers must never classify
         # arbitrary exception text or retain provider bodies as diagnostics.
         codes = {
@@ -47,6 +50,9 @@ class ClientError(ValueError):
         self.finish_reason = finish_reason if isinstance(finish_reason, str) and finish_reason in (
             "stop", "length", "content_filter"
         ) else None
+        self.retry_after_seconds = (float(retry_after_seconds)
+                                    if _finite_number(retry_after_seconds) and retry_after_seconds >= 0
+                                    else None)
         super().__init__(message)
 
 
@@ -121,6 +127,26 @@ def _finite_number(value: object) -> bool:
         return type(value) in (int, float) and math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _retry_after_seconds(value: object) -> float | None:
+    """Keep only a safe delay from Retry-After, never the provider's raw header."""
+    if not isinstance(value, str) or not value.isascii() or any(ord(c) < 32 for c in value):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            deadline = parsedate_to_datetime(value)
+            if deadline.tzinfo is None:
+                return None
+            delay = max(0.0, deadline.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return delay if _finite_number(delay) and delay >= 0 else None
 
 
 def _reject_constant(_: str) -> None:
@@ -311,7 +337,13 @@ class SwissClient:
             if not 200 <= response.status < 300:
                 if 300 <= response.status < 400:
                     raise ClientError("API redirect refused; no retry was attempted.", code="http_error", http_status=response.status)
-                raise ClientError(f"API request failed (HTTP {response.status}); no retry was attempted.", code="rate_limit" if response.status == 429 else "http_error", http_status=response.status)
+                raise ClientError(
+                    f"API request failed (HTTP {response.status}); no retry was attempted.",
+                    code="rate_limit" if response.status == 429 else "http_error",
+                    http_status=response.status,
+                    retry_after_seconds=(_retry_after_seconds(response.getheader("Retry-After"))
+                                         if response.status == 429 else None),
+                )
             declared_length = response.getheader("Content-Length")
             if declared_length is not None:
                 if (not isinstance(declared_length, str) or not declared_length.isascii()

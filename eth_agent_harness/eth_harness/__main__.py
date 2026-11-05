@@ -11,6 +11,8 @@ from .answer_formatter import DEFAULT_FORMATTER_MODEL
 from .client import BASE_URL, ClientError, Completion, SwissClient
 from .experiment import evaluate_run, run_experiment
 from .solver import HARNESS_PLACEHOLDER_MESSAGE
+from .request_limiter import RateLimitedClient, RequestLimiter
+from .shared_request_schedule import SharedRequestSchedule
 from .storage import HarnessError, confined, load_answers, load_env, load_questions, local_area, valid_id
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,9 +28,12 @@ def make_client(root: Path, role: str, model: str | None = None, temperature=0.0
     if not key or "REPLACE" in key or not chosen or "REPLACE" in chosen:
         raise HarnessError(f"Set the API key and {model_setting} locally in .env, or select a model explicitly; never paste keys into chat.")
     # Keep the legacy env key readable without imposing its old timeout on live runs.
-    return SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen,
-                       temperature=temperature, timeout=None, connect_timeout=None,
-                       reasoning_effort=reasoning_effort)
+    client = SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen,
+                         temperature=temperature, timeout=None, connect_timeout=None,
+                         reasoning_effort=reasoning_effort)
+    # CLI, extractor and additional UI processes share admission with this UI.
+    schedule = SharedRequestSchedule(root.resolve() / "private" / "api-request-schedule.sqlite3")
+    return RateLimitedClient(client, RequestLimiter(shared_schedule=schedule))
 
 
 def initialize(root: Path):

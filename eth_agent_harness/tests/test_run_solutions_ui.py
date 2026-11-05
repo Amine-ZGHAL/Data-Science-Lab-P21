@@ -15,6 +15,7 @@ from test_multimodal_grading import StreamingClient, image_snapshot, image_urls,
 from test_pdf_pages import invented_pdf
 from test_pdf_runs import response
 from test_question_solver import FakeClient, completed
+from test_request_limiter import auto_advance_limiter
 import test_ui as fixtures
 
 
@@ -28,6 +29,7 @@ class RunSolutionsFixtures(fixtures.UITestCase):
         invented_pdf(self.exam, count=3)
         invented_pdf(self.solution, count=4)
         self.app = UIApp(self.root, exam_output=self.root / "unused-extractor", pdf_folder=self.folder)
+        self.app._request_limiter = auto_advance_limiter()
         documents = {item["filename"]: item["id"] for item in self.app.pdf_library.catalog()}
         self.document_id = documents[self.solution.name]
         self.plan = {"document_id": documents[self.exam.name], "solution_document_id": None,

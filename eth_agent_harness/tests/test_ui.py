@@ -19,6 +19,7 @@ from eth_harness.client import Completion
 from eth_harness.experiment import run_experiment
 from eth_harness.storage import HarnessError, load_questions
 from eth_harness.ui_server import UIApp, make_server, serve
+from test_request_limiter import auto_advance_limiter
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -54,6 +55,7 @@ class UITestCase(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
         self.app = UIApp(self.root)
+        self.app._request_limiter = auto_advance_limiter()
         for target in ("eth_harness.__main__.load_env", "eth_harness.storage.load_env",
                        "eth_harness.client.http.client.HTTPSConnection"):
             guard = patch(target, side_effect=AssertionError("No credentials or provider access in UI tests"))
@@ -288,6 +290,7 @@ class UIHTTPTests(UITestCase):
         with patch("eth_harness.ui_server.LocalServer", MemoryServer):
             self.server = make_server(self.root, port=0, demo_only=True)
         self.app = self.server.app
+        self.app._request_limiter = auto_advance_limiter()
 
     def request(self, path, method="GET", payload=None, headers=None, authenticated=True, body=None):
         handler = self.server.handler.__new__(self.server.handler)

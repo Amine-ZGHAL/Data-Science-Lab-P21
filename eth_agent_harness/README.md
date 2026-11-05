@@ -127,10 +127,17 @@ recovers active jobs after a refresh. Background results do not replace a differ
 exam or an edited draft. Each PDF or raw Markdown job uses up to four solver requests at once.
 Each grading job assesses up to four answers at once, with three independent
 votes running concurrently per answer. Calls wait when the shared quota is full.
-All live solver, grader and model-list requests share **10 request starts per rolling
-minute** in this UI server. Extra requests wait for a slot; requests already running
-continue normally. This limiter is local to one server, so other apps or server
-instances using the same API key also consume the provider quota.
+All live solver, formatter, structuring, grader and model-list requests share
+**at most 10 request starts per rolling minute**, spaced **at least 6.5 seconds
+apart** to avoid bursts. The CLI, extractor and UI instances using this checkout
+share a timestamp-only schedule in ignored local storage, including across restarts.
+An HTTP 429 pauses new requests across those processes and retries the rejected
+request after the provider's `Retry-After` delay (or an increasing 60–300 second
+fallback, whichever is longer). These rejected requests do not consume a solver
+or grading retry attempt. Existing requests keep running; non-429 failures retain
+their usual handling. Normal queueing and provider cooldowns have distinct UI
+messages. Other applications using the key, provider token limits and provider
+concurrency limits can still cause rejections.
 
 Open **Batch results** in the sidebar to follow a saved exam/model comparison.
 The page updates while a batch runs, then retains an exam-by-model score table,

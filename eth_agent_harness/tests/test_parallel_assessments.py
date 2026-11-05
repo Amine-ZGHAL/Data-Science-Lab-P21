@@ -264,7 +264,7 @@ class ParallelAssessmentTests(unittest.TestCase):
                 condition.wait()
 
         clock = Clock()
-        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait, spacing_seconds=0)
 
         class Client:
             model = "invented-parallel-grader"

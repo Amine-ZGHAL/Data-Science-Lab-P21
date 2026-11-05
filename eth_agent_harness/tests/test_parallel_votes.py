@@ -193,7 +193,7 @@ class ParallelVotesTests(unittest.TestCase):
 
     def test_shared_request_gate_waits_before_entering_transport(self):
         clock = VirtualClock()
-        limiter = RequestLimiter(2, clock=clock, wait=clock.wait)
+        limiter = RequestLimiter(2, clock=clock, wait=clock.wait, spacing_seconds=0)
         limiter.acquire()  # A different solver has already used one shared slot.
         source = ControlledVotes(clock=clock)
         source.release_all()

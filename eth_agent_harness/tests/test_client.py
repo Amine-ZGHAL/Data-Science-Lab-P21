@@ -409,7 +409,7 @@ class SwissClientTests(unittest.TestCase):
         self.assertIn("No retry was attempted", str(error))
         self.assertEqual(set(vars(error)), {
             "finish_reason", "input_tokens", "output_tokens", "reasoning_present", "reasoning_tokens",
-            "code", "http_status",
+            "code", "http_status", "retry_after_seconds",
         })
         for representation in (str(error), repr(error), repr(vars(error)), repr(error.args)):
             self.assertNotIn("private synthetic reasoning", representation)
