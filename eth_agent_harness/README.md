@@ -149,6 +149,15 @@ reported, with retry counts and links to earlier solver runs retained in history
 Retries share the same request-rate limit and do not change the solver's input
 using grading feedback.
 
+After an interrupted grading job, an explicit request to the authenticated
+`/api/exam-batches-retry-unfinished` endpoint with `batch_id` and selected
+`item_ids` resumes only answers without a saved grade. Completed grades and frozen
+solution references are preserved, and the batch report follows the new attempts.
+Answers from the same assessment retry in sequence to preserve each completed
+retry; separate assessments can run concurrently. Existing attempt counts are
+retained, including the interrupted calls. Recovery does not rerun solvers or
+retry unrelated failed answers.
+
 Existing comparisons can be upgraded to official PDF solutions after solving.
 The app matches each exam's filename metadata to the exact
 `exams/Exam_<id>_sol.pdf` filename; ambiguous or missing matches need attention.

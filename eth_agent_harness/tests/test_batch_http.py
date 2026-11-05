@@ -15,6 +15,7 @@ class BatchHTTPTests(UIHTTPTests):
         self.manager.create.return_value = {"id": "batch_fixture"}
         self.manager.resume.return_value = {"id": "batch_fixture", "status": "queued"}
         self.manager.use_solution_pdfs.return_value = {"id": "batch_fixture", "reference_policy": "solution_pdf"}
+        self.manager.retry_unfinished_grading.return_value = {"id": "batch_fixture", "status": "running"}
 
     def test_batch_page_and_assets_are_explicitly_served(self):
         status, headers, body = self.request("/batch-results", authenticated=False)
@@ -57,3 +58,17 @@ class BatchHTTPTests(UIHTTPTests):
         self.assertEqual(self.request("/api/exam-batches-solutions", "POST", {**payload, "solution": "unrequested"})[0], 400)
         self.assertEqual(self.request("/api/exam-batches-solutions", "POST", payload)[0], 200)
         self.manager.use_solution_pdfs.assert_called_once_with("batch_fixture")
+
+    def test_unfinished_grade_recovery_requires_authentication_and_explicit_selection(self):
+        path = "/api/exam-batches-retry-unfinished"
+        payload = {"batch_id": "batch_fixture", "item_ids": ["selected_entry"]}
+        self.assertEqual(self.request(path, "POST", payload, authenticated=False)[0], 400)
+        self.assertEqual(self.request(path, "POST", payload,
+                                      headers={"Origin": "https://example.invalid"})[0], 400)
+        self.assertEqual(self.request(path, "POST", {"batch_id": "batch_fixture"})[0], 400)
+        self.assertEqual(self.request(path, "POST", {**payload, "reset_attempts": True})[0], 400)
+        self.manager.retry_unfinished_grading.assert_not_called()
+        status, _, body = self.request(path, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), self.manager.retry_unfinished_grading.return_value)
+        self.manager.retry_unfinished_grading.assert_called_once_with(payload)

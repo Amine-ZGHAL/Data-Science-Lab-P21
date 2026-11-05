@@ -36,7 +36,7 @@ ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run
                "solver", "grading", "score", "human_score", "error", "started_at", "finished_at",
                "_known_assessments", "_phase_started_at", "_retry_affected", "retry_phase", "retry_question_id",
                "attempts", "solver_attempt_counts", "grading_attempt_counts",
-               "grading_reference_policy", "grading_history"}
+               "grading_reference_policy", "grading_history", "_grading_recovery_targets"}
 REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
 GRADING_HISTORY_FIELDS = {"reference_policy", "assessment_id", "grading", "score", "human_score",
                           "attempts", "attempt_counts"}
@@ -192,6 +192,7 @@ class BatchManager:
                 if isinstance(item, dict):
                     item.setdefault("grading_reference_policy", "available_materials")
                     item.setdefault("grading_history", [])
+                    item.setdefault("_grading_recovery_targets", [])
 
     @staticmethod
     def _validate(record, identifier):
@@ -226,6 +227,10 @@ class BatchManager:
             if (item["grading_reference_policy"] not in REFERENCE_POLICIES
                     or not isinstance(item["grading_history"], list)):
                 raise HarnessError("Invalid campaign reference metadata.")
+            recovery = item["_grading_recovery_targets"]
+            if (not isinstance(recovery, list) or any(not _text(value) for value in recovery)
+                    or len(set(recovery)) != len(recovery)):
+                raise HarnessError("Invalid campaign grading recovery targets.")
             for old in item["grading_history"]:
                 if (not isinstance(old, dict) or set(old) != GRADING_HISTORY_FIELDS
                         or old["reference_policy"] not in REFERENCE_POLICIES):
@@ -300,6 +305,7 @@ class BatchManager:
             item.pop("_known_assessments")
             item.pop("_phase_started_at")
             item.pop("_retry_affected")
+            item.pop("_grading_recovery_targets")
         return result
 
     def create(self, payload):
@@ -337,7 +343,8 @@ class BatchManager:
                                         "_retry_affected": [], "retry_phase": None, "retry_question_id": None,
                                         "attempts": {"solver": [], "grading": []},
                                         "solver_attempt_counts": {}, "grading_attempt_counts": {},
-                                        "grading_reference_policy": "available_materials", "grading_history": []})
+                                        "grading_reference_policy": "available_materials", "grading_history": [],
+                                        "_grading_recovery_targets": []})
         with self._lock:
             self._save(record)
             self._records[record["id"]] = record
@@ -361,6 +368,77 @@ class BatchManager:
         self.start()
         self._wake.set()
         return result
+
+    def retry_unfinished_grading(self, payload):
+        """Explicitly recover only missing checkpoints after an interrupted grade.
+
+        Recovery is scoped once per item. Repeating the request cannot create a
+        second child, expand its targets or replenish any question's attempts.
+        The existing retry worker copies the frozen reference inputs and saved
+        grades; each subsequent child is adopted by this campaign as usual.
+        """
+        if (not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}
+                or not isinstance(payload["item_ids"], list) or not payload["item_ids"]
+                or any(not _text(value) for value in payload["item_ids"])
+                or len(set(payload["item_ids"])) != len(payload["item_ids"])):
+            raise HarnessError("Select a campaign and distinct interrupted grading entries.")
+        identifier = payload["batch_id"]
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            record = deepcopy(self._records[identifier])
+            by_id = {item["id"]: item for item in record["items"]}
+            if any(value not in by_id for value in payload["item_ids"]):
+                raise HarnessError("Select grading entries from this campaign.")
+            active = self.app.status().get("active_jobs", [])
+            changed = False
+            for value in payload["item_ids"]:
+                item = by_id[value]
+                if item["_grading_recovery_targets"]:
+                    continue  # Already accepted, including while a child is running.
+                if (item["status"] != "interrupted" or not item["run_id"]
+                        or not item["_phase_started_at"] or item["retry_phase"] == "solver"):
+                    raise HarnessError("Only interrupted grading entries can recover unfinished answers.")
+                if any(job.get("run_id") == item["run_id"] for job in active):
+                    raise HarnessError("Stop the active grading job before recovering its unfinished answers.")
+                assessment = self._assessment(record, item, {})
+                if assessment["status"] != "running":
+                    raise HarnessError("The interrupted grading checkpoint is already finished.")
+                present = {result["question_id"] for result in assessment.get("results", [])}
+                missing = [case["question_id"] for case in assessment["cases"]
+                           if case["question_id"] not in present]
+                if not missing:
+                    raise HarnessError("This grading checkpoint has no unfinished answers.")
+                # A targeted retry must never be mistaken for a fresh initial
+                # pass, whose saved results could otherwise be counted twice.
+                if item["retry_phase"] == "grading" and missing != [item["retry_question_id"]]:
+                    raise HarnessError("The interrupted grading targets cannot be identified unambiguously.")
+                if any(attempt["assessment_id"] == assessment["id"] for attempt in item["attempts"]["grading"]):
+                    raise HarnessError("This grading checkpoint has already been accounted for.")
+                self._record_grading_attempt(item, assessment)
+                # Pending model calls have no result/usage checkpoint. Count
+                # their interrupted pass conservatively without inventing
+                # usage or API-call totals for requests that never returned.
+                for question_id in missing:
+                    count = item["grading_attempt_counts"].get(question_id, 0) + 1
+                    if count >= MAX_QUESTION_ATTEMPTS:
+                        raise HarnessError("An unfinished answer has no grading retries remaining.")
+                    item["grading_attempt_counts"][question_id] = count
+                item["attempts"]["grading"][-1]["question_ids"].extend(missing)
+                item["assessment_id"] = assessment["id"]
+                item["_grading_recovery_targets"] = missing
+                score = assessment.get("exam_score")
+                item["score"] = {key: deepcopy(value) for key, value in score.items()
+                                 if key in SCORE_FIELDS} if score else None
+                item.update(job_id=None, error=None, finished_at=None)
+                self._queue_grading_retry(item, assessment)
+                changed = True
+            if changed:
+                self._save(record)
+                self._records[identifier] = record
+                self._wake.set()
+            return self._public(self._records[identifier])
 
     def use_solution_pdfs(self, identifier):
         """Regrade saved answers with matching official PDFs, preserving history.
@@ -389,7 +467,8 @@ class BatchManager:
                         "attempt_counts": deepcopy(item["grading_attempt_counts"]),
                     })
                 item.update(grading_reference_policy="solution_pdf", assessment_id=None, grading=None,
-                            score=None, human_score=None, grading_attempt_counts={}, _known_assessments=[])
+                            score=None, human_score=None, grading_attempt_counts={}, _known_assessments=[],
+                            _grading_recovery_targets=[])
                 item["attempts"]["grading"] = []
                 self._clear_retry(item)
                 if item["run_id"]:
@@ -504,9 +583,11 @@ class BatchManager:
 
     @staticmethod
     def _queue_grading_retry(item, assessment):
-        for result in assessment.get("results", []):
-            identifier = result.get("question_id")
-            if (identifier and result.get("status") == "failed"
+        results = {result.get("question_id"): result for result in assessment.get("results", [])}
+        targets = item.get("_grading_recovery_targets") or list(results)
+        for identifier in targets:
+            result = results.get(identifier)
+            if (identifier and (result is None or result.get("status") == "failed")
                     and item["grading_attempt_counts"].get(identifier, 0) < MAX_QUESTION_ATTEMPTS):
                 item.update(status="queued_grading", job_id=None, retry_phase="grading",
                             retry_question_id=identifier, _retry_affected=[identifier])
