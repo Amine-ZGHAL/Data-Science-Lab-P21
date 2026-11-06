@@ -242,6 +242,20 @@ class MarkdownSubquestionRunTests(unittest.TestCase):
         for result in (child["markdown_results"][1], child["markdown_results"][3]):
             self.assertEqual(result["dependency_context"][0]["answer"]["text"], "SOLVER_RESULT_md_1_q_1")
 
+    def test_retry_of_interrupted_plan_keeps_unattempted_independent_questions_incomplete(self):
+        self.solve(count=1, concurrency=1)
+        checkpoint = next(deepcopy(record) for record in self.store.snapshots
+                          if record.get("subquestion_plan") and record.get("markdown_results") == [])
+        self.store._write(checkpoint)
+        solver = Solver()
+        child = self.store.run(self.store.retry_run(checkpoint["id"], solver, question_id="md_1_q_1"))
+        self.assertEqual(child["status"], "truncated")
+        self.assertEqual({data(messages)["question_id"] for messages, _ in solver.calls},
+                         {"md_1_q_1", "md_1_q_2", "md_1_q_4"})
+        self.assertEqual(len(child["answers"]), 3)
+        self.assertIn("1 subquestion(s)", child["error"])
+        self.assertNotIn("md_1_q_3", {part["question_id"] for part in child["markdown_results"]})
+
     def test_second_model_reuses_both_preparations_without_client_or_origin_run(self):
         parent, _, _ = self.solve(count=1, diagrams=True)
         self.store._record_path(parent["id"]).unlink()

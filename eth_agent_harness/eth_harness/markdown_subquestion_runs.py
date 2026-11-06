@@ -430,7 +430,7 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
             announce()
     if any(identifier not in results for identifier in targets):
         raise HarnessError("The saved subquestion dependency plan could not be scheduled.")
-    incomplete = sum(result["status"] != "ok" for result in results.values())
+    incomplete = sum(results.get(question["id"], {}).get("status") != "ok" for question in questions)
     record.update(status="ok" if not incomplete else "truncated" if record["answers"] else "failed",
                   error=f"{incomplete} subquestion(s) failed or remain blocked. Independent answers were preserved." if incomplete else None,
                   latency_seconds=round(elapsed_before + time.monotonic() - started, 4))

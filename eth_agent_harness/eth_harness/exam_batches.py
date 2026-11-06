@@ -16,7 +16,7 @@ import re
 import threading
 import uuid
 
-from .exams import EXAM_ID, _no_symlinks, _read_text
+from .exams import EXAM_ID, RUN_ID, _no_symlinks, _read_text
 from .storage import HarnessError, strict_json
 
 
@@ -36,7 +36,8 @@ ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run
                "solver", "grading", "score", "human_score", "error", "started_at", "finished_at",
                "_known_assessments", "_phase_started_at", "_retry_affected", "retry_phase", "retry_question_id",
                "attempts", "solver_attempt_counts", "grading_attempt_counts",
-               "grading_reference_policy", "grading_history", "_grading_recovery_targets", "retry_not_before"}
+               "grading_reference_policy", "grading_history", "_grading_recovery_targets", "retry_not_before",
+               "_solver_recovery_targets", "_solver_recovery_receipts"}
 REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
 GRADING_RETRY_POLICIES = {"bounded", "until_graded"}
 CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
@@ -215,6 +216,8 @@ class BatchManager:
                     item.setdefault("grading_reference_policy", "available_materials")
                     item.setdefault("grading_history", [])
                     item.setdefault("_grading_recovery_targets", [])
+                    item.setdefault("_solver_recovery_targets", [])
+                    item.setdefault("_solver_recovery_receipts", [])
                     item.setdefault("retry_not_before", None)
                     if isinstance(item.get("solver"), dict):
                         for key in SOLVER_PROVENANCE_FIELDS:
@@ -258,6 +261,23 @@ class BatchManager:
             if (not isinstance(recovery, list) or any(not _text(value) for value in recovery)
                     or len(set(recovery)) != len(recovery)):
                 raise HarnessError("Invalid campaign grading recovery targets.")
+            recovery = item["_solver_recovery_targets"]
+            receipts = item["_solver_recovery_receipts"]
+            if (not isinstance(recovery, list) or any(not _text(value) for value in recovery)
+                    or len(set(recovery)) != len(recovery) or not isinstance(receipts, list)):
+                raise HarnessError("Invalid campaign solver recovery metadata.")
+            phases = set()
+            for receipt in receipts:
+                if (not isinstance(receipt, dict) or set(receipt) != {"run_id", "phase_started_at"}
+                        or not isinstance(receipt["run_id"], str) or not RUN_ID.fullmatch(receipt["run_id"])
+                        or not _text(receipt["phase_started_at"]) or receipt["phase_started_at"] in phases):
+                    raise HarnessError("Invalid campaign solver recovery receipt.")
+                try:
+                    if datetime.fromisoformat(receipt["phase_started_at"]).tzinfo is None:
+                        raise ValueError
+                except ValueError:
+                    raise HarnessError("Invalid campaign solver recovery receipt.") from None
+                phases.add(receipt["phase_started_at"])
             if item["retry_not_before"] is not None:
                 if not _text(item["retry_not_before"]):
                     raise HarnessError("Invalid campaign retry time.")
@@ -346,6 +366,8 @@ class BatchManager:
             item.pop("_phase_started_at")
             item.pop("_retry_affected")
             item.pop("_grading_recovery_targets")
+            item.pop("_solver_recovery_targets")
+            item.pop("_solver_recovery_receipts")
         return result
 
     def create(self, payload):
@@ -385,7 +407,8 @@ class BatchManager:
                                         "attempts": {"solver": [], "grading": []},
                                         "solver_attempt_counts": {}, "grading_attempt_counts": {},
                                         "grading_reference_policy": reference_policy, "grading_history": [],
-                                        "_grading_recovery_targets": [], "retry_not_before": None})
+                                        "_grading_recovery_targets": [], "retry_not_before": None,
+                                        "_solver_recovery_targets": [], "_solver_recovery_receipts": []})
         with self._lock:
             self._save(record)
             self._records[record["id"]] = record
@@ -409,6 +432,119 @@ class BatchManager:
         self.start()
         self._wake.set()
         return result
+
+    def retry_unfinished_solving(self, payload):
+        """Adopt an interrupted solver checkpoint and continue only unresolved work.
+
+        The saved launch phase identifies a unique root or targeted child run.
+        Receipts make repeated recovery requests harmless. Missing responses are
+        not assigned invented request counts; a later continuation retains all
+        recorded attempts and uses the same frozen inputs and solver settings.
+        """
+        if (not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}
+                or not isinstance(payload["item_ids"], list) or not payload["item_ids"]
+                or any(not _text(value) for value in payload["item_ids"])
+                or len(set(payload["item_ids"])) != len(payload["item_ids"])):
+            raise HarnessError("Select a campaign and distinct interrupted solver entries.")
+        identifier = payload["batch_id"]
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            record = deepcopy(self._records[identifier])
+            by_id = {item["id"]: item for item in record["items"]}
+            if any(value not in by_id for value in payload["item_ids"]):
+                raise HarnessError("Select solver entries from this campaign.")
+            active = self.app.status().get("active_jobs", [])
+            history, changed = None, False
+            for value in payload["item_ids"]:
+                item = by_id[value]
+                phase = item["_phase_started_at"]
+                receipts = item["_solver_recovery_receipts"]
+                if receipts and (item["status"] != "interrupted"
+                                 or any(receipt["phase_started_at"] == phase for receipt in receipts)):
+                    continue
+                if (item["status"] != "interrupted" or not phase
+                        or item["retry_phase"] == "grading" or item["assessment_id"]):
+                    raise HarnessError("Only interrupted solver entries can resume saved answers.")
+                if any((job.get("exam_id") == item["exam_id"] and job.get("model") == item["model"])
+                       or (item["run_id"] and item["run_id"] in
+                           {job.get("run_id"), job.get("source_run_id")}) for job in active):
+                    raise HarnessError("Stop the active solver job before recovering its checkpoint.")
+                try:
+                    start = datetime.fromisoformat(phase)
+                    end = datetime.fromisoformat(item["finished_at"])
+                    if start.tzinfo is None or end.tzinfo is None:
+                        raise ValueError
+                except (ValueError, TypeError):
+                    raise HarnessError("The interrupted solver launch time is unavailable.") from None
+                if history is None:
+                    history = self.app.exam_store._history()
+                retry = item["retry_phase"] == "solver"
+                matches = []
+                for candidate in history:
+                    if candidate.get("exam_id") != item["exam_id"] or candidate.get("model") != item["model"]:
+                        continue
+                    if retry:
+                        if (candidate.get("parent_id") != item["run_id"]
+                                or candidate.get("retried_part") != {"question_id": item["retry_question_id"]}):
+                            continue
+                    elif candidate.get("parent_id") or (item["run_id"] and candidate.get("id") != item["run_id"]):
+                        continue
+                    try:
+                        created = datetime.fromisoformat(candidate["created_at"])
+                        if created.tzinfo is not None and start <= created <= end:
+                            matches.append(candidate["id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                if len(matches) != 1:
+                    raise HarnessError("No unique saved solver checkpoint matches this interrupted launch.")
+                run = self.app.exam_store.run(matches[0])
+                if (run.get("execution_mode") != "markdown_subquestions"
+                        or not (run.get("subquestion_plan") or {}).get("questions")
+                        or run.get("markdown_preflight_error")):
+                    raise HarnessError("Recovery requires a saved Markdown subquestion plan and inputs.")
+                if item["exam_sha256"] and run.get("exam_sha256") != item["exam_sha256"]:
+                    raise HarnessError("The solver checkpoint does not match the campaign's frozen exam.")
+                if any(job.get("run_id") == run["id"] or job.get("source_run_id") == run["id"] for job in active):
+                    raise HarnessError("Stop the active solver job before recovering its checkpoint.")
+                questions = run["subquestion_plan"]["questions"]
+                plan_ids = {question["id"] for question in questions}
+                scope = set(item["_retry_affected"]) if retry else plan_ids
+                if not scope or not scope <= plan_ids:
+                    raise HarnessError("The interrupted solver targets cannot be identified unambiguously.")
+                parts = {part["question_id"]: part for part in run["markdown_results"]}
+                unresolved = [question["id"] for question in questions
+                              if question["id"] in scope and parts.get(question["id"], {}).get("status") != "ok"]
+                new_parts = set(parts) & scope
+                if retry:
+                    parent = self._run(item)
+                    previous = {part["question_id"]: part for part in parent["markdown_results"]}
+                    # A newly created child briefly contains copied parent results
+                    # before its first execution checkpoint. Those are not new calls.
+                    new_parts = {key for key in new_parts if parts[key] != previous.get(key)}
+                if not any(attempt["run_id"] == run["id"] for attempt in item["attempts"]["solver"]):
+                    self._record_solver_attempt(item, run, new_part_ids=new_parts,
+                                                interrupted=run["status"] == "running")
+                else:
+                    self._clear_retry(item)
+                item.update(run_id=run["id"], exam_sha256=run.get("exam_sha256"),
+                            job_id=None, error=None, finished_at=None,
+                            _solver_recovery_targets=unresolved)
+                receipts.append({"run_id": run["id"], "phase_started_at": phase})
+                if not self._queue_solver_retry(item, run):
+                    if run["status"] == "running":
+                        raise HarnessError("No unfinished solver target has a safe continuation within its remaining attempts.")
+                    if run.get("answers"):
+                        item["status"] = "queued_grading"
+                    else:
+                        item.update(status="failed", error="The solver returned no usable answers to grade.", finished_at=_now())
+                changed = True
+            if changed:
+                self._save(record)
+                self._records[identifier] = record
+                self._wake.set()
+            return self._public(self._records[identifier])
 
     def enable_continuous_grading(self, identifier):
         """Keep unresolved grading cases retrying without repeating saved grades.
@@ -645,19 +781,32 @@ class BatchManager:
     def _clear_retry(item):
         item.update(retry_phase=None, retry_question_id=None, _retry_affected=[], retry_not_before=None)
 
-    def _record_solver_attempt(self, item, run):
+    def _record_solver_attempt(self, item, run, *, new_part_ids=None, interrupted=False):
         parts = run.get("markdown_results", run.get("question_results", []))
         retry = item["retry_phase"] == "solver"
         requested = [part for part in parts if part.get("api_calls", 0) > 0
-                     and (not retry or part["question_id"] in item["_retry_affected"])]
+                     and (not retry or part["question_id"] in item["_retry_affected"])
+                     and (new_part_ids is None or part["question_id"] in new_part_ids)]
         new_requests = _new_solver_requests(requested)
+        previous_parts = {}
+        if retry and any(part.get("solver_reused") for part in requested):
+            parent = self.app.exam_store.run(run["parent_id"])
+            previous_parts = {part["question_id"]: part for part in parent.get("markdown_results", [])}
         for part in requested:
             identifier = part["question_id"]
+            previous = previous_parts.get(identifier, {})
+            if (part.get("solver_reused") and previous.get("solver_request")
+                    and previous.get("formatting") is None):
+                # The solver result was already checkpointed/accounted for;
+                # finishing its interrupted adapter is not another solve.
+                continue
             item["solver_attempt_counts"][identifier] = item["solver_attempt_counts"].get(identifier, 0) + 1
         previous_latency = item["solver"]["latency_seconds"] if item["solver"] else 0
         item["attempts"]["solver"].append({"run_id": run["id"], "question_id": item["retry_question_id"],
                                             "question_ids": [part["question_id"] for part in requested],
-                                            "status": run["status"], "usage": _usage(new_requests) if retry else deepcopy(run.get("usage", {})),
+                                            "status": "interrupted" if interrupted else run["status"],
+                                            "usage": {"input_tokens": None, "output_tokens": None} if interrupted
+                                            else _usage(new_requests) if retry else deepcopy(run.get("usage", {})),
                                             "api_calls": sum(part["api_calls"] for part in new_requests) if retry else run.get("api_calls", 0),
                                             "latency_seconds": max(0, run.get("latency_seconds", 0) - (previous_latency or 0))})
         item["solver"] = _solver_summary(run)
@@ -672,11 +821,23 @@ class BatchManager:
         if run.get("markdown_preflight_error"):
             return False
         parts = run.get("markdown_results", run.get("question_results", []))
-        for part in parts:
+        recovery = set(item.get("_solver_recovery_targets", []))
+        candidates = parts
+        if recovery and run.get("execution_mode") == "markdown_subquestions":
+            by_id = {part["question_id"]: part for part in parts}
+            candidates = [by_id.get(question["id"], {"question_id": question["id"], "status": "pending"})
+                          for question in run["subquestion_plan"]["questions"] if question["id"] in recovery]
+            candidates += [part for part in parts if part["question_id"] not in recovery]
+        for part in candidates:
             identifier = part.get("question_id")
-            if (not identifier or part.get("status") not in {"failed", "truncated", "invalid_output"}
-                    or part.get("blocked_by") or part.get("api_calls", 0) == 0
-                    or item["solver_attempt_counts"].get(identifier, 0) >= MAX_QUESTION_ATTEMPTS):
+            missing = identifier in recovery and part.get("status") == "pending"
+            frozen = part.get("solver_request") or {}
+            formatting_only = (identifier in recovery and run.get("answer_formatting_policy")
+                               and part.get("formatting") is None and frozen.get("status") == "ok"
+                               and frozen.get("finish_reason") == "stop" and bool(frozen.get("raw_response", "").strip()))
+            if (not identifier or (not missing and part.get("status") not in {"failed", "truncated", "invalid_output"})
+                    or part.get("blocked_by") or (not missing and part.get("api_calls", 0) == 0)
+                    or (not formatting_only and item["solver_attempt_counts"].get(identifier, 0) >= MAX_QUESTION_ATTEMPTS)):
                 continue
             affected = {identifier}
             if run.get("execution_mode") == "markdown_subquestions":
@@ -687,9 +848,12 @@ class BatchManager:
                 statuses = {result["question_id"]: result["status"] for result in parts}
                 if any(statuses.get(dependency) != "ok" for dependency in target["depends_on"]):
                     continue
+                if recovery and any(statuses.get(target_id) == "ok" for target_id in affected):
+                    continue  # Recovery must never replace a saved successful answer.
             # One root retry can also request descendants. Never exceed another
             # question's retry allowance as a side effect of that operation.
-            if any(item["solver_attempt_counts"].get(target, 0) >= MAX_QUESTION_ATTEMPTS for target in affected):
+            if any(item["solver_attempt_counts"].get(target, 0) >= MAX_QUESTION_ATTEMPTS
+                   for target in affected if not (formatting_only and target == identifier)):
                 continue
             item.update(status="queued", job_id=None, retry_phase="solver", retry_question_id=identifier,
                         _retry_affected=sorted(affected))

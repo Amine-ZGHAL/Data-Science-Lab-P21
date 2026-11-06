@@ -174,6 +174,13 @@ reported, with retry counts and links to earlier solver runs retained in history
 Retries share the same request-rate limit and do not change the solver's input
 using grading feedback.
 
+After an interrupted solver job, an explicit authenticated request to
+`POST /api/exam-batches-solver-recovery` with `batch_id` and selected `item_ids`
+adopts the uniquely matching saved checkpoint and resumes its unfinished questions.
+Saved successful answers, frozen inputs and recorded attempt counts are retained.
+Repeated recovery requests do not launch duplicates. An ambiguous or missing
+checkpoint requires attention instead of starting the exam again.
+
 After an interrupted grading job, an explicit request to the authenticated
 `/api/exam-batches-retry-unfinished` endpoint with `batch_id` and selected
 `item_ids` resumes only answers without a saved grade. Completed grades and frozen

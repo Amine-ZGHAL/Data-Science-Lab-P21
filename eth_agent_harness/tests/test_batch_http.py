@@ -16,6 +16,7 @@ class BatchHTTPTests(UIHTTPTests):
         self.manager.resume.return_value = {"id": "batch_fixture", "status": "queued"}
         self.manager.use_solution_pdfs.return_value = {"id": "batch_fixture", "reference_policy": "solution_pdf"}
         self.manager.retry_unfinished_grading.return_value = {"id": "batch_fixture", "status": "running"}
+        self.manager.retry_unfinished_solving.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.retry_failed_grading.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.enable_continuous_grading.return_value = {"id": "batch_fixture", "grading_retry_policy": "until_graded"}
 
@@ -95,6 +96,20 @@ class BatchHTTPTests(UIHTTPTests):
         self.assertEqual(self.request("/api/exam-batches-solutions", "POST", {**payload, "solution": "unrequested"})[0], 400)
         self.assertEqual(self.request("/api/exam-batches-solutions", "POST", payload)[0], 200)
         self.manager.use_solution_pdfs.assert_called_once_with("batch_fixture")
+
+    def test_solver_recovery_requires_authentication_and_explicit_selection(self):
+        path = "/api/exam-batches-solver-recovery"
+        payload = {"batch_id": "batch_fixture", "item_ids": ["selected_entry"]}
+        for authenticated, headers, data in (
+            (False, {}, payload), (True, {"Origin": "https://example.invalid"}, payload),
+            (True, {}, {"batch_id": "batch_fixture"}), (True, {}, {**payload, "reset_attempts": True}),
+        ):
+            self.assertEqual(self.request(path, "POST", data, authenticated=authenticated, headers=headers)[0], 400)
+        self.manager.retry_unfinished_solving.assert_not_called()
+        status, _, body = self.request(path, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), self.manager.retry_unfinished_solving.return_value)
+        self.manager.retry_unfinished_solving.assert_called_once_with(payload)
 
     def test_unfinished_grade_recovery_requires_authentication_and_explicit_selection(self):
         path = "/api/exam-batches-retry-unfinished"
