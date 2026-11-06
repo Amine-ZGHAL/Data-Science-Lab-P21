@@ -303,6 +303,72 @@ class SolverRecoveryTests(unittest.TestCase):
                 self.manager.retry_unfinished_solving(payload)
         self.assertEqual(self.item(), before)
 
+    def test_explicit_recovery_requeues_rejected_preworker_launch_without_reaccounting(self):
+        checkpoint = self.checkpoint()
+        self.restart()
+        self.manager.retry_unfinished_solving(self.payload)
+        attempts = deepcopy(self.item()["attempts"])
+        counts = deepcopy(self.item()["solver_attempt_counts"])
+        self.app.raise_start = HarnessError("Synthetic preworker rejection")
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "failed")
+        self.assertIsNone(self.item()["job_id"])
+        self.assertEqual(self.item()["run_id"], checkpoint["id"])
+        self.app.raise_start = None
+        self.manager.retry_unfinished_solving(self.payload)
+        self.assertEqual(self.item()["status"], "queued")
+        self.assertEqual(self.item()["retry_question_id"], "B")
+        self.assertEqual(self.item()["attempts"], attempts)
+        self.assertEqual(self.item()["solver_attempt_counts"], counts)
+        self.manager.retry_unfinished_solving(self.payload)
+        self.manager.tick()
+        self.assertEqual(len(self.app.calls), 2)
+        self.assertEqual(self.app.calls[-1][1]["run_id"], checkpoint["id"])
+        self.assertEqual(self.app.calls[-1][1]["question_id"], "B")
+
+    def test_failed_preworker_recovery_rejects_matching_active_job_but_not_another_model(self):
+        self.checkpoint()
+        self.restart()
+        self.manager.retry_unfinished_solving(self.payload)
+        self.app.raise_start = HarnessError("Synthetic preworker rejection")
+        self.manager.tick()
+        self.app.raise_start = None
+        before = deepcopy(self.item())
+        self.app.jobs["external"] = {"status": "running", "exam_id": EXAM_A, "model": "synthetic-solver"}
+        with self.assertRaisesRegex(HarnessError, "matching active solver"):
+            self.manager.retry_unfinished_solving(self.payload)
+        self.assertEqual(self.item(), before)
+        self.app.jobs["external"]["model"] = "different-solver"
+        self.manager.retry_unfinished_solving(self.payload)
+        self.assertEqual(self.item()["status"], "queued")
+
+    def test_matching_active_solver_preworker_rejection_defers_instead_of_failing(self):
+        self.checkpoint()
+        self.restart()
+        self.manager.retry_unfinished_solving(self.payload)
+        self.app.jobs["external"] = {"status": "running", "exam_id": EXAM_A, "model": "synthetic-solver"}
+        self.app.raise_start = HarnessError("Synthetic matching solver busy")
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "queued")
+        self.assertIsNone(self.item()["job_id"])
+        self.assertEqual(len(self.app.calls), 1)
+        self.app.jobs.pop("external")
+        self.app.raise_start = None
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "solving")
+        self.assertEqual(len(self.app.calls), 2)
+
+    def test_unrelated_failed_operation_cannot_be_requeued_as_preworker_recovery(self):
+        self.checkpoint()
+        self.restart()
+        self.manager.retry_unfinished_solving(self.payload)
+        self.app.raise_start = HarnessError("Synthetic preworker rejection")
+        self.manager.tick()
+        self.stored()["error"] = "Different failure after execution"
+        before = deepcopy(self.item())
+        self.manager.retry_unfinished_solving(self.payload)
+        self.assertEqual(self.item(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

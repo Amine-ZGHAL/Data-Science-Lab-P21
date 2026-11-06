@@ -82,6 +82,34 @@ class PartRetryUITests(UITestCase):
         self.assertEqual(retry.call_count, 1)
         self.assertEqual(make.call_count, 1)
 
+    def test_interrupted_solver_recovery_is_blocked_only_by_same_exam_and_model(self):
+        for active_model in ("different-invented-model", "invented-model"):
+            with self.subTest(active_model=active_model):
+                release = threading.Event()
+
+                def hold(_job_id):
+                    if not release.wait(5):
+                        raise AssertionError("Synthetic solver was not released")
+                    return CHILD
+
+                active = self.app._start(hold, kind="exam", exam_id=EXAM, model=active_model)
+                try:
+                    with patch.object(self.app.exam_store, "retryable_run", return_value={**parent(), "status": "running"}), \
+                            patch.object(self.app.exam_store, "retry_run", return_value=CHILD) as retry, \
+                            patch("eth_harness.__main__.make_client", return_value=SimpleNamespace(model="invented-model")) as make:
+                        if active_model == "invented-model":
+                            with self.assertRaisesRegex(HarnessError, "current solver run"):
+                                self.app.retry_exam_run({"run_id": RUN, "question_id": "1a"})
+                            make.assert_not_called()
+                            retry.assert_not_called()
+                        else:
+                            job = self.finish(self.app, self.app.retry_exam_run({"run_id": RUN, "question_id": "1a"}))
+                            self.assertEqual(job["run_id"], CHILD)
+                            self.assertEqual(retry.call_count, 1)
+                finally:
+                    release.set()
+                    self.finish(self.app, active)
+
     def test_selected_grade_retry_reuses_saved_model_without_reading_marks_again(self):
         saved = {"id": ASSESSMENT, "run_id": RUN, "exam_id": EXAM,
                  "model": "invented-grader", "prompt_version": MAJORITY_PROMPT_VERSION}

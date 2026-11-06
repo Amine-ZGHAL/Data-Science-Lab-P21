@@ -42,6 +42,7 @@ REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
 GRADING_RETRY_POLICIES = {"bounded", "until_graded"}
 CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
 SOLVER_PROVENANCE_FIELDS = {"execution_mode", "answer_formatting_policy", "formatter_model", "subquestion_policy"}
+SOLVER_START_ERROR = "The solver could not start. Check exam availability and model configuration."
 GRADING_HISTORY_FIELDS = {"reference_policy", "assessment_id", "grading", "score", "human_score",
                           "attempts", "attempt_counts"}
 
@@ -463,6 +464,16 @@ class BatchManager:
                 receipts = item["_solver_recovery_receipts"]
                 if receipts and (item["status"] != "interrupted"
                                  or any(receipt["phase_started_at"] == phase for receipt in receipts)):
+                    if (item["status"] == "failed" and item["job_id"] is None
+                            and item["retry_phase"] == "solver" and item["error"] == SOLVER_START_ERROR
+                            and any(receipt["run_id"] == item["run_id"] for receipt in receipts)):
+                        if self._solver_conflict(item, active):
+                            raise HarnessError("Wait for the matching active solver job before resuming this checkpoint.")
+                        target = item["retry_question_id"]
+                        if not self._queue_solver_retry(item, self._run(item)) or item["retry_question_id"] != target:
+                            raise HarnessError("The saved recovery target is no longer available for the same continuation.")
+                        item.update(error=None, finished_at=None)
+                        changed = True
                     continue
                 if (item["status"] != "interrupted" or not phase
                         or item["retry_phase"] == "grading" or item["assessment_id"]):
@@ -957,6 +968,12 @@ class BatchManager:
         status = self.app.status()
         return len(status.get("active_jobs", [])) < status.get("max_active_jobs", 4)
 
+    @staticmethod
+    def _solver_conflict(item, active):
+        return any((job.get("exam_id") == item["exam_id"] and job.get("model") == item["model"])
+                   or (item["run_id"] and item["run_id"] in
+                       {job.get("run_id"), job.get("source_run_id")}) for job in active)
+
     def _launch(self, record, item):
         grading = item["status"] == "queued_grading"
         if grading:
@@ -982,13 +999,14 @@ class BatchManager:
                 result = (self.app.start_exam_assessment(assessment_payload)
                           if grading else self.app.start_exam_run({"exam_id": item["exam_id"], "model": item["model"]}))
         except HarnessError:
-            if not self._capacity():
+            if (not self._capacity() or (item["retry_phase"] == "solver"
+                    and self._solver_conflict(item, self.app.status().get("active_jobs", [])))):
                 # A manual request can take the last slot after our check. UIApp
                 # rejects it before spawning a worker, so this is safe to queue.
                 item.update(status="queued_grading" if grading else "queued", job_id=None)
             else:
                 item.update(status="failed", error="The assessment could not start. Check the run's grading materials and model configuration."
-                            if grading else "The solver could not start. Check exam availability and model configuration.", finished_at=_now())
+                            if grading else SOLVER_START_ERROR, finished_at=_now())
         except Exception:
             item.update(status="interrupted", error="The operation could not be confirmed. It was not repeated automatically.", finished_at=_now())
         else:

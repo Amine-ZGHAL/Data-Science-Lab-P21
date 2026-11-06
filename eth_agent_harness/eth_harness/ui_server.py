@@ -149,7 +149,8 @@ class UIApp:
                 if any(job.get("source_run_id") == source_run_id and job.get("retry_part") == retry_part
                        for job in active):
                     raise HarnessError("This part already has a retry in progress.")
-                if source_running and any(job.get("exam_id") == exam_id and job.get("kind") in {"exam", "pdf", "demo"}
+                if source_running and any(job.get("exam_id") == exam_id and job.get("model") == model
+                                          and job.get("kind") in {"exam", "pdf", "demo"}
                                           for job in active):
                     raise HarnessError("Wait for the current solver run to finish before retrying its parts.")
             if assessment_id is not None and any(job.get("kind") == "assessment" and job.get("run_id") == run_id
