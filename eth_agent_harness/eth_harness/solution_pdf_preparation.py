@@ -351,12 +351,8 @@ def prepare_run_solution_pdf(root, run, library, client_factory, progress=None):
             "structuring_model": entry["structuring_model"], "reused": reused, "api_calls": 0 if reused else entry["api_calls"]}
 
 
-def apply_run_solution_pdf(root, run, cases):
-    """Attach only each problem's frozen crops to detached grading cases.
-
-    Source PDFs, credentials, models and solver files are not read or changed.
-    Missing bindings raise rather than silently judging without references.
-    """
+def _bound_solution_pdf(root, run):
+    """Read and validate only an existing binding and its frozen crop map."""
     identifier, digest = _identity(run)
     inventory = _inventory(run)
     bindings, maps = _RunBindings(root), SolutionPdfMapStore(root)
@@ -382,7 +378,44 @@ def apply_run_solution_pdf(root, run, cases):
         raise
     except (OSError, UnicodeError, ValueError, TypeError, KeyError):
         raise HarnessError("Cannot safely read the saved official solution split.") from None
-    by_answer = {item["answer_id"]: item["problem_id"] for item in expected}
+    return binding, entry
+
+
+def continue_run_solution_pdf(root, source_run, run, cases):
+    """Bind new answer IDs to the original saved crops without rereading PDFs.
+
+    Solver ancestry is checked by the caller; the same exact question inventory
+    and exam hash are independently required here before any binding is saved.
+    """
+    source_id, source_digest = _identity(source_run)
+    identifier, digest = _identity(run)
+    inventory = _inventory(run)
+    if identifier == source_id or digest != source_digest or inventory != _inventory(source_run):
+        raise HarnessError("Continued grading requires the original frozen official solution inventory.")
+    binding, _ = _bound_solution_pdf(root, source_run)
+    assignments = _answer_assignments(run, inventory, _groups(inventory))
+    continued = {**binding, "run_id": identifier, "assignments": assignments}
+    bindings = _RunBindings(root)
+    try:
+        with bindings._locked(identifier) as directory:
+            existing = _read_json(directory, identifier + ".json")
+            if existing is not None and existing != continued:
+                raise HarnessError("The descendant run is already bound to a different official solution snapshot.")
+            if existing is None:
+                bindings._write(directory, identifier + ".json", continued)
+    except OSError:
+        raise HarnessError("Cannot safely attach the original official solution split.") from None
+    return apply_run_solution_pdf(root, run, cases)
+
+
+def apply_run_solution_pdf(root, run, cases):
+    """Attach only each problem's frozen crops to detached grading cases.
+
+    Source PDFs, credentials, models and solver files are not read or changed.
+    Missing bindings raise rather than silently judging without references.
+    """
+    binding, entry = _bound_solution_pdf(root, run)
+    by_answer = {item["answer_id"]: item["problem_id"] for item in binding["assignments"]}
     by_problem = {item["problem_id"]: item["images"] for item in entry["problems"]}
     selected = []
     for case in cases:

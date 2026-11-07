@@ -498,6 +498,94 @@ class UIApp:
         return self._start(worker, kind="assessment", exam_id=parent["exam_id"], run_id=parent["run_id"],
                            model=parent["model"], assessment_id=parent["id"], retry_part=options or None)
 
+    def continue_exam_assessment(self, payload):
+        """Continue an official assessment after targeted descendant solver retries."""
+        from copy import deepcopy
+        from .grading_preparation import _criterion
+
+        if self.demo_only:
+            raise HarnessError("Live assessment is disabled in the synthetic demo.")
+        if not isinstance(payload, dict) or set(payload) != {"run_id", "assessment_id"}:
+            raise HarnessError("Select one saved descendant run and its previous assessment.")
+        parent = self.assessment_store.get(payload["assessment_id"])
+        run = self.exam_store.run(payload["run_id"])
+        source = self.exam_store.run(parent["run_id"])
+        if (parent["status"] == "running" or parent.get("kind", "grading") != "grading"
+                or run["status"] == "running" or run["id"] == source["id"]
+                or source.get("execution_mode") != "markdown_subquestions"
+                or "grading_context" not in parent
+                or parent["prompt_version"] != MAJORITY_PROMPT_VERSION):
+            raise HarnessError("Continue a finished official assessment after targeted Markdown solver retries.")
+        frozen = ("exam_id", "exam_sha256", "exam_filename", "exam_markdown", "model", "reasoning_effort",
+                  "source_mode", "execution_mode", "markdown_split", "subquestion_plan", "markdown_question_images",
+                  "solver_questions", "question_images", "answer_formatting_policy", "formatter_model")
+        current, seen = run, set()
+        while current["id"] != source["id"]:
+            if (current["id"] in seen or len(seen) >= 10000 or not current.get("parent_id")
+                    or any(current.get(key) != source.get(key) for key in frozen)):
+                raise HarnessError("The solver retry is not a matching descendant of the assessed frozen run.")
+            seen.add(current["id"])
+            current = self.exam_store.run(current["parent_id"])
+        old_answers = {item["id"]: item for item in source["answers"]}
+        new_answers = {item["id"]: item for item in run["answers"]}
+        successful = {answer["id"] for item in source.get("markdown_results", []) if item["status"] == "ok"
+                      for answer in item["answers"]}
+        if any(new_answers.get(identifier) != old_answers[identifier] for identifier in successful):
+            raise HarnessError("A solver retry changed previously successful answers; their saved grades cannot be reused.")
+        for case in parent["cases"]:
+            answer = old_answers.get(case["question_id"])
+            if (answer is None or case["answer"] != {"text": answer["answer"], "selected_option": answer["selected_option"]}
+                    or not case.get("reference_images") or case["reference_solution"]):
+                raise HarnessError("The previous assessment does not match its saved answers and official solution crops.")
+        plan = prepare_grading(run, {"questions": run["solver_questions"]})
+        previous_inventory = {item["question_id"]: item for item in parent["grading_context"]["inventory"]}
+        if set(previous_inventory) != {item["question_id"] for item in plan["inventory"]}:
+            raise HarnessError("The continued assessment must retain its exact original question inventory.")
+        inventory = []
+        for item in plan["inventory"]:
+            previous = previous_inventory[item["question_id"]]
+            if any(item[key] != previous[key] for key in ("problem", "subproblem")):
+                raise HarnessError("The continued assessment changed its saved question labels.")
+            updated = {**deepcopy(previous), "answer_id": item["answer_id"]}
+            if "solver_status" in item:
+                updated["solver_status"] = item["solver_status"]
+            inventory.append(updated)
+        marking = {question["question_id"]: (question, batch)
+                   for batch in parent.get("printed_marking", {}).get("batches", []) if batch["supported"]
+                   for question in batch["questions"] if question["max_points"] is not None}
+        by_answer = {item["answer_id"]: item for item in inventory if item["answer_id"] is not None}
+        old_materials = {item["answer_id"]: item for item in parent["materials"]}
+        materials = []
+        for material in plan["materials"]:
+            if material["answer_id"] in old_materials:
+                materials.append(deepcopy(old_materials[material["answer_id"]]))
+                continue
+            material = {**material, "reference_solution": ""}
+            expected = by_answer[material["answer_id"]]
+            printed = marking.get(expected["question_id"])
+            if printed is not None and expected["max_points"] == printed[0]["max_points"]:
+                material["rubric"] = [_criterion(*printed)]
+            materials.append(material)
+        cases = build_structured_cases(run, materials, run["solver_questions"])
+
+        def worker(job_id):
+            from .__main__ import make_client
+            from .solution_pdf_preparation import apply_run_solution_pdf, continue_run_solution_pdf
+            self._stage(job_id, "Reusing saved grades and official solution crops for recovered answers")
+            original_cases = apply_run_solution_pdf(self.root, source, parent["cases"])
+            if original_cases != parent["cases"]:
+                raise HarnessError("The saved assessment references differ from its frozen official solution map.")
+            continued_cases = continue_run_solution_pdf(self.root, source, run, cases)
+            client = self._limited_client(make_client(self.root, "grader", model=parent["model"]), job_id)
+            pipeline = MajorityGradingPipeline(client)
+            assessment = self.assessment_store.continue_run(
+                parent["id"], run, materials, continued_cases, inventory, pipeline,
+                progress=lambda stage: self._stage(job_id, stage))
+            return {"run_id": run["id"], "assessment_id": assessment["id"]}
+
+        return self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"],
+                           model=parent["model"], assessment_id=parent["id"])
+
     def retry_exam_run(self, payload):
         if self.demo_only:
             raise HarnessError("Live solver retries are disabled in the synthetic demo.")
@@ -913,6 +1001,9 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     self._send(200, app.status())
                 elif path == "/api/exam-batches":
                     self._send(200, {"batches": app.batch_manager.list()})
+                elif path.startswith("/api/exam-batches-solver-retry-candidates/"):
+                    self._send(200, app.batch_manager.solver_retry_candidates(
+                        path.removeprefix("/api/exam-batches-solver-retry-candidates/")))
                 elif path.startswith("/api/exam-batches/"):
                     self._send(200, app.batch_manager.get(path.removeprefix("/api/exam-batches/")))
                 elif path == "/api/pdf-library":
@@ -977,6 +1068,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
                         raise HarnessError("Select the interrupted batch entries whose unfinished solving should resume.")
                     result = app.batch_manager.retry_unfinished_solving(payload)
+                elif self.path == "/api/exam-batches-solver-retries":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id", "request_id"}:
+                        raise HarnessError("Select a saved batch and a retry request identifier for its non-504 solver failures.")
+                    result = app.batch_manager.authorize_solver_retries(payload)
                 elif self.path == "/api/exam-batches-retry-unfinished":
                     if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
                         raise HarnessError("Select the interrupted batch entries whose unfinished grades should resume.")

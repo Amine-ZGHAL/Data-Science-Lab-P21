@@ -1,7 +1,8 @@
 """Batch result routes use the same local-only session boundary as exams."""
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
+from eth_harness.storage import HarnessError
 from test_ui import UIHTTPTests
 
 
@@ -19,6 +20,80 @@ class BatchHTTPTests(UIHTTPTests):
         self.manager.retry_unfinished_solving.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.retry_failed_grading.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.enable_continuous_grading.return_value = {"id": "batch_fixture", "grading_retry_policy": "until_graded"}
+        self.manager.solver_retry_candidates.return_value = {
+            "batch_id": "batch_fixture", "eligible_count": 1, "excluded_504_count": 1,
+        }
+        self.manager.authorize_solver_retries.return_value = {
+            "batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8",
+            "accepted_count": 1,
+        }
+
+    def test_non_504_solver_retry_routes_require_local_session(self):
+        payload = {"batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        routes = (("GET", "/api/exam-batches-solver-retry-candidates/batch_fixture"),
+                  ("POST", "/api/exam-batches-solver-retries"))
+        for method, path in routes:
+            for authenticated, headers in (
+                (False, {}), (True, {"Origin": "https://example.invalid"}),
+                (True, {"Sec-Fetch-Site": "cross-site"}), (True, {"Host": "localhost:8765"}),
+            ):
+                with self.subTest(method=method, authenticated=authenticated, headers=headers):
+                    status, _, body = self.request(path, method, payload, authenticated=authenticated, headers=headers)
+                    self.assertEqual(status, 400)
+                    self.assertNotIn(self.app.token.encode(), body)
+        self.manager.solver_retry_candidates.assert_not_called()
+        self.manager.authorize_solver_retries.assert_not_called()
+
+    def test_non_504_solver_retry_candidates_dispatch_read_only_metadata(self):
+        status, headers, body = self.request("/api/exam-batches-solver-retry-candidates/batch_fixture")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(json.loads(body), self.manager.solver_retry_candidates.return_value)
+        self.manager.solver_retry_candidates.assert_called_once_with("batch_fixture")
+        self.manager.authorize_solver_retries.assert_not_called()
+        self.assertEqual(self.request("/api/exam-batches-solver-retry-candidates/batch_fixture?raw=true")[0], 400)
+        self.manager.solver_retry_candidates.assert_called_once()
+
+    def test_non_504_solver_retry_requires_exact_envelope_before_dispatch(self):
+        payload = {"batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        for bad in ([], {}, {"batch_id": "batch_fixture"}, {"request_id": payload["request_id"]},
+                    {**payload, "item_ids": ["selected_entry"]}, {**payload, "reset_attempts": True},
+                    {**payload, "include_504": True}, {**payload, "question": "SYNTHETIC-PRIVATE-QUESTION"}):
+            with self.subTest(payload=bad):
+                status, _, body = self.request("/api/exam-batches-solver-retries", "POST", bad)
+                self.assertEqual(status, 400)
+                self.assertNotIn(b"SYNTHETIC-PRIVATE-QUESTION", body)
+        self.manager.authorize_solver_retries.assert_not_called()
+
+    def test_non_504_solver_retry_preserves_idempotency_key_on_repeated_requests(self):
+        payload = {"batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        responses = [self.request("/api/exam-batches-solver-retries", "POST", payload) for _ in range(2)]
+        for status, headers, body in responses:
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertEqual(json.loads(body), self.manager.authorize_solver_retries.return_value)
+        self.assertEqual(self.manager.authorize_solver_retries.call_args_list, [call(payload), call(payload)])
+
+    def test_non_504_solver_retry_manager_validation_is_returned_as_safe_error(self):
+        self.manager.solver_retry_candidates.side_effect = HarnessError("Select a saved exam campaign.")
+        status, _, body = self.request("/api/exam-batches-solver-retry-candidates/batch_unknown")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body), {"error": "Select a saved exam campaign."})
+        self.manager.solver_retry_candidates.assert_called_once_with("batch_unknown")
+        payload = {"batch_id": "batch_unknown", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        self.manager.authorize_solver_retries.side_effect = HarnessError("Select a saved exam campaign.")
+        self.assertEqual(self.request("/api/exam-batches-solver-retries", "POST", payload)[0], 400)
+        self.manager.authorize_solver_retries.assert_called_once_with(payload)
+
+    def test_non_504_solver_retry_unexpected_errors_never_expose_provider_details(self):
+        self.manager.solver_retry_candidates.side_effect = RuntimeError("SYNTHETIC-PRIVATE-ERROR")
+        self.manager.authorize_solver_retries.side_effect = RuntimeError("SYNTHETIC-PRIVATE-ERROR")
+        payload = {"batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        for method, path in (("GET", "/api/exam-batches-solver-retry-candidates/batch_fixture"),
+                             ("POST", "/api/exam-batches-solver-retries")):
+            status, _, body = self.request(path, method, payload)
+            self.assertEqual(status, 400)
+            self.assertNotIn(b"SYNTHETIC-PRIVATE-ERROR", body)
 
     def test_continuous_grading_requires_local_authentication_and_exact_batch_selection(self):
         path, payload = "/api/exam-batches-grading-retries", {"batch_id": "batch_fixture"}

@@ -137,7 +137,7 @@ class AssessmentStore:
         keys = {"id", "run_id", "exam_id", "exam_sha256", "created_at", "model", "budget",
                 "status", "materials", "cases", "results", "parent_id", "summary",
                 "schema_version", "prompt_version", "input_sha256", "answer_labels"}
-        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency"}
+        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency", "new_result_ids"}
         if (not isinstance(record, dict) or not keys <= set(record) or set(record) - keys - optional
                 or record["id"] != identifier
                 or type(record["schema_version"]) is not int or record["schema_version"] != 1
@@ -173,6 +173,11 @@ class AssessmentStore:
             raise HarnessError("The assessment input snapshot is damaged.")
         results = record["results"]
         by_id = {case["question_id"]: case for case in cases}
+        if "new_result_ids" in record:
+            attempted = record["new_result_ids"]
+            if (not isinstance(attempted, list) or any(not isinstance(item, str) or item not in by_id for item in attempted)
+                    or len(set(attempted)) != len(attempted)):
+                raise HarnessError("Invalid assessment continuation targets.")
         labels = record["answer_labels"]
         if not isinstance(labels, dict) or set(labels) != set(by_id):
             raise HarnessError("Invalid assessment answer labels.")
@@ -338,6 +343,53 @@ class AssessmentStore:
                 raise HarnessError("Select an answer from this assessment.")
         return record
 
+    def continue_run(self, identifier, run, materials, cases, inventory, pipeline, progress=None,
+                     *, concurrency=MAX_ANSWER_CONCURRENCY):
+        """Grade only changed/new answers; keep original frozen evidence and grades.
+
+        The caller validates solver ancestry and supplies new cases prepared from
+        the original bound official solution map, never a replacement PDF.
+        """
+        self._validate_concurrency(concurrency)
+        parent = self.get(identifier)
+        if (parent["status"] == "running" or parent.get("kind", "grading") != "grading"
+                or parent["run_id"] == run["id"] or parent["exam_id"] != run["exam_id"]
+                or parent["exam_sha256"] != run["exam_sha256"]
+                or parent["model"] != pipeline.client.model
+                or parent["prompt_version"] != getattr(pipeline, "prompt_version", PROMPT_VERSION)
+                or (pipeline.budget is not None and pipeline.budget != parent["budget"])):
+            raise HarnessError("Continue only a finished assessment with its original exam and grader.")
+        materials = validate_materials(materials)
+        cases = [validate_case(case) for case in cases]
+        previous_cases = {case["question_id"]: case for case in parent["cases"]}
+        previous_materials = {item["answer_id"]: item for item in parent["materials"]}
+        by_id = {case["question_id"]: case for case in cases}
+        if not set(previous_cases) <= set(by_id):
+            raise HarnessError("A solver retry removed previously assessed answers; keep their saved assessment.")
+        changed = []
+        for index, case in enumerate(cases):
+            previous = previous_cases.get(case["question_id"])
+            if previous is None:
+                changed.append(case["question_id"])
+            else:
+                # Even changed answers retain the exact original question,
+                # rubric, reference pixels and marking allocation.
+                if case["answer"] != previous["answer"]:
+                    changed.append(case["question_id"])
+                cases[index] = {**copy.deepcopy(previous), "answer": copy.deepcopy(case["answer"])}
+        materials = [copy.deepcopy(previous_materials.get(item["answer_id"], item)) for item in materials]
+        selected = set(by_id)
+        results = [copy.deepcopy(item) for item in parent["results"] if item["question_id"] not in changed]
+        record = copy.deepcopy(parent)
+        record.update(id="assessment_" + uuid.uuid4().hex, parent_id=parent["id"], run_id=run["id"],
+                      created_at=datetime.now(timezone.utc).isoformat(), status="running", budget=pipeline.budget,
+                      cases=cases, materials=materials, results=results, new_result_ids=changed,
+                      input_sha256=self._input_hash(cases), summary=_summary(cases, results),
+                      grading_context={"inventory": validate_inventory(inventory)},
+                      answer_labels={answer["id"]: {key: answer[key] for key in ("problem", "subproblem")}
+                                     for answer in run["answers"] if answer["id"] in selected})
+        return self._execute(record, pipeline, progress, concurrency=concurrency, question_ids=set(changed))
+
     def retry(self, identifier, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY,
               question_id=None):
         self._validate_concurrency(concurrency)
@@ -363,11 +415,14 @@ class AssessmentStore:
             raise HarnessError("Choose one to four simultaneous answer assessments.")
 
     def _execute(self, record, pipeline, progress, *, concurrency=MAX_ANSWER_CONCURRENCY,
-                 question_id=None):
+                 question_id=None, question_ids=None):
         completed = {item["question_id"] for item in record["results"] if not needs_grading_retry(item)}
         todo = [case for case in record["cases"]
-                if (case["question_id"] == question_id if question_id is not None
+                if (case["question_id"] in question_ids if question_ids is not None else
+                    case["question_id"] == question_id if question_id is not None
                     else case["question_id"] not in completed)]
+        if "new_result_ids" in record:
+            record["new_result_ids"] = [case["question_id"] for case in todo]
         workers = min(concurrency, len(todo)) if todo else 1
         record["answer_concurrency"] = workers
         self._write(record)  # Freeze grading inputs and any point readings before voting.

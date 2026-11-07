@@ -1,0 +1,107 @@
+"""Content-free eligibility for one explicitly authorized failure retry.
+
+Legacy requests saved safe, fixed diagnostic messages rather than HTTP codes.
+Only known local messages are classified; arbitrary provider/exception text is
+never returned or treated as proof that a failure was not HTTP 504.
+"""
+from __future__ import annotations
+
+import re
+
+
+_HTTP = re.compile(r"API request failed \(HTTP ([1-5][0-9]{2})\); no retry was attempted\.")
+_TIMEOUT = re.compile(r"The Swiss AI request timed out while (?:establishing HTTPS|sending the request|waiting for the response)(?: \([0-9.e+-]+-second socket limit\))?\. No retry was attempted\.")
+_MESSAGES = {
+    "API connection failed; no retry was attempted.": "connection_error",
+    "The secure HTTPS connection could not be established. No retry was attempted.": "connection_error",
+    "Cannot resolve the Swiss AI API hostname. Check internet access and DNS. No retry was attempted.": "connection_error",
+    "HTTPS certificate verification failed. Check the local Python certificate setup; verification remains enabled. No retry was attempted.": "connection_error",
+    "The model returned reasoning without a final answer. No retry was attempted.": "empty_answer",
+    "The model completed the request with an empty final answer. No retry was attempted.": "empty_answer",
+    "The model reached an output limit before returning a final answer. The service's output and context limits still apply. No retry was attempted.": "output_limit",
+    "The solver returned an empty answer. No formatting request was sent.": "empty_answer",
+    "Model refused the request or content was filtered.": "refused",
+    "API returned invalid JSON.": "invalid_json",
+    "API returned an invalid response structure.": "invalid_fields",
+    "API returned an invalid completion structure.": "invalid_fields",
+    "API returned an invalid completion message.": "invalid_fields",
+    "API returned an unsupported completion finish reason.": "invalid_fields",
+    "API returned an invalid completion content type.": "invalid_fields",
+    "API returned invalid token usage.": "invalid_fields",
+    "API returned invalid token counts.": "invalid_fields",
+    "API returned invalid token usage details.": "invalid_fields",
+    "API returned invalid response headers.": "invalid_fields",
+    "The solver response did not finish normally. Its output was saved.": "output_limit",
+    "The subquestion response did not finish normally. Its output was saved.": "output_limit",
+    "Answer formatting did not finish normally. Its output was saved.": "output_limit",
+    "The answer formatter returned invalid source ranges. Its output was saved.": "invalid_format",
+    "The response does not match the single-subquestion answer format. Its output was saved.": "invalid_format",
+    "The numbered-subquestion response has invalid JSON, missing or repeated child answers, or mismatched labels. Its output was saved.": "invalid_format",
+    "API redirect refused; no retry was attempted.": "redirect_refused",
+    "Model refused the request or content was filtered. No retry was attempted.": "refused",
+    "API returned invalid streaming JSON. No retry was attempted.": "invalid_json",
+    "API returned an invalid streaming response. No retry was attempted.": "invalid_fields",
+    "API returned invalid streaming choices. No retry was attempted.": "invalid_fields",
+    "API returned an invalid streaming choice index. No retry was attempted.": "invalid_fields",
+    "API returned an invalid streaming delta. No retry was attempted.": "invalid_fields",
+    "API returned an invalid streaming role. No retry was attempted.": "invalid_fields",
+    "API returned invalid streaming content. No retry was attempted.": "invalid_fields",
+    "API returned an unsupported streaming finish reason. No retry was attempted.": "invalid_fields",
+    "API did not return an event stream. No retry was attempted.": "unsupported_stream",
+    "Streaming tool calls are unsupported. No retry was attempted.": "unsupported_stream",
+    "Stream ended without a complete valid grading answer. No retry was attempted.": "incomplete_stream",
+}
+
+
+def failure_diagnostic(part):
+    """Return only a fixed code/stage/status, never saved response or error text."""
+    if part.get("status") == "ok":
+        missing = (part.get("formatting") or {}).get("missing_answer_ids", [])
+        return {"code": "missing_answer" if missing else "successful", "stage": None, "http_status": None}
+    if part.get("blocked_by"):
+        return {"code": "blocked", "stage": None, "http_status": None}
+    if part.get("status") not in {"failed", "invalid_output", "truncated"} or part.get("api_calls", 0) == 0:
+        return {"code": "unknown", "stage": None, "http_status": None}
+    stage = "solver"
+    request = part.get("solver_request") or part
+    if request.get("status") == "ok" and part.get("formatting") is not None:
+        stage, request = "formatter", part["formatting"]
+    error = request.get("error") or part.get("error")
+    match = _HTTP.fullmatch(error) if isinstance(error, str) else None
+    if match:
+        status = int(match.group(1))
+        return {"code": "http_504" if status == 504 else "http_error", "stage": stage, "http_status": status}
+    code = _MESSAGES.get(error, "unknown") if isinstance(error, str) else "unknown"
+    if isinstance(error, str) and _TIMEOUT.fullmatch(error):
+        code = "timeout"
+    return {"code": code, "stage": stage, "http_status": None}
+
+
+def retry_candidates(run):
+    """Describe safe failure roots and their dependency closure using IDs only."""
+    if (run.get("execution_mode") != "markdown_subquestions" or run.get("markdown_preflight_error")
+            or not (run.get("subquestion_plan") or {}).get("questions")):
+        return []
+    from .markdown_subquestion_runs import retry_affected_ids
+    questions = run["subquestion_plan"]["questions"]
+    parts = {part["question_id"]: part for part in run.get("markdown_results", [])}
+    result = []
+    for question in questions:
+        identifier = question["id"]
+        part = parts.get(identifier, {})
+        diagnostic = failure_diagnostic(part)
+        if diagnostic["code"] == "successful":
+            continue
+        reason = diagnostic["code"] if diagnostic["code"] in {"http_504", "unknown", "blocked", "missing_answer"} else None
+        affected = sorted(retry_affected_ids(run, identifier))
+        if reason is None and any(parts.get(dependency, {}).get("status") != "ok" for dependency in question["depends_on"]):
+            reason = "blocked"
+        if reason is None:
+            for target in affected:
+                other = failure_diagnostic(parts.get(target, {}))
+                if other["code"] in {"successful", "missing_answer", "http_504", "unknown"}:
+                    reason = "affected_" + other["code"]
+                    break
+        result.append({"question_id": identifier, **diagnostic, "eligible": reason is None,
+                       "excluded_reason": reason, "affected_question_ids": affected})
+    return result
