@@ -591,10 +591,11 @@ class BatchManager:
             return self._public(self._records[identifier])
 
     def retry_unfinished_grading(self, payload):
-        """Explicitly recover only missing checkpoints after an interrupted grade.
+        """Recover unfinished grading without replacing substantive saved grades.
 
-        Recovery is scoped once per item. Repeating the request cannot create a
-        second child, expand its targets or replenish any question's attempts.
+        A targeted child can still contain its parent's failed result while its
+        replacement is in flight. Adopt each uniquely matched child once; a
+        later interruption may recover a newer child without resetting history.
         The existing retry worker copies the frozen reference inputs and saved
         grades; each subsequent child is adopted by this campaign as usual.
         """
@@ -616,7 +617,7 @@ class BatchManager:
             changed = False
             for value in payload["item_ids"]:
                 item = by_id[value]
-                if item["_grading_recovery_targets"]:
+                if item["_grading_recovery_targets"] and item["status"] != "interrupted":
                     continue  # Already accepted, including while a child is running.
                 if (item["status"] != "interrupted" or not item["run_id"]
                         or not item["_phase_started_at"] or item["retry_phase"] == "solver"):
@@ -626,34 +627,54 @@ class BatchManager:
                 assessment = self._assessment(record, item, {})
                 if assessment["status"] != "running":
                     raise HarnessError("The interrupted grading checkpoint is already finished.")
-                present = {result["question_id"] for result in assessment.get("results", [])}
+                results = {result["question_id"]: result for result in assessment.get("results", [])}
                 missing = [case["question_id"] for case in assessment["cases"]
-                           if case["question_id"] not in present]
-                if not missing:
+                           if case["question_id"] not in results]
+                target = item["retry_question_id"] if item["retry_phase"] == "grading" else None
+                new_result_ids = None
+                if target is not None:
+                    if target not in {case["question_id"] for case in assessment["cases"]}:
+                        raise HarnessError("The interrupted grading target is absent from its saved inputs.")
+                    previous = self.app.assessment_store.get(item["assessment_id"])
+                    frozen_fields = ("cases", "materials", "input_sha256", "grading_context", "printed_marking")
+                    if any(assessment.get(field) != previous.get(field) for field in frozen_fields):
+                        raise HarnessError("The interrupted grading retry changed its frozen inputs.")
+                    old_results = {result["question_id"]: result for result in previous.get("results", [])}
+                    if ({key: value for key, value in results.items() if key != target}
+                            != {key: value for key, value in old_results.items() if key != target}):
+                        raise HarnessError("The interrupted grading retry changed unrelated saved grades.")
+                    result = results.get(target)
+                    if (result is not None and result.get("status") != "failed"
+                            and result.get("verdict") != "unassessable"):
+                        raise HarnessError("The interrupted grading target already has a substantive saved grade.")
+                    # The worker copies old results before requesting a fresh
+                    # verdict. An unchanged copy is not a new usage checkpoint.
+                    new_result_ids = {target} if result is not None and result != old_results.get(target) else set()
+                    missing = [target]
+                elif not missing:
                     raise HarnessError("This grading checkpoint has no unfinished answers.")
-                # A targeted retry must never be mistaken for a fresh initial
-                # pass, whose saved results could otherwise be counted twice.
-                if item["retry_phase"] == "grading" and missing != [item["retry_question_id"]]:
-                    raise HarnessError("The interrupted grading targets cannot be identified unambiguously.")
                 if any(attempt["assessment_id"] == assessment["id"] for attempt in item["attempts"]["grading"]):
                     raise HarnessError("This grading checkpoint has already been accounted for.")
-                self._record_grading_attempt(item, assessment)
+                self._record_grading_attempt(item, assessment, new_result_ids=new_result_ids, interrupted=True)
                 # Pending model calls have no result/usage checkpoint. Count
                 # their interrupted pass conservatively without inventing
                 # usage or API-call totals for requests that never returned.
                 for question_id in missing:
-                    count = item["grading_attempt_counts"].get(question_id, 0) + 1
+                    recorded = question_id in item["attempts"]["grading"][-1]["question_ids"]
+                    count = item["grading_attempt_counts"].get(question_id, 0) + (0 if recorded else 1)
                     if record["grading_retry_policy"] == "bounded" and count >= MAX_QUESTION_ATTEMPTS:
                         raise HarnessError("An unfinished answer has no grading retries remaining.")
                     item["grading_attempt_counts"][question_id] = count
-                item["attempts"]["grading"][-1]["question_ids"].extend(missing)
+                    if not recorded:
+                        item["attempts"]["grading"][-1]["question_ids"].append(question_id)
                 item["assessment_id"] = assessment["id"]
-                item["_grading_recovery_targets"] = missing
+                item["_grading_recovery_targets"] = list(dict.fromkeys([*item["_grading_recovery_targets"], *missing]))
                 score = assessment.get("exam_score")
                 item["score"] = {key: deepcopy(value) for key, value in score.items()
                                  if key in SCORE_FIELDS} if score else None
                 item.update(job_id=None, error=None, finished_at=None)
-                self._queue_grading_retry(item, assessment, policy=record["grading_retry_policy"])
+                if not self._queue_grading_retry(item, assessment, policy=record["grading_retry_policy"], target_id=target):
+                    raise HarnessError("This interrupted grade has no eligible continuation under its retry policy.")
                 changed = True
             if changed:
                 self._save(record)
@@ -871,10 +892,11 @@ class BatchManager:
             return True
         return False
 
-    def _record_grading_attempt(self, item, assessment, *, policy="bounded"):
+    def _record_grading_attempt(self, item, assessment, *, policy="bounded", new_result_ids=None, interrupted=False):
         retry = item["retry_phase"] == "grading"
         results = [result for result in assessment.get("results", [])
-                   if not retry or result["question_id"] == item["retry_question_id"]]
+                   if (not retry or result["question_id"] == item["retry_question_id"])
+                   and (new_result_ids is None or result["question_id"] in new_result_ids)]
         attempted = [result["question_id"] for result in results if result.get("question_id")]
         if policy == "until_graded":
             # Missing checkpoints count as an attempted pass too, but no token
@@ -887,7 +909,8 @@ class BatchManager:
         requests = results if retry else [*results, *assessment.get("printed_marking", {}).get("batches", [])]
         item["attempts"]["grading"].append({"assessment_id": assessment["id"], "question_id": item["retry_question_id"],
                                              "question_ids": attempted,
-                                             "status": assessment["status"], "usage": _usage(requests),
+                                             "status": "interrupted" if interrupted else assessment["status"],
+                                             "usage": {"input_tokens": None, "output_tokens": None} if interrupted else _usage(requests),
                                              "api_calls": sum(result.get("api_calls", 0) for result in requests),
                                              "latency_seconds": sum(result.get("latency_seconds", 0) for result in requests)})
         item["grading"] = _grading_summary(assessment)
@@ -897,7 +920,7 @@ class BatchManager:
         self._clear_retry(item)
 
     @staticmethod
-    def _queue_grading_retry(item, assessment, *, policy="bounded"):
+    def _queue_grading_retry(item, assessment, *, policy="bounded", target_id=None):
         results = {result.get("question_id"): result for result in assessment.get("results", [])}
         continuous = policy == "until_graded"
         targets = (list(dict.fromkeys([*(case["question_id"] for case in assessment.get("cases", [])
@@ -905,6 +928,8 @@ class BatchManager:
                    else item.get("_grading_recovery_targets") or list(results))
         if continuous:
             targets.sort(key=lambda identifier: item["grading_attempt_counts"].get(identifier, 0))
+        if target_id is not None:
+            targets = [identifier for identifier in targets if identifier == target_id]
         for identifier in targets:
             result = results.get(identifier)
             count = item["grading_attempt_counts"].get(identifier, 0)

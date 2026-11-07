@@ -87,6 +87,139 @@ class GradingRecoveryTests(unittest.TestCase):
         with patch("eth_harness.exam_batches._now", return_value=ready):
             self.manager.tick()
 
+    def targeted_checkpoint(self, *, verdict="failed", initial=True):
+        """Mirror a retry worker's first write: old results are still present."""
+        if initial:
+            self.parent["results"] = [self.result(case["question_id"]) for case in self.parent["cases"]]
+            self.parent["results"][0].update(status="needs_review", verdict="partially_correct")
+            self.parent["results"][1].update(status="failed" if verdict == "failed" else "needs_review",
+                                              verdict="unassessable")
+            self.parent["status"] = "partial"
+            self.app.jobs["2"].update(status="done", assessment_id=self.parent["id"])
+            self.manager.enable_continuous_grading(self.batch["id"])
+            self.manager.tick()
+        self.launch_due_retry()
+        item = self.manager._records[self.batch["id"]]["items"][0]
+        parent = self.app.assessment_store.get(item["assessment_id"])
+        child = deepcopy(parent)
+        child.update(id="assessment_" + format(len(self.app.calls), "032x"),
+                     parent_id=parent["id"], status="running", created_at=item["_phase_started_at"])
+        self.app.assessment_store.assessments[child["id"]] = child
+        return child
+
+    def assert_retained_target_recovers(self, verdict):
+        child = self.targeted_checkpoint(verdict=verdict)
+        before = deepcopy(self.item())
+        saved = deepcopy(child)
+        self.restart()
+        accepted = self.manager.retry_unfinished_grading(self.payload)
+        item = self.item()
+        self.assertEqual(item["status"], "queued_grading")
+        self.assertEqual(item["assessment_id"], child["id"])
+        self.assertEqual(item["retry_question_id"], "old_failed")
+        self.assertEqual(item["grading_attempt_counts"], {**before["grading_attempt_counts"], "old_failed": 2})
+        self.assertEqual(item["attempts"]["grading"][:-1], before["attempts"]["grading"])
+        attempt = item["attempts"]["grading"][-1]
+        self.assertEqual(attempt["question_ids"], ["old_failed"])
+        self.assertEqual(attempt["api_calls"], 0)
+        self.assertEqual(attempt["usage"], {"input_tokens": None, "output_tokens": None})
+        self.assertEqual(self.manager.retry_unfinished_grading(self.payload), accepted)
+        self.restart()  # Unknown POST outcome followed by a restart before launching.
+        self.assertEqual(self.manager.retry_unfinished_grading(self.payload)["items"], accepted["items"])
+        self.launch_due_retry()
+        final = self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.item()["status"], "complete")
+        self.assertEqual(final["cases"], saved["cases"])
+        self.assertEqual(final["materials"], saved["materials"])
+        self.assertEqual([result for result in final["results"] if result["question_id"] != "old_failed"],
+                         [result for result in saved["results"] if result["question_id"] != "old_failed"])
+        self.assertEqual(child, saved)
+        self.assertNotIn(SECRET, json.dumps(accepted))
+
+    def test_interrupted_targeted_retry_recovers_retained_failed_result(self):
+        self.assert_retained_target_recovers("failed")
+
+    def test_interrupted_targeted_retry_recovers_retained_unassessable_result(self):
+        self.assert_retained_target_recovers("unassessable")
+
+    def test_targeted_recovery_counts_new_failed_checkpoint_once(self):
+        child = self.targeted_checkpoint()
+        child["results"][1]["usage"] = {"input_tokens": 31, "output_tokens": 41}
+        self.restart()
+        self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(self.item()["grading_attempt_counts"]["old_failed"], 2)
+        attempt = self.item()["attempts"]["grading"][-1]
+        self.assertEqual(attempt["question_ids"], ["old_failed"])
+        self.assertEqual(attempt["api_calls"], 3)
+
+    def test_bounded_unassessable_recovery_is_rejected_without_partial_mutation(self):
+        self.targeted_checkpoint(verdict="unassessable")
+        record = self.manager._records[self.batch["id"]]
+        record["grading_retry_policy"] = "bounded"
+        self.manager._save(record)
+        self.restart()
+        before = deepcopy(self.item())
+        with self.assertRaisesRegex(HarnessError, "no eligible continuation"):
+            self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(self.item(), before)
+
+    def test_repeated_bounded_interruption_preserves_other_authorized_missing_targets(self):
+        self.restart()
+        self.manager.retry_unfinished_grading(self.payload)
+        self.manager.tick()
+        stored = self.manager._records[self.batch["id"]]["items"][0]
+        child = deepcopy(self.parent)
+        child.update(id="assessment_" + "3".zfill(32), parent_id=self.parent["id"],
+                     created_at=stored["_phase_started_at"])
+        self.app.assessment_store.assessments[child["id"]] = child
+        self.restart()
+        self.manager.retry_unfinished_grading(self.payload)
+        self.manager.tick()
+        self.assertEqual(self.app.calls[-1][1]["question_id"], "missing_a")
+        self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.app.calls[-1][1]["question_id"], "missing_b")
+        self.finish_retry()
+        self.manager.tick()
+        self.assertEqual(self.item()["grading_attempt_counts"],
+                         {"done": 1, "old_failed": 1, "missing_a": 3, "missing_b": 2})
+        self.assertEqual(self.item()["status"], "partial")
+
+    def test_later_targeted_interruption_reuses_new_child_without_resetting_history_or_cap(self):
+        self.targeted_checkpoint()
+        self.restart()
+        self.manager.retry_unfinished_grading(self.payload)
+        for count in (3, 4):
+            previous = deepcopy(self.item())
+            child = self.targeted_checkpoint(initial=False)
+            self.restart()
+            accepted = self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item()["assessment_id"], child["id"])
+            self.assertEqual(self.item()["grading_attempt_counts"]["old_failed"], count)
+            self.assertEqual(self.item()["attempts"]["grading"][:-1], previous["attempts"]["grading"])
+            self.assertEqual(self.manager.retry_unfinished_grading(self.payload), accepted)
+        self.assertEqual(self.manager.get(self.batch["id"])["grading_retry_policy"], "until_graded")
+        self.assertEqual(sum(kind == "solver" for kind, _ in self.app.calls), 1)
+
+    def test_targeted_recovery_rejects_substantive_or_changed_unrelated_grades_and_inputs(self):
+        child = self.targeted_checkpoint()
+        self.restart()
+        original = deepcopy(child)
+        before = deepcopy(self.item())
+        for mutate in (
+            lambda record: record["results"][1].update(status="needs_review", verdict="partially_correct"),
+            lambda record: record["results"][0].update(verdict="incorrect"),
+            lambda record: record["cases"][0].update(reference_solution="Changed synthetic reference"),
+            lambda record: record.update(parent_id="assessment_" + "f" * 32),
+        ):
+            changed = deepcopy(original)
+            mutate(changed)
+            self.app.assessment_store.assessments[child["id"]] = changed
+            with self.assertRaises(HarnessError):
+                self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item(), before)
+
     def test_continuous_grading_requeues_exhausted_and_missing_cases_fairly(self):
         self.prepare_exhausted_grading()
         original = deepcopy(self.parent)
