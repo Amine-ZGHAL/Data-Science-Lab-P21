@@ -27,6 +27,39 @@ class BatchHTTPTests(UIHTTPTests):
             "batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8",
             "accepted_count": 1,
         }
+        self.manager.authorize_missing_solving.return_value = {"id": "batch_fixture", "status": "running"}
+
+    def test_missing_solver_resume_requires_local_session_and_exact_selection(self):
+        path = "/api/exam-batches-solver-missing"
+        payload = {"batch_id": "batch_fixture", "item_id": "selected_entry", "question_ids": ["A", "B"],
+                   "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        for authenticated, headers, data in (
+            (False, {}, payload), (True, {"Origin": "https://example.invalid"}, payload),
+            (True, {"Sec-Fetch-Site": "cross-site"}, payload),
+            (True, {"Host": "localhost:8765"}, payload),
+            (True, {}, {key: value for key, value in payload.items() if key != "question_ids"}),
+            (True, {}, {**payload, "reset_attempts": True}),
+            (True, {}, {**payload, "question": "SYNTHETIC-PRIVATE-QUESTION"}),
+        ):
+            status, _, body = self.request(path, "POST", data, authenticated=authenticated, headers=headers)
+            self.assertEqual(status, 400)
+            self.assertNotIn(self.app.token.encode(), body)
+            self.assertNotIn(b"SYNTHETIC-PRIVATE-QUESTION", body)
+        self.manager.authorize_missing_solving.assert_not_called()
+        for _ in range(2):
+            status, headers, body = self.request(path, "POST", payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertEqual(json.loads(body), self.manager.authorize_missing_solving.return_value)
+        self.assertEqual(self.manager.authorize_missing_solving.call_args_list, [call(payload), call(payload)])
+
+    def test_missing_solver_resume_errors_do_not_expose_private_details(self):
+        payload = {"batch_id": "batch_fixture", "item_id": "selected_entry", "question_ids": ["A"],
+                   "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}
+        self.manager.authorize_missing_solving.side_effect = RuntimeError("SYNTHETIC-PRIVATE-ERROR")
+        status, _, body = self.request("/api/exam-batches-solver-missing", "POST", payload)
+        self.assertEqual(status, 400)
+        self.assertNotIn(b"SYNTHETIC-PRIVATE-ERROR", body)
 
     def test_non_504_solver_retry_routes_require_local_session(self):
         payload = {"batch_id": "batch_fixture", "request_id": "368f67e1-4999-4b51-b7c1-e936769757f8"}

@@ -1072,6 +1072,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id", "request_id"}:
                         raise HarnessError("Select a saved batch and a retry request identifier for its non-504 solver failures.")
                     result = app.batch_manager.authorize_solver_retries(payload)
+                elif self.path == "/api/exam-batches-solver-missing":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_id", "question_ids", "request_id"}:
+                        raise HarnessError("Select one saved batch entry and its unattempted subquestions to resume.")
+                    result = app.batch_manager.authorize_missing_solving(payload)
                 elif self.path == "/api/exam-batches-retry-unfinished":
                     if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
                         raise HarnessError("Select the interrupted batch entries whose unfinished grades should resume.")

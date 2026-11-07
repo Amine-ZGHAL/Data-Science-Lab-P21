@@ -568,6 +568,87 @@ class BatchManager:
             self._wake.set()
             return self._public(record)
 
+    def authorize_missing_solving(self, payload):
+        """Authorize only selected, genuinely unattempted groups in one entry.
+
+        This does not reinterpret unknown failures as missing work. The existing
+        explicit continuation state freezes a one-attempt ceiling and preserves
+        the original assessment for incremental grading of newly saved answers.
+        """
+        if (not isinstance(payload, dict)
+                or set(payload) != {"batch_id", "item_id", "question_ids", "request_id"}
+                or not _uuid(payload["request_id"]) or not _text(payload["item_id"])
+                or not isinstance(payload["question_ids"], list) or not payload["question_ids"]
+                or any(not _text(value) for value in payload["question_ids"])
+                or len(set(payload["question_ids"])) != len(payload["question_ids"])):
+            raise HarnessError("Select one campaign entry, distinct missing groups and a unique request ID.")
+        identifier, request_id = payload["batch_id"], payload["request_id"]
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            current = self._records[identifier]
+            for receipt in current["solver_retry_requests"]:
+                if receipt["request_id"] == request_id:
+                    if receipt["item_ids"] != [payload["item_id"]]:
+                        raise HarnessError("This retry request already belongs to another selection.")
+                    return self._public(current)
+            record = deepcopy(current)
+            item = next((entry for entry in record["items"] if entry["id"] == payload["item_id"]), None)
+            if item is None:
+                raise HarnessError("Select a solver entry from this campaign.")
+            if (item["status"] not in {"complete", "partial", "failed"} or item["_solver_retry"] is not None
+                    or item["retry_phase"] is not None or self._solver_conflict(item, self.app.status().get("active_jobs", []))):
+                raise HarnessError("Wait for this entry's current work before continuing missing groups.")
+            run = self._run(item)
+            if (run["status"] == "running" or not item["exam_sha256"]
+                    or run.get("exam_sha256") != item["exam_sha256"]):
+                raise HarnessError("Missing groups require a finished matching frozen solver checkpoint.")
+            from .solver_retry_policy import unattempted_retry_candidates
+            candidates = {row["question_id"]: row for row in unattempted_retry_candidates(run)}
+            selected = set(payload["question_ids"])
+            if not selected <= set(candidates):
+                raise HarnessError("Select only unattempted groups without saved results or answers.")
+            questions = run["subquestion_plan"]["questions"]
+            statuses = {part["question_id"]: part["status"] for part in run["markdown_results"]}
+            if (any(item["solver_attempt_counts"].get(target, 0) != 0 for target in selected)
+                    or any(not set(candidates[target]["affected_question_ids"]) <= selected for target in selected)
+                    or any(dependency not in selected and statuses.get(dependency) != "ok"
+                           for question in questions if question["id"] in selected for dependency in question["depends_on"])):
+                raise HarnessError("The missing-group selection would repeat or depend on excluded work.")
+            by_id = {question["id"]: question for question in questions}
+            roots = [target for target in selected if not selected.intersection(by_id[target]["depends_on"])]
+            closures = [set(candidates[root]["affected_question_ids"]) for root in roots]
+            if (not closures or set.union(*closures) != selected
+                    or any(dependency not in affected and statuses.get(dependency) != "ok"
+                           for affected in closures for target in affected for dependency in by_id[target]["depends_on"])):
+                # Each targeted retry executes its complete dependency closure.
+                # A shared descendant cannot wait on another missing root that
+                # is outside that operation's execution set.
+                raise HarnessError("The missing groups require prerequisites outside a safe targeted continuation.")
+            if not item["assessment_id"] or record["reference_policy"] != "solution_pdf":
+                raise HarnessError("Continue missing groups from their saved official assessment.")
+            assessment = self.app.assessment_store.get(item["assessment_id"])
+            if (assessment["run_id"] != item["run_id"] or assessment["status"] == "running"
+                    or assessment.get("kind", "grading") != "grading"
+                    or (record["grader_model"] and assessment["model"] != record["grader_model"])):
+                raise HarnessError("Wait for a valid finished assessment before continuing missing groups.")
+            item["_solver_retry"] = {"request_id": request_id,
+                                      "remaining": [question["id"] for question in questions if question["id"] in selected],
+                                      "ceilings": {target: 1 for target in selected},
+                                      "assessment_id": item["assessment_id"]}
+            item["_solver_recovery_targets"] = []
+            self._clear_retry(item)
+            if not self._queue_solver_retry(item, run):
+                raise HarnessError("The missing groups no longer have a safe continuation.")
+            item.update(error=None, finished_at=None)
+            record["solver_retry_requests"].append({"request_id": request_id, "created_at": _now(),
+                                                     "item_ids": [item["id"]]})
+            self._save(record)
+            self._records[identifier] = record
+            self._wake.set()
+            return self._public(record)
+
     def retry_unfinished_solving(self, payload):
         """Adopt an interrupted solver checkpoint and continue only unresolved work.
 
@@ -987,8 +1068,19 @@ class BatchManager:
     def _queue_solver_retry(item, run):
         explicit = item.get("_solver_retry")
         if explicit is not None:
-            from .solver_retry_policy import retry_candidates
+            from .solver_retry_policy import retry_candidates, unattempted_retry_candidates
             eligible = {row["question_id"]: row for row in retry_candidates(run) if row["eligible"]}
+            # Existing non-504 requests cannot select absent groups. A separate
+            # missing-group authorization freezes their zero-count ceiling at 1.
+            statuses = {part["question_id"]: part["status"] for part in run.get("markdown_results", [])}
+            questions = {question["id"]: question for question in (run.get("subquestion_plan") or {}).get("questions", [])}
+            for row in unattempted_retry_candidates(run):
+                affected = row["affected_question_ids"]
+                if (all(explicit["ceilings"].get(target) == 1 and item["solver_attempt_counts"].get(target, 0) == 0
+                        for target in affected)
+                        and all(dependency in affected or statuses.get(dependency) == "ok"
+                                for target in affected for dependency in questions[target]["depends_on"])):
+                    eligible[row["question_id"]] = row
             while explicit["remaining"]:
                 identifier = explicit["remaining"].pop(0)
                 candidate = eligible.get(identifier)

@@ -105,3 +105,33 @@ def retry_candidates(run):
         result.append({"question_id": identifier, **diagnostic, "eligible": reason is None,
                        "excluded_reason": reason, "affected_question_ids": affected})
     return result
+
+
+def unattempted_retry_candidates(run):
+    """Describe absent groups whose whole retry closure has no saved work.
+
+    Unlike failure retries, this is only for a separately authorized first
+    attempt. A saved result of any status is excluded, as is an answer without
+    a matching result. Recorded campaign counts are checked by the caller.
+    """
+    if (run.get("execution_mode") != "markdown_subquestions" or run.get("markdown_preflight_error")
+            or not (run.get("subquestion_plan") or {}).get("questions")):
+        return []
+    from .markdown_subquestion_runs import retry_affected_ids
+    questions = run["subquestion_plan"]["questions"]
+    parts = {part["question_id"] for part in run.get("markdown_results", [])}
+    answers = {answer["id"] for answer in run.get("answers", [])}
+    by_id = {question["id"]: question for question in questions}
+    result = []
+    for question in questions:
+        identifier = question["id"]
+        affected = retry_affected_ids(run, identifier)
+        if affected & parts:
+            continue
+        answer_ids = {target if "answer_labels" not in by_id[target] else target + "_part_" + str(index)
+                      for target in affected
+                      for index in range(1, len(by_id[target].get("answer_labels", [""])) + 1)}
+        if answers & answer_ids:
+            continue
+        result.append({"question_id": identifier, "affected_question_ids": sorted(affected)})
+    return result
