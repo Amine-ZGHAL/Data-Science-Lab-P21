@@ -17,6 +17,7 @@ import threading
 import uuid
 
 from .exams import EXAM_ID, RUN_ID, _no_symlinks, _read_text
+from .python_solver import PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
 from .storage import HarnessError, strict_json
 
 
@@ -41,7 +42,12 @@ ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run
 REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
 GRADING_RETRY_POLICIES = {"bounded", "until_graded"}
 CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
+REASONING_CONFIG_FIELDS = {"reasoning_effort"}
 SOLVER_PROVENANCE_FIELDS = {"execution_mode", "answer_formatting_policy", "formatter_model", "subquestion_policy"}
+PYTHON_CONFIG_FIELDS = {"solver_pipeline", "python_settings"}
+PYTHON_SUMMARY_FIELDS = PYTHON_CONFIG_FIELDS | {"python_policy", "python_counts"}
+PYTHON_COUNTERS = {"model_calls", "http_attempts", "python_calls", "python_failures"}
+PYTHON_GRADER_MODEL = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 SOLVER_START_ERROR = "The solver could not start. Check exam availability and model configuration."
 GRADING_HISTORY_FIELDS = {"reference_policy", "assessment_id", "grading", "score", "human_score",
                           "attempts", "attempt_counts"}
@@ -63,13 +69,59 @@ def _uuid(value):
         return False
 
 
+def _python_settings(payload):
+    """Return validated opt-in settings; old campaigns remain baseline-shaped."""
+    pipeline = payload.get("solver_pipeline", "baseline")
+    if pipeline not in ("baseline", "qwen_python"):
+        raise HarnessError("Select the baseline or Qwen Python solver pipeline.")
+    if pipeline == "baseline":
+        if "python_settings" in payload:
+            raise HarnessError("Python limits require the Qwen Python pipeline.")
+        return None
+    settings = payload.get("python_settings", {"max_model_calls": 8, "max_python_calls": 6})
+    if (not isinstance(settings, dict) or set(settings) != {"max_model_calls", "max_python_calls"}
+            or type(settings["max_model_calls"]) is not int or not 1 <= settings["max_model_calls"] <= 100
+            or type(settings["max_python_calls"]) is not int or not 0 <= settings["max_python_calls"] <= 100):
+        raise HarnessError("Use 1..100 model calls and 0..100 Python calls per numbered question.")
+    return deepcopy(settings)
+
+
+def _validate_python_campaign(payload):
+    settings = _python_settings(payload)
+    if settings is not None and (payload.get("models") != [QWEN_SOLVER_MODEL]
+                                 or payload.get("grader_model") != PYTHON_GRADER_MODEL
+                                 or payload.get("reference_policy", "solution_pdf") != "solution_pdf"):
+        raise HarnessError("Qwen Python campaigns require Qwen as solver, DeepSeek as grader and official solution PDFs.")
+    return settings
+
+
+def _reasoning_effort(payload):
+    """Validate an optional Standard solver setting without changing old records."""
+    effort = payload.get("reasoning_effort")
+    if effort is None:
+        return None
+    if not isinstance(effort, str) or effort not in ("low", "high", "max"):
+        raise HarnessError("Choose provider default, low, high or max reasoning effort.")
+    if payload.get("solver_pipeline", "baseline") != "baseline":
+        raise HarnessError("The Python pipeline uses provider-default reasoning.")
+    models = payload.get("models")
+    if (not isinstance(models, list) or not models
+            or any(not isinstance(model, str)
+                   or model.rsplit("/", 1)[-1].casefold() not in {"glm-5.3", "glm-5.3-flash"}
+                   for model in models)):
+        raise HarnessError("Explicit reasoning effort requires GLM-5.3 or GLM-5.3-Flash solvers.")
+    return effort
+
+
 def creation_reference_policy(payload):
     """Validate the creation envelope without loading exams or starting work."""
     if (not isinstance(payload, dict)
             or not CREATE_FIELDS <= set(payload)
-            or not set(payload) <= CREATE_FIELDS | {"reference_policy", "grading_retry_policy"}):
+            or not set(payload) <= CREATE_FIELDS | {"reference_policy", "grading_retry_policy"} | PYTHON_CONFIG_FIELDS | REASONING_CONFIG_FIELDS):
         raise HarnessError("Select a campaign name, available exams, distinct models and a grader model.")
-    policy = payload.get("reference_policy", "available_materials")
+    settings = _validate_python_campaign(payload)
+    _reasoning_effort(payload)
+    policy = payload.get("reference_policy", "solution_pdf" if settings is not None else "available_materials")
     if not isinstance(policy, str) or policy not in REFERENCE_POLICIES:
         raise HarnessError("Select available materials or official solution PDFs for campaign grading.")
     retry_policy = payload.get("grading_retry_policy", "until_graded")
@@ -102,7 +154,7 @@ def _solver_summary(run):
         blocked = {part["question_id"] for part in parts if part.get("blocked_by")}
         blocked_count = sum(len(question["answer_labels"]) for question in plan["questions"]
                             if question["id"] in blocked)
-    return {"status": run["status"], "answer_count": sum(answer["id"] not in missing_answers for answer in run.get("answers", [])),
+    summary = {"status": run["status"], "answer_count": sum(answer["id"] not in missing_answers for answer in run.get("answers", [])),
             "execution_mode": run.get("execution_mode"),
             "answer_formatting_policy": run.get("answer_formatting_policy"),
             "formatter_model": run.get("formatter_model"), "subquestion_policy": plan.get("policy"),
@@ -112,6 +164,60 @@ def _solver_summary(run):
             "blocked_count": blocked_count,
             "usage": {key: run.get("usage", {}).get(key) for key in ("input_tokens", "output_tokens")},
             "latency_seconds": run.get("latency_seconds"), "api_calls": run.get("api_calls")}
+    if run.get("solver_pipeline") == "qwen_python":
+        summary.update({key: deepcopy(run.get(key)) for key in PYTHON_SUMMARY_FIELDS})
+        _validate_python_summary(summary, _python_settings(run))
+    if run.get("reasoning_effort") is not None:
+        summary["reasoning_effort"] = run["reasoning_effort"]
+    return summary
+
+
+def _validate_python_summary(solver, settings):
+    if (solver.get("solver_pipeline") != "qwen_python" or solver.get("python_settings") != settings
+            or solver.get("python_policy") != PYTHON_SOLVER_POLICY
+            or not isinstance(solver.get("python_counts"), dict)
+            or set(solver["python_counts"]) != PYTHON_COUNTERS
+            or any(type(value) is not int or value < 0 for value in solver["python_counts"].values())
+            or solver.get("execution_mode") != "markdown_subquestions"
+            or solver.get("answer_formatting_policy") != "verbatim-answer-format-v1"
+            or solver.get("formatter_model") != QWEN_SOLVER_MODEL):
+        raise HarnessError("Invalid campaign Python solver provenance or counters.")
+    # A failed splitter has no numbered plan yet. Keep that genuine failed
+    # preparation visible, while requiring a plan for any solver activity.
+    preparation_failed = (solver.get("status") == "failed"
+                          and solver.get("subquestion_policy") is None
+                          and solver.get("question_count") is None
+                          and all(solver.get(key) == 0 for key in
+                                  ("answer_count", "completed_count", "failed_count", "blocked_count"))
+                          and not any(solver["python_counts"].values()))
+    if solver.get("subquestion_policy") != "markdown-numbered-groups-v1" and not preparation_failed:
+        raise HarnessError("Invalid campaign Python solver provenance or counters.")
+
+
+def _python_attempt_counts(run, parts, *, selected=False):
+    if not selected:
+        return deepcopy(run["python_counts"])
+    counts = dict.fromkeys(PYTHON_COUNTERS, 0)
+    for part in parts:
+        if part.get("solver_reused"):
+            continue
+        values = ((part.get("solver_request") or {}).get("python_metrics") or {}).get("counts")
+        if (not isinstance(values, dict) or set(values) != PYTHON_COUNTERS
+                or any(type(value) is not int or value < 0 for value in values.values())):
+            raise HarnessError("Python retry counters are unavailable for the selected solver work.")
+        for key in counts:
+            counts[key] += values[key]
+    return counts
+
+
+def _check_solver_pipeline(record, run):
+    settings = _python_settings(record)
+    if settings is not None:
+        _validate_python_summary(_solver_summary(run), settings)
+    elif run.get("solver_pipeline", "baseline") != "baseline":
+        raise HarnessError("The saved solver pipeline does not match this campaign.")
+    if run.get("reasoning_effort") != record.get("reasoning_effort"):
+        raise HarnessError("The saved solver reasoning effort does not match this campaign.")
 
 
 def _new_solver_requests(parts):
@@ -236,13 +342,19 @@ class BatchManager:
 
     @staticmethod
     def _validate(record, identifier):
-        if (not isinstance(record, dict) or set(record) != RECORD_FIELDS or record.get("id") != identifier
+        if (not isinstance(record, dict) or not RECORD_FIELDS <= set(record)
+                or set(record) - RECORD_FIELDS - REASONING_CONFIG_FIELDS not in (set(), PYTHON_CONFIG_FIELDS)
+                or record.get("id") != identifier
                 or record.get("schema_version") != 1 or not _text(record.get("name"))
                 or not isinstance(record.get("items"), list) or not record["items"]
                 or not isinstance(record.get("exams"), list) or not isinstance(record.get("models"), list)
                 or record.get("reference_policy") not in REFERENCE_POLICIES
                 or record.get("grading_retry_policy") not in GRADING_RETRY_POLICIES):
             raise HarnessError("Invalid campaign record.")
+        python_settings = _validate_python_campaign(record)
+        reasoning_effort = _reasoning_effort(record)
+        if PYTHON_CONFIG_FIELDS <= set(record) and python_settings is None:
+            raise HarnessError("Only Python campaigns may persist Python settings.")
         receipts = record["solver_retry_requests"]
         if not isinstance(receipts, list):
             raise HarnessError("Invalid explicit solver retry history.")
@@ -353,17 +465,32 @@ class BatchManager:
                 for attempt in item["attempts"][phase]:
                     fields = {"run_id" if phase == "solver" else "assessment_id", "question_id", "question_ids",
                               "status", "usage", "latency_seconds", "api_calls"}
+                    if phase == "solver" and python_settings is not None:
+                        fields |= {"python_counts"}
                     if not isinstance(attempt, dict) or set(attempt) != fields:
                         raise HarnessError("Campaign attempts may contain aggregate metadata only.")
+                    if phase == "solver" and python_settings is not None:
+                        counts = attempt["python_counts"]
+                        if (not isinstance(counts, dict) or set(counts) != PYTHON_COUNTERS
+                                or any(type(value) is not int or value < 0 for value in counts.values())):
+                            raise HarnessError("Campaign Python attempts may contain numeric counters only.")
             for key, fields in (("solver", {"status", "answer_count", "question_count", "completed_count", "failed_count", "blocked_count", "usage", "latency_seconds", "api_calls"} | SOLVER_PROVENANCE_FIELDS),
                                 ("grading", {"status", "model", "completed_count", "failed_count", "total", "usage", "latency_seconds", "api_calls", "modes", "voting_policy", "reference_count", "rubric_count"}),
                                 ("human_score", {"finalized", "points", "max_points", "percent"})):
+                if key == "solver" and python_settings is not None:
+                    fields |= PYTHON_SUMMARY_FIELDS
+                if key == "solver" and isinstance(item[key], dict) and "reasoning_effort" in item[key]:
+                    fields |= REASONING_CONFIG_FIELDS
                 if item[key] is not None and (not isinstance(item[key], dict) or set(item[key]) != fields):
                     raise HarnessError("Campaign reports may contain aggregate metadata only.")
             if item["solver"] is not None and any(
                     value is not None and (not _text(value) or len(value) > 512)
                     for key in SOLVER_PROVENANCE_FIELDS for value in (item["solver"][key],)):
                 raise HarnessError("Invalid campaign solver provenance.")
+            if item["solver"] is not None and item["solver"].get("reasoning_effort") != reasoning_effort:
+                raise HarnessError("Invalid campaign solver reasoning provenance.")
+            if python_settings is not None and item["solver"] is not None:
+                _validate_python_summary(item["solver"], python_settings)
         if pairs != {(exam, model) for exam in exam_ids for model in record["models"]}:
             raise HarnessError("The campaign matrix is incomplete.")
 
@@ -437,6 +564,12 @@ class BatchManager:
                   "grading_retry_policy": payload.get("grading_retry_policy", "until_graded"), "solver_retry_requests": [],
                   "exams": [{"exam_id": identifier, "label": catalog[identifier].get("title") or identifier}
                             for identifier in payload["exam_ids"]], "items": [], "summary": {}}
+        python_settings = _python_settings(payload)
+        if python_settings is not None:
+            record.update(solver_pipeline="qwen_python", python_settings=python_settings)
+        reasoning_effort = _reasoning_effort(payload)
+        if reasoning_effort is not None:
+            record["reasoning_effort"] = reasoning_effort
         # Complete different exams first so their reusable split plans can be
         # shared by later models without competing preparations of one exam.
         for model in payload["models"]:
@@ -711,6 +844,8 @@ class BatchManager:
                 for candidate in history:
                     if candidate.get("exam_id") != item["exam_id"] or candidate.get("model") != item["model"]:
                         continue
+                    if candidate.get("reasoning_effort") != record.get("reasoning_effort"):
+                        continue
                     if retry:
                         if (candidate.get("parent_id") != item["run_id"]
                                 or candidate.get("retried_part") != {"question_id": item["retry_question_id"]}):
@@ -726,6 +861,7 @@ class BatchManager:
                 if len(matches) != 1:
                     raise HarnessError("No unique saved solver checkpoint matches this interrupted launch.")
                 run = self.app.exam_store.run(matches[0])
+                _check_solver_pipeline(record, run)
                 if (run.get("execution_mode") != "markdown_subquestions"
                         or not (run.get("subquestion_plan") or {}).get("questions")
                         or run.get("markdown_preflight_error")):
@@ -1037,6 +1173,8 @@ class BatchManager:
         requested = [part for part in parts if part.get("api_calls", 0) > 0
                      and (not retry or part["question_id"] in item["_retry_affected"])
                      and (new_part_ids is None or part["question_id"] in new_part_ids)]
+        python_counts = (_python_attempt_counts(run, requested, selected=retry or new_part_ids is not None)
+                         if run.get("solver_pipeline") == "qwen_python" else None)
         new_requests = _new_solver_requests(requested)
         previous_parts = {}
         if retry and any(part.get("solver_reused") for part in requested):
@@ -1059,9 +1197,15 @@ class BatchManager:
                                             else _usage(new_requests) if retry else deepcopy(run.get("usage", {})),
                                             "api_calls": sum(part["api_calls"] for part in new_requests) if retry else run.get("api_calls", 0),
                                             "latency_seconds": max(0, run.get("latency_seconds", 0) - (previous_latency or 0))})
+        if python_counts is not None:
+            item["attempts"]["solver"][-1]["python_counts"] = python_counts
         item["solver"] = _solver_summary(run)
         item["solver"].update(usage=_usage(item["attempts"]["solver"]),
                                api_calls=sum(attempt["api_calls"] for attempt in item["attempts"]["solver"]))
+        if run.get("solver_pipeline") == "qwen_python":
+            item["solver"]["python_counts"] = {
+                key: sum(attempt["python_counts"][key] for attempt in item["attempts"]["solver"])
+                for key in PYTHON_COUNTERS}
         self._clear_retry(item)
 
     @staticmethod
@@ -1204,6 +1348,7 @@ class BatchManager:
             parent_id = item["run_id"]
             item["run_id"] = job["run_id"]
             run = self._run(item)
+            _check_solver_pipeline(record, run)
             if item["retry_phase"] == "solver" and run.get("parent_id") != parent_id:
                 raise HarnessError("The solver retry did not return a child of the expected run.")
             item["exam_sha256"] = run.get("exam_sha256")
@@ -1266,6 +1411,8 @@ class BatchManager:
             item["started_at"] = _now()
         self._save(record)  # The launch intent is durable before any live call.
         try:
+            if item["run_id"]:
+                _check_solver_pipeline(record, self._run(item))
             if item["retry_phase"] == "solver":
                 result = self.app.retry_exam_run({"run_id": item["run_id"], "question_id": item["retry_question_id"]})
             elif item["retry_phase"] == "grading":
@@ -1277,8 +1424,13 @@ class BatchManager:
                 assessment_payload = {"run_id": item["run_id"], "model": record["grader_model"]}
                 if record["reference_policy"] == "solution_pdf":
                     assessment_payload["solution_pdf"] = True
+                solver_payload = {"exam_id": item["exam_id"], "model": item["model"]}
+                if record.get("solver_pipeline") == "qwen_python":
+                    solver_payload.update(solver_pipeline="qwen_python", python_settings=deepcopy(record["python_settings"]))
+                if record.get("reasoning_effort") is not None:
+                    solver_payload["reasoning_effort"] = record["reasoning_effort"]
                 result = (self.app.start_exam_assessment(assessment_payload)
-                          if grading else self.app.start_exam_run({"exam_id": item["exam_id"], "model": item["model"]}))
+                          if grading else self.app.start_exam_run(solver_payload))
         except HarnessError:
             if (not self._capacity() or (item["retry_phase"] == "solver"
                     and self._solver_conflict(item, self.app.status().get("active_jobs", [])))):

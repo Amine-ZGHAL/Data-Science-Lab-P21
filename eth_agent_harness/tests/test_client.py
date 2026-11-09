@@ -136,19 +136,19 @@ class SwissClientTests(unittest.TestCase):
                 self.assertNotIn("max_completion_tokens", payload)
 
     def test_explicit_glm_reasoning_effort_is_sent_once(self):
-        for effort in ("low", "high", "max"):
-            with self.subTest(effort=effort):
-                self.factory.reset_mock()
-                self.client = SwissClient(BASE_URL, "synthetic-test-key",
-                                          "CSCS-Inference/zai-org/GLM-5.3",
-                                          reasoning_effort=effort)
-                self.complete()
-                payload = json.loads(self.connection.request.call_args.kwargs["body"])
-                self.assertEqual(payload["reasoning_effort"], effort)
-                self.assertEqual(payload["model"], "CSCS-Inference/zai-org/GLM-5.3")
-                self.assertEqual(self.client.reasoning_effort, effort)
-                self.factory.assert_called_once()
-                self.connection.request.assert_called_once()
+        for model in ("CSCS-Inference/zai-org/GLM-5.3", "CSCS-Inference/zai-org/GLM-5.3-Flash",
+                      "RCP-AIaaS/zai-org/GLM-5.3-Flash"):
+            for effort in ("low", "high", "max"):
+                with self.subTest(model=model, effort=effort):
+                    self.factory.reset_mock()
+                    self.client = SwissClient(BASE_URL, "synthetic-test-key", model, reasoning_effort=effort)
+                    self.complete()
+                    payload = json.loads(self.connection.request.call_args.kwargs["body"])
+                    self.assertEqual(payload["reasoning_effort"], effort)
+                    self.assertEqual(payload["model"], model)
+                    self.assertEqual(self.client.reasoning_effort, effort)
+                    self.factory.assert_called_once()
+                    self.connection.request.assert_called_once()
 
     def test_glm_reasoning_default_is_omitted_and_model_match_is_case_insensitive(self):
         self.client = SwissClient(BASE_URL, "synthetic-test-key", "CSCS-Inference/zai-org/GLM-5.3")
@@ -165,7 +165,8 @@ class SwissClientTests(unittest.TestCase):
         for effort in ("", "medium", "LOW", "none", True, 1, [], {}):
             with self.subTest(effort_type=type(effort).__name__), self.assertRaisesRegex(ClientError, "Reasoning effort"):
                 SwissClient(BASE_URL, "synthetic-test-key", "glm-5.3", reasoning_effort=effort)
-        for model in ("synthetic-model", "CSCS-Inference/zai-org/GLM-5", "GLM-5.3-other", "GLM-5.3/suffix"):
+        for model in ("synthetic-model", "CSCS-Inference/zai-org/GLM-5", "GLM-5.3-other", "GLM-5.3/suffix",
+                      "GLM-5.3-Flash-other", "GLM-5.3-Flash/suffix"):
             with self.subTest(model=model), self.assertRaisesRegex(ClientError, "only for GLM-5.3"):
                 SwissClient(BASE_URL, "synthetic-test-key", model, reasoning_effort="low")
         self.factory.assert_not_called()

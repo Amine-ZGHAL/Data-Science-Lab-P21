@@ -192,7 +192,9 @@ def request_totals(preparation: dict | None, results: list[dict]) -> dict:
                       for key in ("input_tokens", "output_tokens")}}
 
 
-def validate_request_record(item, *, fields):
+def validate_request_record(item, *, fields, max_api_calls=1):
+    if type(max_api_calls) is not int or not 1 <= max_api_calls <= 100:
+        raise HarnessError("Invalid saved request-call limit.")
     if (not isinstance(item, dict) or set(item) != fields
             or item["status"] not in ("ok", "invalid_output", "truncated", "failed")
             or (item["error"] is not None and not bounded_text(item["error"], 10_000))
@@ -201,7 +203,7 @@ def validate_request_record(item, *, fields):
             or not isinstance(item["usage"], dict) or set(item["usage"]) != {"input_tokens", "output_tokens"}
             or any(value is not None and (type(value) is not int or value < 0) for value in item["usage"].values())
             or not finite_number(item["latency_seconds"]) or item["latency_seconds"] < 0
-            or type(item["api_calls"]) is not int or item["api_calls"] not in (0, 1)
+            or type(item["api_calls"]) is not int or not 0 <= item["api_calls"] <= max_api_calls
             or (item["finish_reason"] is not None and not bounded_text(item["finish_reason"], 100))):
         raise HarnessError("Invalid saved question request.")
     diagnostic = item["response_diagnostics"]

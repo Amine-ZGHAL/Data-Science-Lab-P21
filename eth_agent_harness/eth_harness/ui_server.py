@@ -36,6 +36,7 @@ from .storage import (HarnessError, confined, load_answers, load_questions, loca
                       read_jsonl, read_record, strict_json, valid_id, write_new)
 
 MAX_ACTIVE_JOBS = 4
+PYTHON_GRADER_MODEL = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
              "/batch-results": ("batch-results.html", "text/html; charset=utf-8"),
              "/batch-results.js": ("batch-results.js", "text/javascript; charset=utf-8"),
@@ -93,6 +94,7 @@ class UIApp:
         self.token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
+        self._python_job_counts: dict[str, dict] = {}
         self._active: dict[str, None] = {}
         self._deleted_runs: set[str] = set()
         self._request_limiter = RequestLimiter(shared_schedule=None if demo_only else
@@ -124,6 +126,32 @@ class UIApp:
     def _stage(self, job_id, stage):
         with self._lock:
             self._jobs[job_id]["stage"] = stage
+
+    def _python_counts(self, job_id, event):
+        """Aggregate concurrent group counters without any question content."""
+        keys = ("model_calls", "http_attempts", "python_calls", "python_failures")
+        if (not isinstance(event, dict) or not isinstance(event.get("question_id"), str)
+                or any(type(event.get(key)) is not int or event[key] < 0 for key in keys)):
+            raise HarnessError("Invalid Python call-monitor metadata.")
+        with self._lock:
+            groups = self._python_job_counts.setdefault(job_id, {})
+            groups[event["question_id"]] = {key: event[key] for key in keys}
+            self._jobs[job_id]["python_metrics"] = {
+                key: sum(group[key] for group in groups.values()) for key in keys}
+
+    def _python_solver_client(self, job_id, settings, *, check_isolation=True):
+        """Keep Qwen's Python solver inside the same process-wide request queue."""
+        from .__main__ import make_client
+        from .python_exam import make_python_exam_client, validate_python_settings
+        from .python_solver import QWEN_SOLVER_MODEL
+        from .python_tool import PythonTool
+        validate_python_settings(settings)
+        tool = PythonTool()
+        if check_isolation and tool.check_available()["status"] != "ok":
+            raise HarnessError("Isolated Python is unavailable; no model request was started.")
+        client = self._limited_client(make_client(self.root, "solver", model=QWEN_SOLVER_MODEL), job_id)
+        return make_python_exam_client(client, python_tool=tool,
+                                       on_counts=lambda event: self._python_counts(job_id, event))
 
     def _limited_client(self, client, job_id=None):
         def waiting():
@@ -187,6 +215,7 @@ class UIApp:
             with self._lock:
                 self._jobs[job_id].update(final)
                 self._active.pop(job_id, None)
+                self._python_job_counts.pop(job_id, None)
 
         try:
             threading.Thread(target=perform, name="local-harness-job", daemon=True).start()
@@ -226,6 +255,8 @@ class UIApp:
                     "can_accept_grader_score": True,
                     "markdown_solver_mode": "numbered_groups",
                     "markdown_answer_formatting": ANSWER_FORMATTING_POLICY,
+                    "python_solver_available": True,
+                    "python_solver_model": "SwissAI-Research/Qwen/Qwen3.8-27B",
                     "active_job": next(iter(self._active), None),
                     "active_jobs": [dict(self._jobs[identifier]) for identifier in self._active],
                     "max_active_jobs": MAX_ACTIVE_JOBS,
@@ -420,6 +451,12 @@ class UIApp:
         model, budget = payload["model"], payload.get("budget")
         validate_settings(model, budget, allow_default=True)
         run = self.exam_store.run(payload["run_id"])
+        if run.get("solver_pipeline") == "qwen_python":
+            if model.strip() not in {"", PYTHON_GRADER_MODEL}:
+                raise HarnessError("The Qwen Python pipeline keeps DeepSeek as its grader.")
+            if "solution_pdf" in payload and not use_solution_pdf:
+                raise HarnessError("The Qwen Python pipeline keeps official solution PDF references for grading.")
+            model, use_solution_pdf = PYTHON_GRADER_MODEL, True
         if run["status"] == "running":
             raise HarnessError("Wait for this exam run to finish before grading its answers.")
         bundle = self.exam_store.structured_bundle_for_run(run)
@@ -518,7 +555,8 @@ class UIApp:
             raise HarnessError("Continue a finished official assessment after targeted Markdown solver retries.")
         frozen = ("exam_id", "exam_sha256", "exam_filename", "exam_markdown", "model", "reasoning_effort",
                   "source_mode", "execution_mode", "markdown_split", "subquestion_plan", "markdown_question_images",
-                  "solver_questions", "question_images", "answer_formatting_policy", "formatter_model")
+                  "solver_questions", "question_images", "answer_formatting_policy", "formatter_model",
+                  "solver_pipeline", "python_settings", "python_policy")
         current, seen = run, set()
         while current["id"] != source["id"]:
             if (current["id"] in seen or len(seen) >= 10000 or not current.get("parent_id")
@@ -597,13 +635,28 @@ class UIApp:
             raise HarnessError("Select one failed question or page group to retry.")
         part = {field: payload[field]}
         parent = self.exam_store.retryable_run(payload["run_id"], **part)
+        formatting_only = False
+        if parent.get("solver_pipeline") == "qwen_python" and field == "question_id":
+            selected = next((item for item in parent.get("markdown_results", [])
+                             if item["question_id"] == payload[field]), {})
+            frozen = selected.get("solver_request") or {}
+            if (parent.get("answer_formatting_policy") == ANSWER_FORMATTING_POLICY
+                    and frozen.get("status") == "ok" and frozen.get("finish_reason") == "stop"
+                    and frozen.get("raw_response", "").strip()):
+                from .markdown_subquestion_runs import retry_affected_ids
+                # Descendant work may need Python even if this answer is saved.
+                formatting_only = retry_affected_ids(parent, payload[field]) == {payload[field]}
 
         def worker(job_id):
             from .__main__ import make_client
             self._stage(job_id, "Preparing the saved question for retry" if field == "question_id"
                         else "Preparing the saved page group for retry")
             options = {"reasoning_effort": parent["reasoning_effort"]} if parent.get("reasoning_effort") else {}
-            client = self._limited_client(make_client(self.root, "solver", model=parent["model"], **options), job_id)
+            if parent.get("solver_pipeline") == "qwen_python":
+                probe = {"check_isolation": False} if formatting_only else {}
+                client = self._python_solver_client(job_id, parent["python_settings"], **probe)
+            else:
+                client = self._limited_client(make_client(self.root, "solver", model=parent["model"], **options), job_id)
             formatting = {}
             if parent.get("answer_formatting_policy") == ANSWER_FORMATTING_POLICY:
                 def formatter_factory():
@@ -623,8 +676,8 @@ class UIApp:
             raise HarnessError("Live runs are disabled in the synthetic demo. Use Run demo.")
         required = {"exam_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
-                or set(payload) - required - {"reasoning_effort", "budget"}):
-            raise HarnessError("An exam run accepts only the selected exam, model, output budget and reasoning effort.")
+                or set(payload) - required - {"reasoning_effort", "budget", "solver_pipeline", "python_settings"}):
+            raise HarnessError("An exam run accepts an exam, model, output budget, reasoning effort and optional Python settings.")
         if not valid_id(payload["exam_id"]):
             raise HarnessError("Select an available extracted exam.")
         model, budget = payload["model"], payload.get("budget")
@@ -635,30 +688,50 @@ class UIApp:
         effort = payload.get("reasoning_effort")
         if effort is not None and (not isinstance(effort, str) or effort not in ("low", "high", "max")):
             raise HarnessError("Choose provider default, low, high or max reasoning effort.")
+        solver_pipeline = payload.get("solver_pipeline", "baseline")
+        if not isinstance(solver_pipeline, str) or solver_pipeline not in {"baseline", "qwen_python"}:
+            raise HarnessError("Select the standard solver or Qwen with Python.")
+        python_options = {}
+        if solver_pipeline == "qwen_python":
+            from .python_exam import validate_python_settings
+            from .python_solver import QWEN_SOLVER_MODEL
+            if model.strip() not in {"", QWEN_SOLVER_MODEL} or effort is not None:
+                raise HarnessError("The Python pipeline uses Qwen with provider-default reasoning.")
+            model = QWEN_SOLVER_MODEL
+            python_options = {"solver_pipeline": solver_pipeline,
+                              "python_settings": validate_python_settings(payload.get("python_settings"))}
+        elif "python_settings" in payload:
+            raise HarnessError("Python call limits require the Qwen Python pipeline.")
         exam = self.exam_store.exam(payload["exam_id"])
         if not exam.get("available", True):
             raise HarnessError("This extracted exam is no longer available for a new run.")
         if exam.get("image_error"):
             raise HarnessError(exam["image_error"])
+        if solver_pipeline == "qwen_python" and exam.get("structured_questions") is not None:
+            raise HarnessError("Select a Markdown exam to keep numbered splitting and Qwen answer formatting with Python.")
 
         def worker(job_id):
             from .__main__ import make_client
             self._stage(job_id, "Preparing saved questions" if exam.get("structured_questions") is not None
                         else "Preparing a reusable Markdown question split")
             options = {"reasoning_effort": effort} if effort is not None else {}
-            client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None, **options), job_id)
+            if solver_pipeline == "qwen_python":
+                client = self._python_solver_client(job_id, python_options["python_settings"])
+            else:
+                client = self._limited_client(make_client(self.root, "solver", model=model.strip() or None, **options), job_id)
             # Construct a structuring client only when split or dependency planning is needed.
             def preparation_factory():
                 return self._limited_client(make_client(self.root, "structuring"), job_id)
             # Only the new Markdown pipeline constructs this separate formatter.
             def formatter_factory():
-                return self._limited_client(make_client(self.root, "formatter"), job_id)
+                chosen = {"model": model} if solver_pipeline == "qwen_python" else {}
+                return self._limited_client(make_client(self.root, "formatter", **chosen), job_id)
             return self.exam_store.run_exam(payload["exam_id"], client, budget,
                                            progress=lambda stage: self._stage(job_id, stage),
                                            per_question=True, markdown_groups=True, markdown_subquestions=True,
                                            markdown_numbered_groups=True,
                                            preparation_factory=preparation_factory,
-                                           formatter_factory=formatter_factory)
+                                           formatter_factory=formatter_factory, **python_options)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)
 

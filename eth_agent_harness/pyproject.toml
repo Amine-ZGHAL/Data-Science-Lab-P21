@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "eth-agent-harness"
 version = "0.1.0"
-description = "Private ETH exam baseline evaluation; agent harness placeholder"
+description = "Private ETH exam evaluation and a separate Qwen Python pipeline"
 requires-python = ">=3.10"
-dependencies = ["pypdfium2==5.14.0", "Pillow==12.3.0"]
+dependencies = ["pypdfium2==5.14.0", "Pillow==12.3.0", "numpy==2.3.5", "sympy==1.14.0"]
 
 [project.scripts]
 eth-harness = "eth_harness.__main__:main"

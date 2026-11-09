@@ -328,6 +328,9 @@ def _validate_record(record, run_id: str) -> None:
                 "raw_response", "answers", "usage", "latency_seconds", "grading", "grade_history"}
     if not isinstance(record, dict) or not required <= set(record) or record["id"] != run_id:
         raise HarnessError("Invalid saved run fields.")
+    if any(key in record for key in ("solver_pipeline", "python_settings", "python_policy", "python_counts")):
+        from .python_exam import validate_python_configuration
+        validate_python_configuration(record, allow_unprepared=True)
     if "parent_id" in record or "retried_part" in record:
         parent, part = record.get("parent_id"), record.get("retried_part")
         field = {"per_question": "question_id", "markdown_questions": "question_id",
@@ -438,6 +441,9 @@ def _run_summary(record: dict) -> dict:
                                 if (record.get("subquestion_plan") or {}).get("policy") == "markdown-numbered-groups-v1" else
                                 len(record.get("markdown_results", record.get("question_results", record.get("batch_results", []))))),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
+            **({key: deepcopy(record[key]) for key in
+                ("solver_pipeline", "python_settings", "python_policy", "python_counts")}
+               if record.get("solver_pipeline") == "qwen_python" else {}),
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
                         "summary": grading["summary"],
                         **({"source": deepcopy(grading["source"])} if "source" in grading else {})}}
@@ -761,13 +767,17 @@ class ExamStore:
             raise HarnessError("Retry this part with the original saved solver model.")
         if getattr(client, "reasoning_effort", None) != parent.get("reasoning_effort"):
             raise HarnessError("Retry this part with the original saved reasoning setting.")
+        if parent.get("solver_pipeline") == "qwen_python":
+            from .python_exam import require_python_client
+            require_python_client(client)
         if parent.get("answer_formatting_policy"):
             from .markdown_subquestion_runs import _formatter_client
             formatter_client = _formatter_client(formatter_client, formatter_factory, model=parent["formatter_model"])
         record = deepcopy(parent)
         record.update(id="run_" + uuid.uuid4().hex, parent_id=parent["id"],
                       retried_part={"question_id": question_id} if question_id is not None else {"batch_id": batch_id},
-                      created_at=_now(), status="running", error=None, budget=None,
+                      created_at=_now(), status="running", error=None,
+                      budget=parent["budget"] if parent.get("solver_pipeline") == "qwen_python" else None,
                       grading={"revision": 0, "finalized": False, "items": [], "summary": _summary([], False)},
                       grade_history=[])
         reset_ids = ({answer["id"] for item in parent["markdown_results"] if item["question_id"] == question_id for answer in item["answers"]}
@@ -852,7 +862,8 @@ class ExamStore:
                  *, per_question: bool = False, markdown_groups: bool = False,
                  markdown_subquestions: bool = False, markdown_numbered_groups: bool = False,
                  preparation_client=None, preparation_factory=None,
-                 formatter_client=None, formatter_factory=None) -> str:
+                 formatter_client=None, formatter_factory=None,
+                 solver_pipeline: str = "baseline", python_settings=None) -> str:
         if (type(per_question) is not bool or type(markdown_groups) is not bool
                 or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
                 or (markdown_groups and not per_question)
@@ -861,11 +872,24 @@ class ExamStore:
             raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional output-token budget must be an integer of at least 512.")
+        if solver_pipeline not in ("baseline", "qwen_python"):
+            raise HarnessError("Choose the baseline or Qwen/Python solver pipeline.")
+        if solver_pipeline == "qwen_python":
+            from .python_exam import require_python_client, validate_python_settings
+            require_python_client(client)
+            python_settings = validate_python_settings(python_settings)
+            if (not markdown_numbered_groups or
+                    (formatter_client is None and formatter_factory is None)):
+                raise HarnessError("Python solving requires the existing numbered Markdown and formatter pipeline.")
+        elif python_settings is not None:
+            raise HarnessError("Python settings require the Qwen/Python pipeline.")
         exam = self.exam(exam_id)
         if not exam["available"]:
             raise HarnessError("Restore the extracted exam output before starting a new run.")
         if exam.get("image_error"):
             raise HarnessError(exam["image_error"])
+        if solver_pipeline == "qwen_python" and exam.get("structured_questions") is not None:
+            raise HarnessError("Select an extracted Markdown exam for the Qwen/Python pipeline.")
         model = getattr(client, "model", None)
         if not isinstance(model, str) or not model.strip() or len(model) > 512:
             raise HarnessError("Select a valid model for the exam run.")
@@ -879,6 +903,11 @@ class ExamStore:
                   "latency_seconds": 0, "api_calls": 1, "finish_reason": None,
                   "grading": {"revision": 0, "finalized": False, "items": [],
                               "summary": _summary([], False)}, "grade_history": []}
+        if solver_pipeline == "qwen_python":
+            from .python_exam import COUNTERS
+            from .python_solver import PYTHON_SOLVER_POLICY
+            record.update(solver_pipeline=solver_pipeline, python_settings=python_settings,
+                          python_policy=PYTHON_SOLVER_POLICY, python_counts=dict.fromkeys(COUNTERS, 0))
         if exam.get("structured_questions") is not None:
             record["structured_questions"] = exam["structured_questions"]
             record["structured_bundle"] = exam["structured_bundle"]

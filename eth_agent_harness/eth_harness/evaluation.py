@@ -181,7 +181,7 @@ def grade_rubric(client, question: dict, prediction: dict | None,
 def _identity(row: dict) -> tuple[str, str]:
     if (not isinstance(row, dict) or not valid_id(row.get("id"))
             or not isinstance(row.get("mode"), str)
-            or row["mode"] not in {"baseline", "harness"}
+            or row["mode"] not in {"baseline", "harness", "qwen_python"}
             or not isinstance(row.get("question_sha256"), str)
             or not row["question_sha256"]):
         raise HarnessError("Invalid evaluation record identity.")
@@ -276,7 +276,7 @@ def summarize(records: list[dict], grades: list[dict]) -> dict:
                        "grader_latency_seconds": _latency_total(mode_grades, absent_zero=True)}
     paired = None
     # PLACEHOLDER: historical harness comparison; not part of new baseline runs.
-    if len(modes) == 2:
+    if set(modes) == {"baseline", "harness"}:
         identities = {
             mode: {(row["id"], row["question_sha256"]) for row in records if row["mode"] == mode}
             for mode in modes

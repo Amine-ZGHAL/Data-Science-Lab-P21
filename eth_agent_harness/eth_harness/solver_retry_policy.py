@@ -66,6 +66,12 @@ def failure_diagnostic(part):
     request = part.get("solver_request") or part
     if request.get("status") == "ok" and part.get("formatting") is not None:
         stage, request = "formatter", part["formatting"]
+    metrics = request.get("python_metrics")
+    if (stage == "solver" and isinstance(metrics, dict)
+            and metrics.get("policy") == "qwen-python-v1" and metrics.get("error_code") == "api_error"):
+        status = metrics.get("http_status")
+        if type(status) is int and 100 <= status <= 599:
+            return {"code": "http_504" if status == 504 else "http_error", "stage": stage, "http_status": status}
     error = request.get("error") or part.get("error")
     match = _HTTP.fullmatch(error) if isinstance(error, str) else None
     if match:

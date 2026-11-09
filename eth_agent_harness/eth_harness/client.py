@@ -282,8 +282,8 @@ class SwissClient:
             raise ClientError("Connection timeout must be a finite positive number or omitted.", code="request_error")
         if reasoning_effort not in (None, "low", "high", "max"):
             raise ClientError("Reasoning effort must be low, high, max, or unspecified.", code="request_error")
-        if reasoning_effort is not None and model.rsplit("/", 1)[-1].casefold() != "glm-5.3":
-            raise ClientError("Explicit reasoning effort is supported only for GLM-5.3.", code="request_error")
+        if reasoning_effort is not None and model.rsplit("/", 1)[-1].casefold() not in {"glm-5.3", "glm-5.3-flash"}:
+            raise ClientError("Explicit reasoning effort is supported only for GLM-5.3 and GLM-5.3-Flash.", code="request_error")
         self.base_url = BASE_URL
         self._api_key = api_key
         self.model = model

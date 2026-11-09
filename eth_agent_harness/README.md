@@ -6,27 +6,155 @@ such as 1.1, 1.2 and 1.3 separately, keeping 1.1(a), (b), (c) together. Up to fo
 independent questions run at once; dependent questions receive the earlier solver
 answers they need. Each request includes shared givens and the problem's diagrams. Structured exams keep
 their existing separate question/subpart requests. Both use text and linked
-diagrams, no tools and no app-set output-token ceiling.
+diagrams and no app-set output-token ceiling. The standard solver has no tools;
+the optional Qwen + Python solver adds isolated calculations to the Markdown flow.
 Answers are displayed by problem/subpart. Structured exams get a provisional
 model score, with optional human review kept separate.
 
 Solver and grader requests omit `max_tokens` by default. The service selects its
 default allowance and still enforces its output and context limits; omitting
 the field does not mean unlimited generation. There are no token-budget controls
-in the UI. Model requests and model listing have no local socket timeout or
+in the UI. Standard model requests and model listing have no local socket timeout or
 response-size cap. The provider can still close or reject a request.
 Extracted questions, choices, context, solutions and rubric text have no local
 length cap. Extractor documents and grading materials are read without byte caps.
 
-**Harness: placeholder. Comparison: placeholder.** The earlier harness prototype
-is retained for later work and reading historical results, but new harness and
-comparison runs are disabled. The UI, CLI and offline demo now run the baseline
-only. No harness accuracy improvement has been established.
+The browser and exam batches support an opt-in **Qwen + Python solver** in the
+same pipeline (see below). Existing runs keep their original configuration. The old
+`--mode harness` calculator prototype and paired comparison remain disabled;
+historical results stay readable. No harness accuracy improvement has been established.
 
 The app now lives in `Data-Science-Lab-P21/eth_agent_harness/`. It shares the
 repository-root uv environment and lockfile with the PDF extractor. See
 [shared environment setup](../UV_SETUP.md). Existing local inputs, results, and
 configuration remain in this folder.
+
+## Qwen + Python in the existing exam pipeline
+
+Select **Qwen + Python** in the browser's solver selector for a Markdown exam.
+The pipeline remains:
+
+**Existing input split → Qwen with optional Python → Qwen verbatim formatter →
+DeepSeek majority grader with official solution crops.**
+
+Numbered questions such as 1.1 and 1.2 still run separately; nested lettered parts
+stay together. Shared givens, diagrams, declared dependencies and reuse of earlier
+related answers follow the existing saved plan. Qwen can run a calculation and
+use its output before giving its free-form answer. The existing formatter then
+selects verbatim answer spans without rewriting them. Only the grader receives
+official solutions. Python is available only to the solver.
+
+Both solver and formatter use `SwissAI-Research/Qwen/Qwen3.8-27B`. The grader stays
+`RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`, with the existing three-vote grading
+flow and point accounting. Individual browser runs retain the **Grade exam**
+action; comparison batches schedule grading automatically. Python mode rejects
+structured JSON/PDF solving, a different solver or grader, and reference-free
+grading instead of silently changing pipelines.
+
+An authenticated batch creation request can opt in with
+`"solver_pipeline": "qwen_python"` and
+`"python_settings": {"max_model_calls": 8, "max_python_calls": 6}`. Use only the Qwen
+solver in `models`, DeepSeek in `grader_model`, and `"reference_policy": "solution_pdf"`.
+Omitting the new fields leaves the standard pipeline unchanged.
+
+The default limits are **8 model turns and 6 Python executions per numbered
+question group**. Live jobs display model turns, actual HTTP attempts, Python
+calls and Python failures. Finished group checkpoints persist these counts with
+the run; an abrupt process kill can lose counts for an unfinished group. These
+solver counters exclude splitting, formatting and grading requests, which remain
+in the existing pipeline accounting. HTTP attempts include HTTP 429 resends, so
+they can exceed model turns. Shared request pacing and cooldown remain in force.
+Browser and batch Python solving use the standard solver transport defaults,
+including no local socket timeout; Python calculations retain their execution limit.
+Batch summaries accumulate new calls across retries while excluding copied work;
+a saved run's counters describe its current group results.
+
+Retries retain the selected pipeline, limits and saved question plan. A
+formatter-only retry reuses the saved solver answer. Successful answers and grades
+retain the existing retry and recovery rules. This option does not automatically
+rerun older comparisons or demonstrate an accuracy improvement.
+
+The isolated Python environment supports the standard library, NumPy and SymPy,
+as described below. Isolation is checked before loading credentials or starting
+model work.
+
+### Standalone JSONL utility
+
+The separate `python-run` utility uses `SwissAI-Research/Qwen/Qwen3.8-27B` as the solver,
+regardless of the baseline solver or formatter setting. Qwen can request Python
+calculations, see their output and continue its answer. It can also finish without
+Python when it is unnecessary. The final answer remains free-form: the app copies
+it into the saved answer field without another model formatting request. Reference
+answers and rubrics are loaded only by a later, separate grading action.
+
+This lower-level utility is CLI-only and does not appear in **Batch results**. It uses
+the existing private question JSONL format, one row per independently solved
+question group: `id`, `question`, optional `images` and `split`. Put 1.1(a–d) in
+one row and 1.2 in another, including the necessary givens in each. It does not
+automatically split exams or carry answers between rows. Do not put official
+solutions or grading material in this file. Files must be inside `private/`.
+
+From `eth_agent_harness/`, launch a new named run:
+
+```sh
+uv run --locked --no-env-file python -m eth_harness python-run \
+  --questions private/questions.jsonl --name qwen-python-01 --split all
+```
+
+The default limits are **8 logical Qwen turns and 6 Python executions per row**.
+Change them with `--max-model-calls` and `--max-python-calls`. Failed calls consume
+these limits. A final tool request with no model turn left is not executed, and
+exhausting a limit leaves an explicit failed answer. `--budget` optionally caps
+output tokens **per model turn**, not across the run. Image inputs require
+`--vision` after confirming that the selected Qwen endpoint supports them.
+
+Inspect the saved counters from another terminal, without reading any answers:
+
+```sh
+uv run --locked --no-env-file python -m eth_harness python-status --name qwen-python-01
+```
+
+`results/<name>/python-monitor.json` is atomically updated before and after calls.
+It records per-question and total model turns, actual HTTP attempts, Python
+executions/failures, token usage, stage and elapsed time. HTTP attempts include
+connection failures and HTTP 429 resends; a logical turn may therefore involve
+several HTTP attempts. Unknown token usage remains `null`. Elapsed time includes
+queueing and tool execution. No prompts, code, tool output or answers appear in
+this monitor. The monitor is a saved checkpoint, not a liveness detector: a hard
+process kill may leave its last recorded status as running.
+
+The pipeline keeps the existing shared 6.5-second request spacing and HTTP 429
+cooldown. Model requests have no application-imposed connection or response socket
+timeout, matching the browser and batch pipeline. HTTP 429 retries are not capped
+by the eight logical-turn limit. Completed answers are saved as
+each row finishes. Interruptions retain those answers and recorded counters; a
+run name cannot be overwritten, and unfinished work is not automatically resent.
+
+Python is isolated using macOS `sandbox-exec`, with a fresh process for every
+call, a clean environment, no network, no host exam/credential files, no file
+writes and no child processes. It supports the **Python standard library, NumPy
+and SymPy**, plus mpmath as SymPy's numerical dependency. These libraries are
+installed through the shared lockfile and narrowly allowed inside the sandbox;
+other site packages and package installation are unavailable. The solver prompt
+lists the available libraries and reminds Qwen to repeat imports and definitions
+on every call. Default execution time is
+10 seconds (`--python-timeout`, maximum 60), and returned output is capped at
+16 KiB. CPU/file/descriptor limits are enforced; a 256 MiB memory watchdog is
+polled rather than an instantaneous kernel memory cap. Isolation is checked
+before credentials are loaded. Other platforms or unavailable isolation fail
+closed; there is no unrestricted execution fallback. The synthetic preflight
+is infrastructure setup, not a model-requested tool execution in the counters.
+
+For a complete offline workflow check (scripted responses, **not model accuracy**):
+
+```sh
+uv run --locked --no-env-file python -m eth_harness python-demo --name python-offline-01
+```
+
+Finished runs can use the existing `evaluate --method rubric` command with their
+original question file and separate references. Numeric grading is rejected
+because this pipeline does not infer structured numeric values from prose.
+The grader has no Python tool, and grading feedback never returns to the solver.
 
 ## Browser interface
 
@@ -510,7 +638,7 @@ and the operating system can still end a connection or enforce their own limits.
 Requests are never automatically retried; a disconnected request does not prove
 the provider stopped processing the exam.
 
-For GLM-5.3, Run settings also offers explicit `low`, `high` or `max` reasoning
+For GLM-5.3 and GLM-5.3-Flash, Run settings also offers explicit `low`, `high` or `max` reasoning
 effort. Provider default omits that parameter and preserves the existing
 baseline. The [official model card](https://huggingface.co/zai-org/GLM-5.3#note)
 says GLM-5.3 defaults to `max`; it has no non-thinking mode. Reasoning can use
@@ -519,9 +647,15 @@ an empty answer, try `low` effort and record the change
 when comparing accuracy. Each run saves the selected effort in its history.
 Other models must keep provider default for this control.
 
+Standard batches accept the same optional `reasoning_effort` setting, preserve it
+with the campaign, and send it on each solver run. An explicit setting requires
+all selected solver models to be GLM-5.3 or GLM-5.3-Flash. The
+[Flash model card](https://huggingface.co/zai-org/GLM-5.3-Flash#note)
+also documents `low`, `high` and `max`. Grader and formatter settings are separate.
+
 The client uses the documented top-level `reasoning_effort` request field.
-Swiss AI gateway support has not been verified with a live request; unsupported
-settings fail explicitly without an automatic fallback or retry. Empty-answer
+Support depends on the selected endpoint; unsupported settings fail explicitly
+without an automatic fallback. Empty-answer
 runs now retain finish reason and token counts, distinguish token exhaustion
 from a completed empty response, and keep reasoning separate from final answers.
 Earlier failed runs keep their original records and cannot recover metadata

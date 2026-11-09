@@ -256,7 +256,8 @@
   function render(batch) {
     $("batch-detail").hidden = false; $("batch-name").textContent = batch.name || "Exam comparison";
     $("batch-status").textContent = label(batch.status);
-    $("batch-method").textContent = `Baseline · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
+    const reasoning = batch.reasoning_effort ? ` · Solver reasoning: ${batch.reasoning_effort}` : "";
+    $("batch-method").textContent = `Baseline · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams${reasoning} · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
     const referencePolicy = $("batch-reference-policy");
     if (batch.reference_policy === "solution_pdf") {
       const ready = (batch.items || []).filter((item) => gradingReferences(item).status === "ready").length;

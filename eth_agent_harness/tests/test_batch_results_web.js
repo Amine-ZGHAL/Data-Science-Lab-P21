@@ -125,10 +125,11 @@ async function settle() { for (let index = 0; index < 8; index++) await new Prom
 test("page renders metadata safely, preserves provisional scores and uses only batch endpoints", async () => {
   const batch = fixture([{run_id: "run-one", score: score(0, 10), solver: {completed_count: 1, question_count: 1},
     grading: {completed_count: 1, total: 1, reference_count: 0, rubric_count: 1, modes: {reference_free: 1}}}, {status: "failed"}],
-    {name: "<script>Invented name</script>", status: "partial"});
+    {name: "<script>Invented name</script>", status: "partial", reasoning_effort: "low"});
   const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
   await settle();
   assert.equal(view.elements.get("batch-name").textContent, "<script>Invented name</script>");
+  assert.match(view.elements.get("batch-method").textContent, /Solver reasoning: low/);
   assert.match(view.elements.get("batch-matrix").textContent, /0%/);
   assert.match(view.elements.get("batch-matrix").textContent, /provisional/);
   assert.match(view.elements.get("batch-runs").textContent, /generated reference/);

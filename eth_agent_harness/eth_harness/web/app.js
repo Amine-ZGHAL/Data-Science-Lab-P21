@@ -3,6 +3,8 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const token = document.querySelector('meta[name="ui-token"]').content;
+  const QWEN_PYTHON_MODEL = "SwissAI-Research/Qwen/Qwen3.8-27B";
+  const PYTHON_GRADER_MODEL = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017";
   const state = {
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
     busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false,
@@ -13,6 +15,8 @@
     pdfMode: false, canAttachSolutionPages: false, solutionPages: emptyRunSolutionPages(),
     selectedRuns: new Set(), deletingRuns: false, pendingDeleteRuns: [], canDeleteRuns: false,
     canAcceptGraderScore: false, pendingAcceptedScore: null,
+    canPythonSolver: false, standardSolverModel: null, standardGraderModel: null,
+    standardReasoningEffort: null, standardReasoningHint: null,
     pdf: {documents: [], document: null, solution: null, batches: [], sequence: 0, loading: false, libraryLoaded: false, previewLoading: false, previewVersion: 0, images: [], previewPages: [], dirty: false},
   };
   function element(tag, className, text) {
@@ -58,6 +62,72 @@
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
   function assessmentConcurrencyLabel(assessment) { return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} answers graded simultaneously` : "Answers graded sequentially"; }
   function numberedGroups(run) { return run?.subquestion_plan?.policy === "markdown-numbered-groups-v1"; }
+  function pythonSelected() { return $("solver-pipeline").value === "qwen_python"; }
+  function pythonSupported() { return state.canPythonSolver && !!state.exam && !state.exam.structured_questions && state.exam.source_mode !== "pdf_pages"; }
+  function pythonCountsLabel(counts) {
+    if (!counts || typeof counts !== "object") return "Solver call counts unavailable";
+    return `Solver model calls: ${quantity(counts.model_calls, 0)} · HTTP attempts: ${quantity(counts.http_attempts, 0)} · Python runs: ${quantity(counts.python_calls, 0)}${counts.python_failures ? ` · Python errors: ${quantity(counts.python_failures, 0)}` : ""}`;
+  }
+  function syncSolverModeControls() {
+    const python = pythonSelected();
+    $("qwen-python-option").disabled = !pythonSupported();
+    $("solver-pipeline").disabled = state.loading || state.submitting || state.saving;
+    $("python-settings").hidden = !python;
+    $("solver-mode-tag").textContent = python ? "Qwen + Python" : "Standard";
+    $("solver-model").disabled = python || state.submitting;
+    for (const id of ["python-model-limit", "python-call-limit"]) $(id).disabled = !python || state.submitting || state.saving;
+    if (python) {
+      $("solver-model").value = QWEN_PYTHON_MODEL;
+      $("models-note").textContent = "Qwen3.8-27B is fixed for this solver mode.";
+      if (state.standardReasoningEffort === null) {
+        state.standardReasoningEffort = $("reasoning-effort").value;
+        state.standardReasoningHint = $("reasoning-hint").textContent;
+      }
+      $("reasoning-effort").value = "";
+      $("reasoning-hint").textContent = "Qwen + Python uses provider-default reasoning. This GLM setting applies only to Standard mode.";
+    } else if (state.standardReasoningEffort !== null) {
+      $("reasoning-effort").value = state.standardReasoningEffort;
+      $("reasoning-hint").textContent = state.standardReasoningHint;
+      state.standardReasoningEffort = null; state.standardReasoningHint = null;
+    }
+    $("reasoning-effort").disabled = python;
+    $("solver-pipeline-note").textContent = !state.canPythonSolver
+      ? "Qwen + Python requires the updated local server."
+      : !pythonSupported() ? "Qwen + Python is available for Markdown exams only. Choose Standard for this input."
+      : python ? "Same exam pipeline, with Python available during solving. Call counts appear while it runs."
+      : "Use your chosen solver, or select Qwen + Python for calculation tools.";
+  }
+  function examRunPayload() {
+    const payload = {exam_id: state.exam.id, model: $("solver-model").value.trim(), reasoning_effort: $("reasoning-effort").value || null};
+    if (!pythonSelected()) return payload;
+    if (!pythonSupported()) throw new Error("Qwen + Python requires a Markdown exam and the updated local server.");
+    const modelValue = $("python-model-limit").value, pythonValue = $("python-call-limit").value;
+    const max_model_calls = Number(modelValue), max_python_calls = Number(pythonValue);
+    if (!modelValue.trim() || !Number.isInteger(max_model_calls) || max_model_calls < 1 || max_model_calls > 100
+      || !pythonValue.trim() || !Number.isInteger(max_python_calls) || max_python_calls < 0 || max_python_calls > 100) {
+      throw new Error("Use 1–100 model calls and 0–100 Python runs per subquestion, as whole numbers.");
+    }
+    return {...payload, model: QWEN_PYTHON_MODEL, reasoning_effort: null, solver_pipeline: "qwen_python", python_settings: {max_model_calls, max_python_calls}};
+  }
+  function syncGraderChoice() {
+    const python = state.run?.solver_pipeline === "qwen_python";
+    if (python) {
+      if (state.standardGraderModel === null) state.standardGraderModel = $("grader-model").value;
+      $("grader-model").value = PYTHON_GRADER_MODEL;
+    } else if (state.standardGraderModel !== null) {
+      $("grader-model").value = state.standardGraderModel; state.standardGraderModel = null;
+    }
+    $("python-grader-note").hidden = !python;
+    return python;
+  }
+  function renderPythonSummary(run) {
+    const container = $("run-python-summary"); container.replaceChildren();
+    container.hidden = run?.solver_pipeline !== "qwen_python";
+    if (container.hidden) return;
+    container.append(element("strong", "", "Qwen + Python"), element("p", "python-counts", pythonCountsLabel(run.python_counts)));
+    if (run.python_settings) container.append(element("p", "field-hint", `Per subquestion: up to ${quantity(run.python_settings.max_model_calls, 0)} model calls and ${quantity(run.python_settings.max_python_calls, 0)} Python runs.`));
+    container.append(element("p", "field-hint", "Solver-only counts. Splitting, formatting and grading calls are separate; HTTP attempts include solver resends."));
+  }
   function formattingRetry(run, part) { return run?.answer_formatting_policy === "verbatim-answer-format-v1" && part?.status !== "ok" && part?.solver_request?.status === "ok" && part.solver_request.finish_reason === "stop" && !!part.solver_request.raw_response?.trim() && !part.blocked_by?.length; }
   function executionLabel(run) { return run?.execution_mode === "page_batches" ? `Page groups · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_subquestions" ? `${numberedGroups(run) ? "Numbered subquestions" : "Markdown subquestions"} · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_questions" ? `Concurrent Markdown questions · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
   function markdownRunPreparation() {
@@ -77,7 +147,7 @@
   function solverQuestions(run) { return run?.solver_questions || run?.structured_questions; }
   function runStatus(run) {
     if (["per_question", "page_batches", "markdown_questions", "markdown_subquestions"].includes(run?.execution_mode) && run.status === "truncated") return "Partially solved";
-    return {ok: "Baseline", failed: "Failed", truncated: "Truncated", invalid_output: "Review response", running: "Running"}[run?.status] || "Baseline";
+    return {ok: run?.solver_pipeline === "qwen_python" ? "Qwen + Python" : "Baseline", failed: "Failed", truncated: "Truncated", invalid_output: "Review response", running: "Running"}[run?.status] || "Baseline";
   }
   async function canLeave(includePDF = false) {
     if (state.saving || state.deletingRuns || state.solutionPages.saving) return false;
@@ -133,7 +203,9 @@
     jobs.forEach((job) => {
       const row = element("div", "job-row"); row.dataset.jobId = job.id;
       row.append(element("strong", "", [job.title || (job.kind === "assessment" ? "Grading" : job.kind === "pdf" ? "PDF exam" : "Exam"), job.model].filter(Boolean).join(" · ")),
-        element("span", "", job.stage || "Starting request…")); list.append(row);
+        element("span", "", job.stage || "Starting request…"));
+      if (job.python_metrics) row.append(element("span", "python-counts", pythonCountsLabel(job.python_metrics)));
+      list.append(row);
     });
     const results = $("job-results"); results.replaceChildren(); results.hidden = !state.finishedJobs.length;
     state.finishedJobs.forEach((job) => {
@@ -152,9 +224,10 @@
     if (!existing) pollJob(job.id);
   }
   function syncControls() {
-    $("run-button").disabled = state.loading || startingBlocked() || state.saving || state.demoOnly || !state.exam || state.exam.available === false;
-    $("run-button").textContent = atCapacity() ? "4 runs active" : "Run baseline ↗";
-    $("load-models").disabled = state.demoOnly || state.loadingModels;
+    syncSolverModeControls();
+    $("run-button").disabled = state.loading || startingBlocked() || state.saving || state.demoOnly || !state.exam || state.exam.available === false || (pythonSelected() && !pythonSupported());
+    $("run-button").textContent = atCapacity() ? "4 runs active" : pythonSelected() ? "Run Qwen + Python ↗" : "Run baseline ↗";
+    $("load-models").disabled = state.demoOnly || state.loadingModels || pythonSelected();
     $("demo-button").disabled = startingBlocked() || state.loading || state.saving;
     $("refresh-exams").disabled = state.loading;
     $("save-grades").disabled = !state.run || state.run.status === "running" || state.saving || !state.dirty;
@@ -902,7 +975,7 @@
     $("assess-answers").disabled = disabled || !state.materials.some((item) => item.selected);
     $("grade-exam").disabled = disabled || !state.materials.length;
     $("grade-exam").textContent = currentAssessmentActive() ? "Grading this run…" : hasStructuredRun() ? "Grade exam" : "Assess answers";
-    $("grader-model").disabled = disabled;
+    $("grader-model").disabled = syncGraderChoice() || disabled;
     $("human-review").hidden = !latestExamScore();
     $("human-review").disabled = state.saving || state.submitting || currentAssessmentActive();
     $("refresh-assessments").disabled = !state.run || state.assessmentLoading;
@@ -1638,6 +1711,7 @@
       typeof diagnostics.reasoning_tokens === "number" ? `${quantity(diagnostics.reasoning_tokens, 0)} reasoning tokens` : diagnostics.reasoning_present ? "Reasoning reported" : null,
       diagnostics.final_answer_present === false ? "No final answer returned" : null,
     ].filter(Boolean).join(" · ");
+    renderPythonSummary(run);
     $("run-status").textContent = runStatus(run);
     $("run-status").classList.toggle("failed", run.status !== "ok");
     errorAt("run-failure", run.status !== "ok" ? (run.error || "The baseline did not complete. Review any saved output before manually grading this run.") : "");
@@ -1680,6 +1754,7 @@
     state.canDeleteRuns = data.can_delete_runs === true;
     state.canAttachSolutionPages = data.can_attach_solution_pages === true;
     state.canAcceptGraderScore = data.can_accept_grader_score === true;
+    state.canPythonSolver = data.python_solver_available === true;
     state.markdownSolverMode = ["whole_problems", "numbered_groups"].includes(data.markdown_solver_mode) ? data.markdown_solver_mode : "subquestions";
     state.markdownAnswerFormatting = data.markdown_answer_formatting === "verbatim-answer-format-v1";
     if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
@@ -1830,18 +1905,31 @@
   $("pdf-preview-next").addEventListener("click", () => movePDFPreview(1));
   $("pdf-save-plan").addEventListener("click", () => savePDFPlan());
   $("pdf-run-button").addEventListener("click", () => savePDFPlan(true));
+  $("solver-pipeline").addEventListener("change", () => {
+    if (pythonSelected()) {
+      if (state.standardSolverModel === null) state.standardSolverModel = $("solver-model").value;
+    } else {
+      if (state.standardSolverModel !== null) $("solver-model").value = state.standardSolverModel;
+      state.standardSolverModel = null;
+      $("models-note").textContent = "Leave the model blank to use your local configuration.";
+    }
+    errorAt("run-error"); syncControls();
+  });
   $("run-form").addEventListener("submit", async (event) => {
     event.preventDefault(); if (!state.exam || startingBlocked() || state.demoOnly) return;
     if (!settingsValid()) { $("settings-dialog").showModal(); return; }
+    let payload;
+    try { payload = examRunPayload(); }
+    catch (error) { errorAt("run-error", error.message); return; }
     if (!(await canLeave())) return;
     const previousRun = state.run; const version = state.viewVersion;
-    const examId = state.exam.id; const title = state.exam.title; const model = $("solver-model").value.trim();
+    const examId = state.exam.id; const title = state.exam.title; const model = payload.model;
     const structured = !!state.exam.structured_questions;
     state.submitting = true; syncControls(); errorAt("run-error"); errorAt("page-error");
     try {
-      const result = await api("/api/exam-run", {exam_id: examId, model, reasoning_effort: $("reasoning-effort").value || null});
+      const result = await api("/api/exam-run", payload);
       if (version === state.viewVersion && previousRun) renderRun(previousRun, true);
-      trackJob({id: result.job_id, exam_id: examId, kind: "exam", title, model, originVersion: version,
+      trackJob({id: result.job_id, exam_id: examId, kind: "exam", title, model, solver_pipeline: payload.solver_pipeline, originVersion: version,
         stage: structured ? "Starting separate question requests…" : markdownRunPreparation().stage});
     } catch (error) { errorAt("run-error", error.message); }
     finally { state.submitting = false; syncControls(); }

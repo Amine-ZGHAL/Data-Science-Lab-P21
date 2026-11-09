@@ -60,8 +60,13 @@ def load_run(directory: Path) -> tuple[dict, list[dict]]:
         raise HarnessError("Unsupported run manifest.")
     if manifest["kind"] not in {"live_swissai", "synthetic_offline"}:
         raise HarnessError("Unrecognized experiment kind.")
-    if not isinstance(manifest["modes"], list) or not manifest["modes"] or set(manifest["modes"]) - {"baseline", "harness"}:
+    if not isinstance(manifest["modes"], list) or not manifest["modes"] or set(manifest["modes"]) - {"baseline", "harness", "qwen_python"}:
         raise HarnessError("Invalid run modes.")
+    if "qwen_python" in manifest["modes"]:
+        from .python_solver import QWEN_SOLVER_MODEL
+        if (manifest.get("pipeline") != "qwen-python-v1" or manifest["modes"] != ["qwen_python"]
+                or manifest["solver_model"] != QWEN_SOLVER_MODEL):
+            raise HarnessError("Invalid separate Qwen Python pipeline provenance.")
     if len(manifest["modes"]) != len(set(manifest["modes"])):
         raise HarnessError("Duplicate run modes.")
     if digest(manifest["questions"]) != manifest["dataset_sha256"]:
@@ -94,6 +99,8 @@ def evaluate_run(directory: Path, answers: dict, method: str, *, questions=None,
     if grader_budget is not None and (type(grader_budget) is not int or grader_budget < 512):
         raise HarnessError("An optional grader output-token budget must be an integer of at least 512.")
     manifest, records = load_run(directory)
+    if "qwen_python" in manifest["modes"] and method == "numeric":
+        raise HarnessError("Qwen Python answers are free-form. Use separate rubric grading; numeric fields are not inferred.")
     if not valid_id(evaluation_name):
         raise HarnessError("Use a short alphanumeric evaluation name.")
     question_ids = {q["id"] for q in manifest["questions"]}
@@ -132,6 +139,9 @@ def evaluate_run(directory: Path, answers: dict, method: str, *, questions=None,
         grades.append(grade)
     report = {"kind": manifest["kind"], "method": method, "solver_model": manifest["solver_model"],
               "solver_output_token_budget": manifest.get("total_output_token_budget"),
+              "pipeline": manifest.get("pipeline"),
+              "solver_output_token_budget_per_call": manifest.get("output_token_budget_per_call"),
+              "solver_call_counts": manifest.get("call_counts"),
               "grader_model": client.model if method == "rubric" else None,
               "grader_output_token_budget": grader_budget if method == "rubric" else None,
               "created_at": datetime.now(timezone.utc).isoformat(), "code_sha256": code_digest(),
@@ -151,7 +161,11 @@ def write_report_markdown(path: Path, report: dict) -> None:
     lines = ["# Local experiment comparison", ""]
     if report["kind"] == "synthetic_offline":
         lines += ["**SCRIPTED OFFLINE FIXTURE — these numbers are not model performance.**", ""]
-    if "solver_output_token_budget" not in report:
+    if report.get("pipeline") == "qwen-python-v1":
+        cap = report.get("solver_output_token_budget_per_call")
+        budget_note = (f"Qwen Python output-token ceiling per model turn: {cap}." if cap is not None else
+                       "Qwen Python has no application output-token cap per turn; model and Python call counts are bounded separately.")
+    elif "solver_output_token_budget" not in report:
         budget_note = "Output-token ceilings are recorded in the original run manifest."
     elif report["solver_output_token_budget"] is None:
         budget_note = "No application output-token cap was requested for the solver. Provider and model limits still apply."

@@ -18,7 +18,8 @@ from .storage import HarnessError, confined, load_answers, load_env, load_questi
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def make_client(root: Path, role: str, model: str | None = None, temperature=0.0, *, reasoning_effort=None):
+def make_client(root: Path, role: str, model: str | None = None, temperature=0.0, *, reasoning_effort=None,
+                timeout=None, connect_timeout=None, request_started=None):
     env = load_env(root)
     key = env.get("SWISSAI_API_KEY", "")
     model_setting = "SWISSAI_" + role.upper() + "_MODEL"
@@ -29,8 +30,11 @@ def make_client(root: Path, role: str, model: str | None = None, temperature=0.0
         raise HarnessError(f"Set the API key and {model_setting} locally in .env, or select a model explicitly; never paste keys into chat.")
     # Keep the legacy env key readable without imposing its old timeout on live runs.
     client = SwissClient(env.get("SWISSAI_BASE_URL") or BASE_URL, key, chosen,
-                         temperature=temperature, timeout=None, connect_timeout=None,
+                         temperature=temperature, timeout=timeout, connect_timeout=connect_timeout,
                          reasoning_effort=reasoning_effort)
+    if request_started is not None:
+        from .python_pipeline import RequestCountingClient
+        client = RequestCountingClient(client, request_started)
     # CLI, extractor and additional UI processes share admission with this UI.
     schedule = SharedRequestSchedule(root.resolve() / "private" / "api-request-schedule.sqlite3")
     return RateLimitedClient(client, RequestLimiter(shared_schedule=schedule))
@@ -62,7 +66,7 @@ class DemoClient:
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Private ETH baseline evaluation. Harness: placeholder. No training.")
+    p = argparse.ArgumentParser(description="Private ETH evaluation and a separate Qwen/Python pipeline. No training.")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Create ignored private directories and a placeholder .env")
     sub.add_parser("models", help="List model IDs from Swiss AI (authenticated network request)")
@@ -90,6 +94,20 @@ def parser():
     run.add_argument("--split", choices=("dev", "test", "all"), default="dev")
     run.add_argument("--limit", type=int)
     run.add_argument("--vision", action="store_true", help="Confirm selected model supports image inputs")
+    python_run = sub.add_parser("python-run", help="Separate LIVE Qwen solver with isolated Python and call monitoring")
+    python_run.add_argument("--questions", type=Path, required=True)
+    python_run.add_argument("--name", required=True)
+    python_run.add_argument("--split", choices=("dev", "test", "all"), default="dev")
+    python_run.add_argument("--limit", type=int)
+    python_run.add_argument("--vision", action="store_true", help="Confirm Qwen supports the selected question images")
+    python_run.add_argument("--max-model-calls", type=int, default=8, help="Per question, including failed model turns (default: 8)")
+    python_run.add_argument("--max-python-calls", type=int, default=6, help="Per question, including failed Python executions (default: 6)")
+    python_run.add_argument("--budget", type=int, default=None, help="Optional output-token cap per Qwen turn (at least 512)")
+    python_run.add_argument("--python-timeout", type=float, default=10, help="Wall seconds per Python execution (default: 10)")
+    python_status = sub.add_parser("python-status", help="Show saved Qwen/Python counters without reading answers or credentials")
+    python_status.add_argument("--name", required=True)
+    python_demo = sub.add_parser("python-demo", help="Offline Qwen/Python workflow fixture; no model, credentials or network")
+    python_demo.add_argument("--name", default="python-offline-demo")
     grade = sub.add_parser("evaluate", help="Local numeric grading or LIVE Swiss AI rubric grading")
     grade.add_argument("--run", type=Path, required=True)
     grade.add_argument("--answers", type=Path, required=True)
@@ -137,6 +155,59 @@ def dispatch(args, root=ROOT):
             if not {q["id"] for q in questions} <= set(answers):
                 raise HarnessError("Some question IDs are missing reference answers.")
         print("Input validation passed locally. No data was sent and no keys were read.")
+    elif args.command in {"python-run", "python-demo", "python-status"}:
+        from .python_pipeline import pipeline_status, run_python_pipeline, validate_limits
+        from .python_solver import QWEN_SOLVER_MODEL
+        from .python_tool import PythonTool
+        from .storage import digest
+
+        if not valid_id(args.name):
+            raise HarnessError("Use a short alphanumeric run name.")
+        output = confined(results / args.name, results)
+        if args.command == "python-status":
+            print(json.dumps(pipeline_status(output), indent=2))
+            return
+        if output.exists():
+            raise HarnessError("This run name already exists. Saved answers and counters will not be overwritten.")
+        if args.command == "python-demo":
+            question = {"id": "synthetic-force", "question": "A mass of 12 kg accelerates at 3 m/s^2. Find the force.", "split": "dev"}
+            question["_sha256"] = digest(question)
+            question["_content"] = [{"type": "text", "text": question["question"]}]
+            class PythonDemoClient:
+                model, temperature = QWEN_SOLVER_MODEL, 0.0
+                def __init__(self):
+                    self.turn = 0
+                def complete(self, messages, max_tokens=None):
+                    self.turn += 1
+                    return Completion("<python>print(12 * 3)</python>" if self.turn == 1
+                                      else "F = ma = 12 × 3 = 36 N.", 0, 0, "stop")
+            # A synthetic client makes zero HTTP attempts, even though its two
+            # scripted model turns exercise exactly the same solver loop.
+            tool = PythonTool()
+            if tool.check_available()["status"] != "ok":
+                raise HarnessError("Isolated Python is unavailable; no model request was started.")
+            summary = run_python_pipeline(lambda notify: PythonDemoClient(), [question], output,
+                                          python_tool=tool, kind="synthetic_offline")
+        else:
+            validate_limits(args.max_model_calls, args.max_python_calls, args.budget)
+            if args.limit is not None and args.limit < 1:
+                raise HarnessError("Question limit must be positive.")
+            tool = PythonTool(timeout_seconds=args.python_timeout)
+            if tool.check_available()["status"] != "ok":
+                raise HarnessError("Isolated Python is unavailable; no model request was started.")
+            questions = load_questions(args.questions, private)
+            questions = [q for q in questions if args.split == "all" or q.get("split", "dev") == args.split]
+            if args.limit:
+                questions = questions[:args.limit]
+            if not questions:
+                raise HarnessError("No questions match the selected split.")
+            if any(q.get("images") for q in questions) and not args.vision:
+                raise HarnessError("Confirm Qwen supports the selected images with --vision before running.")
+            summary = run_python_pipeline(
+                lambda notify: make_client(root, "solver", QWEN_SOLVER_MODEL, request_started=notify),
+                questions, output, python_tool=tool, max_model_calls=args.max_model_calls,
+                max_python_calls=args.max_python_calls, budget=args.budget)
+        print(json.dumps({key: summary[key] for key in ("pipeline", "status", "counts", "usage", "elapsed_seconds")}, indent=2))
     elif args.command == "run":
         # Reject placeholder modes before reading inputs or credentials.
         if args.mode != "baseline":

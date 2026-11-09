@@ -224,6 +224,9 @@ def _refresh(record, results, store, *, previous_items=None, reset_ids=None):
     refresh_inventory(record)
     store._reset_retry_grades(record, previous_items=previous_items, reset_ids=reset_ids)
     record.update(_totals(record))
+    if record.get("solver_pipeline") == "qwen_python":
+        from .python_exam import python_counts
+        record["python_counts"] = python_counts(record)
 
 
 def _parse_answer(raw):
@@ -343,11 +346,16 @@ def _solve(client, record, question, context):
             system = MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
     images = _target_images(record, question)
     content = multimodal_content(json.dumps(data, ensure_ascii=False, allow_nan=False), images)
-    try:
-        request = _request(client, [{"role": "system", "content": system},
-                                    {"role": "user", "content": content}], record.get("budget"))
-    except Exception:
-        request = _failed_request()
+    if record.get("solver_pipeline") == "qwen_python":
+        from .python_exam import solve_python_request
+        request = solve_python_request(client, question["id"], content, record["python_settings"],
+                                       budget=record.get("budget"))
+    else:
+        try:
+            request = _request(client, [{"role": "system", "content": system},
+                                        {"role": "user", "content": content}], record.get("budget"))
+        except Exception:
+            request = _failed_request()
     if record.get("answer_formatting_policy"):
         return _pending_format(question, request, context)
     return _normalise(question, request, context)
@@ -408,6 +416,11 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                 try:
                     results[identifier] = future.result()
                 except Exception:
+                    if stage == "solve" and record.get("solver_pipeline") == "qwen_python":
+                        # An unexpected adapter failure cannot truthfully be
+                        # represented by the baseline's invented one-call error.
+                        # Leave the last valid checkpoint available for recovery.
+                        raise HarnessError("The Python solver stage could not be recorded. Its last checkpoint was preserved.") from None
                     context, _ = _dependencies(questions, identifier, results)
                     if stage == "format":
                         from .answer_formatter import POLICY
@@ -457,6 +470,13 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         from .answer_formatter import POLICY as FORMAT_POLICY
         formatter_client = _formatter_client(formatter_client, formatter_factory)
         record.update(answer_formatting_policy=FORMAT_POLICY, formatter_model=formatter_client.model)
+    if record.get("solver_pipeline") == "qwen_python":
+        from .answer_formatter import DEFAULT_FORMATTER_MODEL
+        from .python_exam import require_python_client, validate_python_settings
+        require_python_client(solver_client)
+        validate_python_settings(record.get("python_settings"))
+        if not numbered_groups or getattr(formatter_client, "model", None) != DEFAULT_FORMATTER_MODEL:
+            raise HarnessError("The Python pipeline requires numbered groups and the original Qwen formatter.")
     available = _validated_images(image_inventory)
     started, prepared_client = time.monotonic(), splitter_client
 
@@ -535,6 +555,9 @@ def retry_subquestion(store, record, client, *, question_id, progress=None,
     if record.get("markdown_preflight_error"):
         raise HarnessError("Adjust this exam's diagrams and start a new run before retrying it.")
     validate_subquestion_run(record)
+    if record.get("solver_pipeline") == "qwen_python":
+        from .python_exam import require_python_client
+        require_python_client(client)
     targets = retry_affected_ids(record, question_id)
     results = {item["question_id"]: item for item in record["markdown_results"]}
     if question_id in results and results[question_id]["status"] == "ok":
@@ -583,12 +606,18 @@ def _validate_formatted_result(record, question, result, context):
     """Reconstruct the adapter result offline from preserved solver text."""
     from .answer_formatter import validate_formatting
     solver = result["solver_request"]
-    validate_request_record(solver, fields=REQUEST_FIELDS)
-    if solver["api_calls"] != 1 or type(result["solver_reused"]) is not bool:
+    python_mode = record.get("solver_pipeline") == "qwen_python"
+    fields = REQUEST_FIELDS | ({"python_metrics"} if python_mode else set())
+    validate_request_record(solver, fields=fields,
+                            max_api_calls=record["python_settings"]["max_model_calls"] if python_mode else 1)
+    if python_mode:
+        from .python_exam import validate_python_metrics
+        validate_python_metrics(solver, record["python_settings"])
+    if (not python_mode and solver["api_calls"] != 1) or type(result["solver_reused"]) is not bool:
         raise HarnessError("Invalid saved solver stage provenance.")
     if result["solver_reused"] and "parent_id" not in record:
         raise HarnessError("Only a retry may reuse its parent's solver response.")
-    for key in REQUEST_FIELDS - {"status", "error"}:
+    for key in fields - {"status", "error"}:
         if result[key] != solver[key]:
             raise HarnessError("The solver response was changed during answer formatting.")
     expected = _pending_format(question, solver, context, reused=result["solver_reused"])
@@ -611,6 +640,8 @@ def validate_subquestion_run(record):
     from .exams import _validate_answers
     from .markdown_splitter import validate_split
     from .markdown_subquestions import materialize_metadata, validate_plan
+    from .python_exam import python_counts, validate_python_configuration
+    python_mode = validate_python_configuration(record, allow_unprepared=True)
     if (record.get("source_mode") != "extracted" or record.get("execution_mode") != "markdown_subquestions"
             or record.get("structured_questions") is not None or record.get("raw_response") != ""):
         raise HarnessError("Invalid Markdown subquestion execution mode.")
@@ -671,7 +702,11 @@ def validate_subquestion_run(record):
         previous, answers = -1, []
         for result in results:
             formatted = formatting_policy is not None and isinstance(result, dict) and result.get("api_calls") != 0
-            validate_request_record(result, fields=FORMATTED_RESULT_FIELDS if formatted else RESULT_FIELDS)
+            fields = FORMATTED_RESULT_FIELDS if formatted else RESULT_FIELDS
+            if python_mode and formatted:
+                fields = fields | {"python_metrics"}
+            validate_request_record(result, fields=fields,
+                                    max_api_calls=record["python_settings"]["max_model_calls"] if python_mode else 1)
             entry = indexed.get(result["question_id"]) if isinstance(result["question_id"], str) else None
             if entry is None or entry[0] <= previous:
                 raise HarnessError("Subquestion results must have unique plan IDs in source order.")
@@ -720,6 +755,12 @@ def validate_subquestion_run(record):
     totals = _totals(record)
     if type(record.get("api_calls")) is not int or totals != {"api_calls": record["api_calls"], "usage": record["usage"]}:
         raise HarnessError("Saved subquestion request totals are inconsistent.")
+    if python_mode:
+        counts = record.get("python_counts")
+        expected = python_counts(record)
+        if (not isinstance(counts, dict) or counts != expected or set(counts) != set(expected)
+                or any(type(value) is not int or value < 0 for value in counts.values())):
+            raise HarnessError("Saved Python solver totals are inconsistent.")
 
 
 def hydrate_subquestion_run(record):
