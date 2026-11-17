@@ -1,10 +1,17 @@
 """Synthetic Qwen/Python control-flow tests; no credentials, files, or network."""
 from copy import deepcopy
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import json
+import threading
+from types import SimpleNamespace
 import unittest
 
-from eth_harness.client import Completion, EmptyAnswerError
-from eth_harness.python_solver import QWEN_SOLVER_MODEL, solve_python
+from eth_harness.client import ClientError, Completion, EmptyAnswerError
+from eth_harness.python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICY,
+                                       PERSISTENT_PYTHON_SOLVER_POLICY, PYTHON_FREEFORM_TASK_SYSTEM,
+                                       PYTHON_SOLVER_SYSTEM, _PERSISTENT_INSTRUCTIONS,
+                                       QWEN_SOLVER_MODEL, solve_python)
 from eth_harness.storage import HarnessError
 
 
@@ -24,6 +31,11 @@ class Client:
     def __init__(self, *responses):
         self.responses = list(responses)
         self.calls = []
+        self.stream_calls = 0
+
+    def complete_stream(self, messages, max_tokens=None):
+        self.stream_calls += 1
+        return self.complete(messages, max_tokens=max_tokens)
 
     def complete(self, messages, max_tokens=None):
         self.calls.append((deepcopy(messages), max_tokens))
@@ -37,6 +49,16 @@ class Tool:
     def __init__(self, *responses):
         self.responses = list(responses)
         self.calls = []
+        self.sessions_opened = 0
+        self.sessions_closed = 0
+
+    @contextmanager
+    def session(self):
+        self.sessions_opened += 1
+        try:
+            yield self
+        finally:
+            self.sessions_closed += 1
 
     def execute(self, code):
         self.calls.append(code)
@@ -48,13 +70,116 @@ class Tool:
         return response
 
 
+class StatefulTool:
+    """Only executes the invented programs below; never accepts model output."""
+    def __init__(self):
+        self.closed = []
+
+    @contextmanager
+    def session(self):
+        scope = {}
+
+        def execute(code):
+            lines = []
+            scope["print"] = lambda value: lines.append(str(value))
+            try:
+                exec(code, scope, scope)
+            except Exception as exc:
+                return result("error", stdout="\n".join(lines), stderr=type(exc).__name__)
+            return result(stdout="\n".join(lines))
+
+        try:
+            yield SimpleNamespace(execute=execute)
+        finally:
+            scope.clear()
+            self.closed.append(True)
+
+    def execute(self, code):
+        with self.session() as session:
+            return session.execute(code)
+
+
 class PythonSolverTests(unittest.TestCase):
+    def test_request_errors_keep_only_typed_diagnostic_reason(self):
+        for code, status in (("http_error", 502), ("connection_error", None),
+                             ("invalid_fields", None), ("timeout", None)):
+            with self.subTest(code=code):
+                error = ClientError("PRIVATE_PROVIDER_BODY", code=code, http_status=status)
+                record = solve_python(Client(error), QUESTION, python_tool=Tool())
+                details = record["failure_diagnostics"]
+                self.assertEqual(record["error_code"], "api_error")
+                self.assertEqual(details["source"], "client_error")
+                self.assertEqual(details["code"], code)
+                self.assertEqual(details["exception_type"], "ClientError")
+                self.assertEqual(details["http_status"], status)
+                self.assertEqual(record["http_status"], status)
+                self.assertNotIn("PRIVATE_PROVIDER_BODY", json.dumps(record))
+
+    def test_empty_answer_distinguishes_output_limit_and_reasoning_only_response(self):
+        for finish, reasoning, tokens in (("length", True, 4096), ("stop", True, 512), ("stop", False, 0)):
+            with self.subTest(finish=finish, reasoning=reasoning):
+                error = EmptyAnswerError(finish_reason=finish, input_tokens=10, output_tokens=20,
+                                         reasoning_present=reasoning, reasoning_tokens=tokens)
+                record = solve_python(Client(error), QUESTION, python_tool=Tool())
+                details = record["failure_diagnostics"]
+                self.assertEqual(details["code"], "output_limit" if finish == "length" else "empty_answer")
+                self.assertEqual(details["finish_reason"], finish)
+                self.assertEqual(details["exception_type"], "EmptyAnswerError")
+                self.assertIs(details["reasoning_present"], reasoning)
+                self.assertEqual(details["reasoning_tokens"], tokens)
+                self.assertIs(details["final_answer_present"], False)
+                self.assertEqual(record["usage"], {"input_tokens": 10, "output_tokens": 20})
+
+    def test_transport_diagnostics_survive_without_private_error_text(self):
+        error = ClientError("PRIVATE", code="connection_error",
+                            transport_error="incomplete_response_body", transport_phase="read_body")
+        record = solve_python(Client(error), QUESTION, python_tool=Tool())
+        self.assertEqual(record["failure_diagnostics"]["transport_error"], "incomplete_response_body")
+        self.assertEqual(record["failure_diagnostics"]["transport_phase"], "read_body")
+        self.assertEqual(record["error_code"], "api_error")
+        self.assertNotIn("PRIVATE", json.dumps(record))
+
+    def test_nonempty_cutoff_keeps_length_without_retaining_response(self):
+        record = solve_python(Client(Completion("PRIVATE_TRUNCATED_RESPONSE", 3, 5, "length")),
+                              QUESTION, python_tool=Tool())
+        self.assertEqual(record["error_code"], "incomplete_response")
+        self.assertEqual(record["failure_diagnostics"]["code"], "output_limit")
+        self.assertEqual(record["failure_diagnostics"]["finish_reason"], "length")
+        self.assertIs(record["failure_diagnostics"]["final_answer_present"], True)
+        self.assertNotIn("PRIVATE_TRUNCATED_RESPONSE", json.dumps(record))
+
+    def test_nonclient_exception_class_is_allowlisted_not_arbitrary_text(self):
+        private_type = type("PRIVATE_EXCEPTION_CLASS", (Exception,), {})
+        for error, expected in ((RuntimeError("PRIVATE_ERROR"), "RuntimeError"),
+                                (private_type("PRIVATE_ERROR"), "other_exception")):
+            with self.subTest(expected=expected):
+                record = solve_python(Client(error), QUESTION, python_tool=Tool())
+                details = record["failure_diagnostics"]
+                self.assertEqual(details["source"], "local_exception")
+                self.assertEqual(details["exception_type"], expected)
+                self.assertEqual(details["code"], "local_exception")
+                self.assertNotIn("PRIVATE_", json.dumps(record))
+
+    def test_untrusted_client_diagnostic_values_are_sanitized(self):
+        error = ClientError("PRIVATE_BODY")
+        error.code, error.finish_reason, error.http_status = ["PRIVATE_CODE"], "PRIVATE_FINISH", True
+        error.transport_error, error.transport_phase = ["PRIVATE"], "PRIVATE"
+        record = solve_python(Client(error), QUESTION, python_tool=Tool())
+        details = record["failure_diagnostics"]
+        self.assertEqual(details["code"], "unknown")
+        self.assertIsNone(details["finish_reason"])
+        self.assertIsNone(details["http_status"])
+        self.assertIsNone(details["transport_error"])
+        self.assertIsNone(details["transport_phase"])
+        self.assertNotIn("PRIVATE_", json.dumps(record))
+
     def test_direct_free_form_answer_needs_no_python_or_formatting_call(self):
         client, tool = Client("The answer is **5**."), Tool()
         record = solve_python(client, QUESTION, python_tool=tool)
         self.assertEqual(record["status"], "ok")
         self.assertEqual(record["prediction"], {"answer": "The answer is **5**.", "value": None, "unit": ""})
         self.assertEqual(record["mode"], "qwen_python")
+        self.assertEqual(record["policy"], PYTHON_SOLVER_POLICY)
         self.assertEqual(record["model"], QWEN_SOLVER_MODEL)
         self.assertEqual(record["question_sha256"], QUESTION["_sha256"])
         self.assertEqual(record["split"], "test")
@@ -64,6 +189,7 @@ class PythonSolverTests(unittest.TestCase):
         self.assertEqual(record["python_failures"], 0)
         self.assertEqual(record["usage"], {"input_tokens": 10, "output_tokens": 5})
         self.assertEqual(tool.calls, [])
+        self.assertEqual(tool.sessions_opened, 0)
         self.assertIsNone(client.calls[0][1])
         self.assertGreaterEqual(record["latency_seconds"], 0)
 
@@ -72,17 +198,21 @@ class PythonSolverTests(unittest.TestCase):
         original = deepcopy(QUESTION)
         solve_python(client, QUESTION, python_tool=Tool())
         messages = client.calls[0][0]
-        self.assertEqual(messages[1]["content"], QUESTION["_content"])
+        self.assertEqual(messages[1]["content"][:-1], QUESTION["_content"])
         self.assertEqual(QUESTION, original)
         serialized = json.dumps(messages)
         self.assertNotIn("REFERENCE_SENTINEL", serialized)
         self.assertNotIn("RUBRIC_SENTINEL", serialized)
         self.assertNotIn("Return only one JSON", messages[0]["content"])
-        system = messages[0]["content"]
+        self.assertEqual(messages[0]["content"], PYTHON_FREEFORM_TASK_SYSTEM)
+        self.assertEqual(client.stream_calls, 1)
+        system = messages[1]["content"][-1]["text"]
         for library in ("Python standard library", "NumPy", "SymPy", "mpmath"):
             self.assertIn(library, system)
         self.assertIn("No other\nthird-party libraries are available", system)
-        self.assertIn("Each Python call starts fresh", system)
+        self.assertIn("persist across calls", system)
+        self.assertIn("Each new question or retry starts with a separate empty session", system)
+        self.assertNotIn("Each Python call starts fresh", system)
 
     def test_python_request_then_final_answer_tracks_usage_and_passes_output(self):
         client = Client("<python>\nprint(2 + 3)\n</python>", "The result is 5.")
@@ -102,18 +232,84 @@ class PythonSolverTests(unittest.TestCase):
         self.assertNotIn("extra_secret", tool_message)
         self.assertEqual(len(client.calls[0][0]), 2)
         self.assertEqual(len(client.calls[1][0]), 4)
+        self.assertEqual(tool.sessions_opened, 1)
+        self.assertEqual(tool.sessions_closed, 1)
 
-    def test_python_error_or_timeout_can_be_corrected_in_next_turn(self):
-        for status in ("error", "timeout"):
-            with self.subTest(status=status):
+    def test_v3_keeps_task_system_images_and_user_protocol_once_across_turns(self):
+        question = deepcopy(QUESTION)
+        question["_content"].append({"type": "image_url", "image_url": {"url": "data:image/png;base64,SYNTHETIC"}})
+        before = deepcopy(question)
+        client = Client("<python>x = 2</python>", "<python>print(x + 3)</python>", "5")
+        record = solve_python(client, question, python_tool=StatefulTool(), task_instructions="EXACT_STANDARD_SYSTEM")
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(client.stream_calls, 3)
+        for messages, budget in client.calls:
+            self.assertEqual(messages[0], {"role": "system", "content": "EXACT_STANDARD_SYSTEM"})
+            self.assertEqual(messages[1]["content"][:-1], before["_content"])
+            self.assertEqual(messages[1]["content"][-1], {"type": "text", "text": PYTHON_SOLVER_SYSTEM.format(
+                max_model_calls=8, max_python_calls=6, session_instructions=_PERSISTENT_INSTRUCTIONS)})
+            self.assertEqual(json.dumps(messages).count("To call Python, return ONLY"), 1)
+            self.assertIsNone(budget)
+        self.assertEqual(client.calls[1][0][2]["content"], "<python>x = 2</python>")
+        self.assertEqual(client.calls[2][0][2:4], client.calls[1][0][2:4])
+        self.assertEqual(question, before)
+
+    def test_v3_text_only_question_stays_verbatim_before_protocol(self):
+        client = Client("5")
+        solve_python(client, {**QUESTION, "_content": "Exact invented question."}, python_tool=Tool())
+        self.assertEqual(client.calls[0][0][1]["content"][0],
+                         {"type": "text", "text": "Exact invented question."})
+
+    def test_v3_missing_stream_transport_never_falls_back_to_nonstream(self):
+        class NonstreamOnly:
+            model = QWEN_SOLVER_MODEL
+            def complete(self, *args, **kwargs):
+                raise AssertionError("Must not fall back")
+        tool = Tool()
+        record = solve_python(NonstreamOnly(), QUESTION, python_tool=tool)
+        self.assertEqual(record["error_code"], "api_error")
+        self.assertEqual(record["failure_diagnostics"]["exception_type"], "AttributeError")
+        self.assertEqual(tool.calls, [])
+
+    def test_saved_v2_keeps_exact_system_nonstream_and_persistent_session(self):
+        client = Client("<python>x = 2</python>", "<python>print(x + 3)</python>", "5")
+        tool = StatefulTool()
+        record = solve_python(client, QUESTION, python_tool=tool, task_instructions="OLD_TASK_SYSTEM",
+                              python_policy=PERSISTENT_PYTHON_SOLVER_POLICY)
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["policy"], "qwen-python-persistent-v2")
+        self.assertEqual(client.stream_calls, 0)
+        expected = PYTHON_SOLVER_SYSTEM.format(max_model_calls=8, max_python_calls=6,
+                                               session_instructions=_PERSISTENT_INSTRUCTIONS) + "\nOLD_TASK_SYSTEM"
+        for messages, _ in client.calls:
+            self.assertEqual(messages[0]["content"], expected)
+            self.assertEqual(messages[1]["content"], QUESTION["_content"])
+        self.assertEqual(tool.closed, [True])
+
+    def test_normal_error_or_legacy_timeout_can_be_corrected_in_next_turn(self):
+        for status, policy in (("error", PYTHON_SOLVER_POLICY), ("timeout", LEGACY_PYTHON_SOLVER_POLICY)):
+            with self.subTest(status=status, policy=policy):
                 tool = Tool(result(status, "", stderr="Calculation did not complete."), result())
                 client = Client("<python>print(missing)</python>", "<python>print(2+3)</python>", "5")
-                record = solve_python(client, QUESTION, python_tool=tool)
+                record = solve_python(client, QUESTION, python_tool=tool, python_policy=policy)
                 self.assertEqual(record["status"], "ok")
                 self.assertEqual(record["model_calls"], 3)
                 self.assertEqual(record["python_calls"], 2)
                 self.assertEqual(record["python_failures"], 1)
                 self.assertIn(f'"status": "{status}"', client.calls[1][0][-1]["content"])
+
+    def test_lost_persistent_session_is_not_replaced_or_replayed(self):
+        tool = Tool(result("timeout", "", stderr="Python session closed; state lost."),
+                    result("unavailable", "", stderr="Python session closed; state lost."))
+        client = Client("<python>while True: pass</python>", "<python>print(2+3)</python>", "must not run")
+        record = solve_python(client, QUESTION, python_tool=tool)
+        self.assertEqual(record["error_code"], "python_unavailable")
+        self.assertEqual(record["python_calls"], 2)
+        self.assertEqual(record["python_failures"], 2)
+        self.assertEqual(tool.sessions_opened, 1)
+        self.assertEqual(tool.sessions_closed, 1)
+        self.assertEqual(len(tool.calls), 2)
+        self.assertEqual(len(client.calls), 2)
 
     def test_tool_implementation_exception_is_suppressed_and_counted(self):
         tool = Tool(RuntimeError("HOST_SECRET"))
@@ -355,6 +551,109 @@ class PythonSolverTests(unittest.TestCase):
                 self.assertEqual(client.calls, [])
         with self.assertRaises(HarnessError):
             solve_python(Client("5"), QUESTION, python_tool=None)
+
+    def test_persistent_variables_survive_error_and_each_attempt_starts_empty(self):
+        tool = StatefulTool()
+        for value in (7, 11):
+            client = Client(
+                f"<python>assert 'x' not in globals()\nx = {value}\n1 / 0</python>",
+                "<python>print(x + 1)</python>", "Done.")
+            record = solve_python(client, QUESTION, python_tool=tool)
+            self.assertEqual(record["status"], "ok")
+            self.assertEqual(record["python_failures"], 1)
+            output = client.calls[-1][0][-1]["content"]
+            self.assertIn(f'"stdout": "{value + 1}"', output)
+        self.assertEqual(tool.closed, [True, True])
+
+    def test_concurrent_attempts_never_share_their_namespace(self):
+        tool, barrier = StatefulTool(), threading.Barrier(2)
+
+        def run(value):
+            def progress(event):
+                if event["kind"] == "python_end" and event["python_calls"] == 1:
+                    barrier.wait(timeout=5)
+
+            client = Client(f"<python>x = {value}</python>", "<python>print(x)</python>", "Done.")
+            record = solve_python(client, QUESTION, python_tool=tool, progress=progress,
+                                  strict_progress=True)
+            return record, client.calls[-1][0][-1]["content"]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(run, (17, 29)))
+        for value, (record, output) in zip((17, 29), outcomes):
+            self.assertEqual(record["status"], "ok")
+            self.assertIn(f'"stdout": "{value}"', output)
+        self.assertEqual(len(tool.closed), 2)
+
+    def test_saved_legacy_policy_uses_fresh_calls_and_original_instructions(self):
+        class FreshOnlyTool:
+            def __init__(self):
+                self.tool = StatefulTool()
+
+            def execute(self, code):
+                return self.tool.execute(code)
+
+        client = Client("<python>x = 7</python>", "<python>print(x)</python>", "Done.")
+        tool = FreshOnlyTool()
+        record = solve_python(client, QUESTION, python_tool=tool,
+                              python_policy=LEGACY_PYTHON_SOLVER_POLICY)
+        self.assertEqual(record["policy"], LEGACY_PYTHON_SOLVER_POLICY)
+        self.assertEqual(record["python_failures"], 1)
+        self.assertIn("NameError", client.calls[-1][0][-1]["content"])
+        system = client.calls[0][0][0]["content"]
+        self.assertIn("Each Python call starts fresh", system)
+        self.assertNotIn("persist across calls", system)
+        self.assertNotIn("final expression", system)
+
+    def test_invalid_policy_or_session_capability_fails_before_model_call(self):
+        for policy in (None, [], "future-policy"):
+            client = Client("5")
+            with self.subTest(policy=policy), self.assertRaises(HarnessError):
+                solve_python(client, QUESTION, python_tool=Tool(), python_policy=policy)
+            self.assertEqual(client.calls, [])
+        client = Client("5")
+        with self.assertRaises(HarnessError):
+            solve_python(client, QUESTION, python_tool=SimpleNamespace(execute=lambda code: result()))
+        self.assertEqual(client.calls, [])
+
+    def test_session_is_closed_after_model_or_protocol_failure(self):
+        for response, code in ((RuntimeError("private"), "api_error"),
+                               ("bad <python>mixed</python>", "invalid_tool_request")):
+            with self.subTest(code=code):
+                tool = Tool()
+                record = solve_python(Client("<python>x = 1</python>", response), QUESTION,
+                                      python_tool=tool)
+                self.assertEqual(record["error_code"], code)
+                self.assertEqual(tool.sessions_opened, 1)
+                self.assertEqual(tool.sessions_closed, 1)
+
+    def test_strict_progress_failure_closes_an_existing_session(self):
+        def progress(event):
+            if event["kind"] == "model_start" and event["model_calls"] == 2:
+                raise OSError("Checkpoint unavailable")
+
+        tool = Tool()
+        client = Client("<python>x = 1</python>", "must not run")
+        with self.assertRaisesRegex(OSError, "Checkpoint unavailable"):
+            solve_python(client, QUESTION, python_tool=tool, progress=progress, strict_progress=True)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(tool.sessions_closed, 1)
+
+    def test_session_start_failure_is_terminal_without_fresh_fallback(self):
+        class BrokenTool(Tool):
+            @contextmanager
+            def session(self):
+                raise OSError("HOST_SECRET")
+                yield
+
+        tool, client = BrokenTool(), Client("<python>x = 1</python>", "must not run")
+        record = solve_python(client, QUESTION, python_tool=tool)
+        self.assertEqual(record["error_code"], "python_unavailable")
+        self.assertEqual(record["python_calls"], 1)
+        self.assertEqual(record["python_failures"], 1)
+        self.assertEqual(tool.calls, [])
+        self.assertEqual(len(client.calls), 1)
+        self.assertNotIn("HOST_SECRET", json.dumps(record))
 
 
 if __name__ == "__main__":

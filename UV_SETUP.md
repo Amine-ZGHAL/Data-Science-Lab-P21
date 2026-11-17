@@ -1,10 +1,11 @@
 # One Python environment
 
-Use the repository's `uv` workspace for the baseline app and PDF extractor.
+Use the repository's `uv` workspace for ETH Exam Lab and the PDF extractor.
 Both use Python 3.13.12 and the same root `.venv`. The root `pyproject.toml`
 declares dependencies, `.python-version` selects Python, and `uv.lock` records
-the resolved versions. The baseline package is installed in editable mode, so
-source changes take effect without a separate installation.
+the resolved versions. The app is installed in editable mode. Source changes
+need no package reinstall, but an already running server must be restarted to
+load them. Do not restart it while jobs are active unless explicitly requested.
 
 ## Install
 
@@ -20,7 +21,7 @@ is needed. Avoid `uv pip install` for project dependencies: update
 The Paddle packages are included in the default environment so running the app
 and extractor does not switch environments or remove each other's packages.
 
-## Start the baseline app
+## Start ETH Exam Lab
 
 ```bash
 uv run --locked --no-env-file --directory eth_agent_harness python -m eth_harness ui
@@ -29,20 +30,34 @@ uv run --locked --no-env-file --directory eth_agent_harness python -m eth_harnes
 Open <http://127.0.0.1:8765/>. The working directory keeps the app's local
 configuration, private inputs, and saved results under `eth_agent_harness/`.
 `--no-env-file` prevents uv from loading dotenv files; the app itself loads its
-existing `.env` only for an explicitly requested API action. Harness features
-remain placeholders.
+existing `.env` only for an explicitly requested API action. Use `--port 8766`
+if you want the port used by the current local experiments; the default is 8765.
 
-The sidebar shows exams already extracted to `pdf_text_extractor/output/` and
-their saved model runs. Select an exam, review the extracted source, send the
-whole exam to a baseline model in one request, then grade each answer/subpart
-manually. Numeric checking and model grading are not used by this UI. Grades
-and notes are local and are never sent back to the solver. The default exam
-output budget is 16,384 tokens.
+The sidebar shows extracted exams and saved runs. Standard Markdown solving sends
+numbered subquestions separately, keeps nested lettered parts together, and passes
+only declared prerequisite answers. A separate Qwen formatter selects verbatim
+answer spans. Select Standard for solving without tools, or Qwen + Python /
+DeepSeek + Python for the same pipeline with an isolated persistent interpreter,
+including NumPy and SymPy. New Python runs stream model responses and put tool
+instructions in the user message. The old calculator `--mode harness` prototype
+remains disabled.
+
+Model grading and optional human review are available in the UI. Python batches
+use DeepSeek with official problem-specific solution crops and three grading votes
+per answer. Those references and grades are never sent to the solver. The batch
+coordinator schedules up to four jobs, bounded solver retries, and continuous
+retries for unresolved grades. Saved substantive grades are preserved.
+
+Model requests have no application output-token cap or socket timeout. Provider
+limits still apply. Shared request pacing spaces starts by at least 6.5 seconds
+and handles HTTP 429 cooldowns. Python executions have separate resource limits;
+see the [app guide](eth_agent_harness/README.md#python-in-the-existing-exam-pipeline).
 
 The UI and extractor run independently. Refresh the exam list after creating a
 new extraction; opening the app does not run Paddle or inspect source PDFs.
-The extractor omits figures, so review diagram-dependent questions and OCR
-quality yourself before treating the result as an accuracy measurement.
+Paddle extraction retains available diagram crops by default; `--omit-images`
+requests text only. Review OCR quality and diagram associations locally before
+treating the result as an accuracy measurement.
 
 For synthetic development without discovering real extracted exams:
 
@@ -62,14 +77,14 @@ From the repository root, replace the example path with the PDF you choose:
 uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py path/to/exam.pdf
 ```
 
-This uses the same root environment. The extractor still writes its normal
-local output and retains its existing behavior. Its old `.venv` or
-`.venv-paddle` folders are preserved but are not used by this command. Avoid
-passing their Python executables or adding inline script dependencies, because
-those can select a separate environment. Extractor model weights are downloaded
+This uses the same root environment and writes local extractor output. Separate
+`pdf_text_extractor/.venv` and `.venv-paddle` environments are unnecessary; use
+the root `pyproject.toml` and `uv.lock` rather than a component requirements file.
+Avoid inline script dependencies that select a separate environment.
+Extractor model weights are downloaded
 when the extractor needs them; `uv.lock` pins packages, not model revisions.
 
-## Run the baseline synthetic tests
+## Run synthetic tests
 
 From the repository root:
 
@@ -81,10 +96,15 @@ This suite uses synthetic fixtures. They do not need API keys or private exams.
 Do not open `.env`, `pdf_text_extractor/exams/`, or `pdf_text_extractor/output/`
 to troubleshoot environment installation.
 
-The supplied Paddle configuration targets local CPU inference, including Apple
-Silicon. It does not configure CUDA or Mac GPU inference. The legacy
-`command_line_scoring/` toolkit has its own requirements and is not installed
-or invoked by this baseline app.
+The default Paddle dependency group targets local CPU inference, including Apple
+Silicon; it does not use the Mac GPU. A separate `gpu` dependency group supports
+the documented NVIDIA setup on Linux/Windows. See the
+[GPU guide](pdf_text_extractor/README_GPU.md) before switching groups, and do not
+change the active environment while jobs are running.
+
+The legacy `command_line_scoring/` toolkit is retained as a separate reference
+and optional CLI tool. It has its own requirements and is not installed or
+invoked by ETH Exam Lab.
 
 References: [uv workspaces](https://docs.astral.sh/uv/concepts/projects/workspaces/)
 and [PaddleOCR Apple Silicon setup](https://www.paddleocr.ai/v3.6.0/en/version3.x/pipeline_usage/PaddleOCR-VL-Apple-Silicon.html).

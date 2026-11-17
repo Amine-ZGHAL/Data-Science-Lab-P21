@@ -1,0 +1,178 @@
+"""Full solver-stream tests with invented input and a mocked HTTPS transport."""
+
+import http.client
+import json
+import unittest
+
+from eth_harness.client import API_HOST, BASE_URL, ClientError, EmptyAnswerError, SwissClient
+import test_streaming_client
+from test_streaming_client import chunk, event
+
+
+DONE = b"data: [DONE]\n\n"
+
+
+class FullSolverStreamTests(unittest.TestCase):
+    setUp = test_streaming_client.StreamingClientTests.setUp
+    set_stream = test_streaming_client.StreamingClientTests.set_stream
+    assert_closed_once = test_streaming_client.StreamingClientTests.assert_closed_once
+
+    def complete(self, max_tokens=None):
+        return self.client.complete_stream(self.messages, max_tokens=max_tokens)
+
+    def test_full_final_content_and_usage_require_terminal_stop_and_done(self):
+        body = (event(chunk(reasoning_content="private invented reasoning"))
+                + event(chunk("Invented ")) + event(chunk("answer", finish="stop", tool_calls=[]))
+                + event({"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 9,
+                    "completion_tokens_details": {"reasoning_tokens": 7}}}) + DONE)
+        trailing = event({"error": "past end of completed stream"})
+        self.set_stream(body + trailing)
+        result = self.complete()
+        self.assertEqual((result.content, result.finish_reason), ("Invented answer", "stop"))
+        self.assertEqual((result.input_tokens, result.output_tokens), (0, 9))
+        self.assertEqual(self.body.tell(), len(body))
+        self.assertNotIn("private", result.content)
+        self.assertNotIn("private", repr(result))
+        self.assertFalse(hasattr(result, "reasoning_content"))
+        self.assert_closed_once()
+
+    def test_wire_matches_nonstreaming_payload_except_stream_and_uses_same_unlimited_tls_transport(self):
+        self.set_stream(event(chunk("Invented final", finish="stop")) + DONE)
+        self.complete()
+        args, kwargs = self.connection.request.call_args
+        expected = self.client._completion_payload(self.messages, None, stream=False)
+        self.assertEqual(json.loads(kwargs["body"]), {**expected, "stream": True})
+        self.assertEqual(args, ("POST", "/v1/chat/completions"))
+        self.assertEqual(kwargs["headers"]["Accept"], "text/event-stream")
+        self.assertEqual(self.factory.call_args.args, (API_HOST,))
+        self.assertEqual(self.factory.call_args.kwargs["port"], 443)
+        self.assertIsNone(self.factory.call_args.kwargs["timeout"])
+        self.assertTrue(self.factory.call_args.kwargs["context"].check_hostname)
+        self.connection.sock.settimeout.assert_called_once_with(None)
+
+    def test_explicit_supported_settings_are_preserved_without_adding_caps(self):
+        self.client = SwissClient(BASE_URL, "synthetic-test-key", "CSCS-Inference/zai-org/GLM-5.3",
+                                  reasoning_effort="low", temperature=0.25)
+        self.set_stream(event(chunk("Invented final", finish="stop")) + DONE)
+        self.complete(max_tokens=100_000_000)
+        payload = json.loads(self.connection.request.call_args.kwargs["body"])
+        self.assertEqual(payload, self.client._completion_payload(self.messages, 100_000_000, stream=True))
+        self.assertNotIn("stream_options", payload)
+
+    def test_partial_python_text_never_returns_before_both_terminal_markers(self):
+        for body in (event(chunk("<python>print(7)</python>")),
+                     event(chunk("<python>print(7)</python>", finish="stop")),
+                     event(chunk("<python>print(7)</python>")) + DONE,
+                     event(chunk("<python>print(7)")) + DONE):
+            with self.subTest(body_bytes=len(body)):
+                self.factory.reset_mock()
+                self.set_stream(body)
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.code, "incomplete_stream")
+                self.assertNotIn("print", str(caught.exception))
+                self.assert_closed_once()
+
+    def test_empty_and_reasoning_only_terminal_streams_keep_only_safe_usage(self):
+        for reasoning in (None, "private invented reasoning"):
+            with self.subTest(has_reasoning=reasoning is not None):
+                self.factory.reset_mock()
+                self.set_stream(event(chunk(reasoning_content=reasoning, finish="stop"))
+                    + event({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 20,
+                        "completion_tokens_details": {"reasoning_tokens": 20 if reasoning else 0}}}) + DONE)
+                with self.assertRaises(EmptyAnswerError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.reasoning_present, reasoning is not None)
+                self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens), (10, 20))
+                self.assertEqual(caught.exception.code, "empty_answer")
+                self.assertNotIn("private", str(caught.exception))
+                self.assert_closed_once()
+
+    def test_absent_usage_is_unknown_not_zero(self):
+        self.set_stream(event(chunk("Invented final", finish="stop")) + DONE)
+        result = self.complete()
+        self.assertIsNone(result.input_tokens)
+        self.assertIsNone(result.output_tokens)
+
+    def test_nullable_optional_role_and_empty_tool_metadata_are_accepted(self):
+        self.set_stream(event(chunk(role=None, tool_calls=[]))
+                        + event(chunk("Invented final", finish="stop", role=None)) + DONE)
+        self.assertEqual(self.complete().content, "Invented final")
+        self.assert_closed_once()
+
+    def test_provider_error_after_headers_or_final_finish_cannot_be_accepted(self):
+        for prefix in (b"", event(chunk("<python>print(7)</python>", finish="stop"))):
+            with self.subTest(after_finish=bool(prefix)):
+                self.factory.reset_mock()
+                self.set_stream(prefix + event({"error": "private provider error"}) + DONE)
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.code, "provider_error")
+                self.assertIsNone(caught.exception.http_status)
+                self.assertNotIn("private", str(caught.exception))
+                self.assert_closed_once()
+
+    def test_refusal_limit_native_tools_and_late_choices_fail_without_partial_answer(self):
+        cases = [(chunk("private", finish="length"), "output_limit"),
+                 (chunk("private", finish="content_filter"), "refused"),
+                 (chunk("private", refusal="private refusal"), "refused"),
+                 (chunk("private", tool_calls=[{"id": "private"}]), "unsupported_stream"),
+                 (chunk("private", function_call={}), "unsupported_stream"),
+                 (chunk("private", finish="tool_calls"), "invalid_fields")]
+        for value, code in cases:
+            with self.subTest(code=code):
+                self.factory.reset_mock()
+                self.set_stream(event(value) + DONE)
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.code, code)
+                self.assertNotIn("private", str(caught.exception))
+                self.assert_closed_once()
+        self.factory.reset_mock()
+        self.set_stream(event(chunk("finished", finish="stop")) + event(chunk("late")) + DONE)
+        with self.assertRaises(ClientError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.code, "invalid_fields")
+
+    def test_malformed_fields_json_and_sse_are_rejected_without_echoing_text(self):
+        invalid = [event([]), event({"choices": []}), event({"choices": [None]}),
+                   event(chunk([], finish="stop")), event(chunk("private", role="user")),
+                   event(chunk("private", reasoning_content={"private": 1})),
+                   b"event: error\ndata: private provider error\n\n",
+                   b"data: private invalid JSON\n\n", b"data: \xff\n\n",
+                   b'data: {"choices":[],"choices":[]}\n\n']
+        for usage in ([], {"prompt_tokens": True}, {"completion_tokens": -1},
+                      {"completion_tokens_details": []}, {"completion_tokens_details": {"reasoning_tokens": "private"}}):
+            value = chunk("private", finish="stop")
+            value["usage"] = usage
+            invalid.append(event(value))
+        for body in invalid:
+            with self.subTest(case=invalid.index(body)):
+                self.factory.reset_mock()
+                self.set_stream(body + DONE)
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertNotIn("private", str(caught.exception))
+                self.assert_closed_once()
+
+    def test_interrupted_body_keeps_typed_transport_failure_and_closes_connection(self):
+        self.response.readline.side_effect = [*event(chunk("<python>print(7)</python>")).splitlines(keepends=True),
+                                            http.client.IncompleteRead(b"private body")]
+        with self.assertRaises(ClientError) as caught:
+            self.complete()
+        self.assertEqual((caught.exception.code, caught.exception.transport_error, caught.exception.transport_phase),
+                         ("connection_error", "incomplete_response_body", "read_body"))
+        self.assertNotIn("private", str(caught.exception))
+        self.assert_closed_once()
+
+    def test_wrong_content_type_does_not_read_provider_body(self):
+        self.headers["Content-Type"] = "application/json"
+        with self.assertRaises(ClientError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.code, "unsupported_stream")
+        self.response.readline.assert_not_called()
+        self.assert_closed_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

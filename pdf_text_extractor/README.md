@@ -18,8 +18,8 @@ uv run --locked --no-env-file python pdf_text_extractor/extract_paddle.py pdf_te
 
 Replace `your-exam.pdf` with the PDF you choose. No activation is needed. The
 extractor and baseline app use the same repository `.venv`, Python version,
-and locked dependencies. Existing extractor environments are preserved but
-are not used by these commands. Initial model downloads can take several
+and locked dependencies. No separate extractor environment is needed.
+Initial model downloads can take several
 minutes. Default Markdown extraction needs no API key and runs locally.
 
 The result is `pdf_text_extractor/output/your-exam.paddle.md`. Input exams, outputs, and virtual
@@ -102,8 +102,9 @@ request-size or output-size cap is imposed, and the original export is preserved
    missing/duplicate page or an entirely empty transcription before writing.
 
 The default `--device cpu` works with the native Apple Silicon installation.
-It does **not** use the Mac GPU. `--device gpu:0` requires a separately configured
-CUDA/Paddle GPU environment; the supplied requirements install the CPU runtime.
+It does **not** use the Mac GPU. `--device gpu:0` requires a supported NVIDIA GPU
+and the `gpu` dependency group in the same shared environment; see the
+[GPU setup guide](README_GPU.md). The default `cpu` group installs the CPU runtime.
 The pinned setup uses PaddleOCR 3.6.0, PaddleX 3.6.1, PaddlePaddle 3.2.1, and
 pypdf 6.20.0. Package version 3.6.0 and model version 1.6 are different things.
 
@@ -133,7 +134,7 @@ and [pipeline reference](https://www.paddleocr.ai/latest/en/version3.x/pipeline_
 | --- | --- |
 | `pdf` | One existing local PDF file. |
 | `-o`, `--output` | New `.md` destination; relative paths use the shell's working directory. |
-| `--device` | `cpu` (default), or `gpu:0` with a separate CUDA setup. |
+| `--device` | `cpu` (default), or `gpu:0` with an NVIDIA GPU and the shared `gpu` dependency group. |
 | `--omit-images` | Opt into text-only extraction with figure placeholders. |
 | `--structure` | After extraction, send the selected text to Swiss AI to create a structured exam bundle. |
 | `--exam-id` | Stable exam identifier, required with `--structure`, such as `mechanics_2025`. |

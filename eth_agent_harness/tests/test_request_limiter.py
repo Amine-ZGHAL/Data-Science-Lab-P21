@@ -6,6 +6,7 @@ import threading
 import unittest
 
 from eth_harness.client import ClientError
+from eth_harness.python_pipeline import RequestCountingClient
 from eth_harness.request_limiter import RateLimitedClient, RequestLimiter
 
 
@@ -256,6 +257,61 @@ class RequestLimiterTests(unittest.TestCase):
 
 
 class RateLimitedClientTests(unittest.TestCase):
+    def test_complete_stream_shares_one_gate_and_counts_each_429_http_attempt(self):
+        clock = VirtualClock(auto_advance=True)
+        factory_gate = RequestLimiter(clock=clock, wait=clock.wait)
+        ui_gate = RequestLimiter(clock=clock, wait=clock.wait)
+        starts = []
+
+        class FullStream(SyntheticClient):
+            def complete_stream(self, messages, max_tokens=None):
+                self.calls.append((clock(), messages, max_tokens))
+                if len(self.calls) == 1:
+                    raise ClientError("Synthetic throttle", code="rate_limit", http_status=429, retry_after_seconds=95)
+                return "synthetic full answer"
+
+        source = FullStream()
+        counted = RequestCountingClient(source, lambda: starts.append(clock()))
+        client = RateLimitedClient(RateLimitedClient(counted, factory_gate), ui_gate)
+        messages = [{"role": "user", "content": "Invented solver input"}]
+        self.assertEqual(client.complete_stream(messages, max_tokens=None), "synthetic full answer")
+        self.assertEqual(source.calls, [(0, messages, None), (95, messages, None)])
+        self.assertEqual(starts, [0, 95])
+        self.assertEqual(factory_gate.snapshot()["requests_in_window"], 0)
+        self.assertEqual(ui_gate.snapshot()["provider_rate_limits"], 1)
+        other = SyntheticClient(clock=clock)
+        RateLimitedClient(other, ui_gate).complete([])
+        self.assertEqual(other.calls[0][1], 101.5)
+
+    def test_complete_stream_non429_failure_is_not_replayed(self):
+        clock = VirtualClock(auto_advance=True)
+        limiter = RequestLimiter(clock=clock, wait=clock.wait)
+        starts = []
+
+        class FullStream(SyntheticClient):
+            def complete_stream(self, messages, max_tokens=None):
+                self.calls.append((messages, max_tokens))
+                raise ClientError("Incomplete synthetic stream", code="incomplete_stream")
+
+        source = FullStream()
+        client = RateLimitedClient(RequestCountingClient(source, lambda: starts.append(True)), limiter)
+        with self.assertRaises(ClientError) as caught:
+            client.complete_stream([], max_tokens=800)
+        self.assertEqual(caught.exception.code, "incomplete_stream")
+        self.assertEqual(source.calls, [([], 800)])
+        self.assertEqual(starts, [True])
+        self.assertEqual(limiter.snapshot()["requests_in_window"], 1)
+
+    def test_complete_stream_durable_counter_failure_prevents_transport(self):
+        class FullStream(SyntheticClient):
+            def complete_stream(self, messages, max_tokens=None):
+                raise AssertionError("Transport must not start")
+        def failed_counter():
+            raise OSError("Synthetic counter failure")
+        client = RateLimitedClient(RequestCountingClient(FullStream(), failed_counter), auto_advance_limiter())
+        with self.assertRaises(OSError):
+            client.complete_stream([])
+
     def test_defaults_smooth_all_request_types_without_bursts(self):
         clock = VirtualClock(auto_advance=True)
         limiter = RequestLimiter(clock=clock, wait=clock.wait)

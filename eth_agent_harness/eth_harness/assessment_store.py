@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -23,6 +24,7 @@ from .grading_pipeline import MAJORITY_PROMPT_VERSION, PROMPT_VERSION
 from .grading_diagnostics import error_diagnostic
 from .exam_scoring import build_exam_score, validate_inventory
 from .grading_preparation import validate_marking
+from .question_controls import question_scope
 from .storage import HarnessError, strict_json
 
 ASSESSMENT_ID = re.compile(r"assessment_[0-9a-f]{32}\Z")
@@ -429,7 +431,7 @@ class AssessmentStore:
         by_id = {item["question_id"]: item for item in record["results"]}
         previous_results = dict(by_id)
 
-        def grade(case):
+        def grade_case(case):
             previous = previous_results.get(case["question_id"])
             reference = (previous["reference_solution"] if previous and previous["mode"] == "reference_free"
                          and previous["reference_solution"].strip() else None)
@@ -453,6 +455,12 @@ class AssessmentStore:
                 # Never persist provider exceptions, credentials or response bodies.
                 return _failed(case, reference, exc)
 
+        def grade(case):
+            # The three votes inherit this one answer-level control. Completed
+            # ballots remain in their futures while only unfinished calls pause.
+            with question_scope(case["question_id"], "grading"):
+                return grade_case(case)
+
         pending, next_case, finished = {}, 0, len(record["cases"]) - len(todo)
 
         def announce():
@@ -465,7 +473,7 @@ class AssessmentStore:
                 def fill_slots():
                     nonlocal next_case
                     while len(pending) < workers and next_case < len(todo):
-                        pending[executor.submit(grade, todo[next_case])] = next_case
+                        pending[executor.submit(copy_context().run, grade, todo[next_case])] = next_case
                         next_case += 1
 
                 fill_slots()

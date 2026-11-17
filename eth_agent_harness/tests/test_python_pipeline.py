@@ -14,9 +14,9 @@ from eth_harness.client import ClientError, Completion
 from eth_harness.experiment import evaluate_run, load_run
 from eth_harness.python_pipeline import (CallMonitor, RequestCountingClient, pipeline_status,
                                         run_python_pipeline)
-from eth_harness.python_solver import QWEN_SOLVER_MODEL
+from eth_harness.python_solver import LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
 from eth_harness.request_limiter import RateLimitedClient
-from eth_harness.storage import HarnessError, load_questions
+from eth_harness.storage import HarnessError, digest, load_questions
 
 
 class ImmediateLimiter:
@@ -41,12 +41,17 @@ class ScriptedClient:
             raise response
         return Completion(response, 10, 5, "stop")
 
+    complete_stream = complete
+
 
 class Tool:
     def __init__(self, **kwargs):
         self.codes = []
     def check_available(self):
         return {"status": "ok"}
+    @contextlib.contextmanager
+    def session(self):
+        yield self
     def execute(self, code):
         self.codes.append(code)
         return {"status": "ok", "stdout": "36\n", "stderr": "", "truncated": False,
@@ -87,6 +92,9 @@ class PythonPipelineTests(unittest.TestCase):
             self.assertNotIn(sentinel, encoded)
         manifest, records = load_run(self.output)
         self.assertEqual(manifest["modes"], ["qwen_python"])
+        self.assertEqual(manifest["python_policy"], PYTHON_SOLVER_POLICY)
+        self.assertEqual(records[0]["policy"], PYTHON_SOLVER_POLICY)
+        self.assertEqual(status["python_policy"], PYTHON_SOLVER_POLICY)
         self.assertEqual(records[0]["http_attempts"], 3)
         self.assertEqual(records[0]["prediction"]["answer"], "SYNTHETIC-ANSWER-SENTINEL: 36 N")
         self.assertEqual(manifest["call_counts"], result["counts"])
@@ -98,6 +106,26 @@ class PythonPipelineTests(unittest.TestCase):
         self.assertEqual(result["counts"]["http_attempts"], 1)
         self.assertEqual(result["usage"], {"input_tokens": None, "output_tokens": None})
         self.assertNotIn("SYNTHETIC-PRIVATE-BODY", json.dumps(result))
+
+    def test_legacy_manifest_without_policy_remains_readable_and_cannot_relabel_records(self):
+        run_python_pipeline(self.factory(["36 N"]), self.questions, self.output,
+                            python_tool=Tool(), kind="synthetic_offline")
+        path = self.output / "run.json"
+        manifest = json.loads(path.read_text())
+        manifest.pop("python_policy")
+        prediction_path = self.output / manifest["records"][0]["file"]
+        record = json.loads(prediction_path.read_text())
+        record["policy"] = LEGACY_PYTHON_SOLVER_POLICY
+        prediction_path.write_text(json.dumps(record))
+        manifest["records"][0]["sha256"] = digest(record)
+        path.write_text(json.dumps(manifest))
+        loaded, records = load_run(self.output)
+        self.assertNotIn("python_policy", loaded)
+        self.assertEqual(records[0]["policy"], LEGACY_PYTHON_SOLVER_POLICY)
+        manifest["python_policy"] = PYTHON_SOLVER_POLICY
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(HarnessError, "execution policy"):
+            load_run(self.output)
 
     def test_interruption_preserves_completed_answer_and_inflight_count(self):
         self.source.write_text(self.source.read_text() + json.dumps({"id": "synthetic-2", "question": "Invented second question"}) + "\n")
@@ -215,8 +243,8 @@ class PythonPipelineTests(unittest.TestCase):
             dispatch(arguments, root=self.root)
         result = json.loads(stream.getvalue())
         self.assertEqual(result["status"], "complete")
-        self.assertEqual(result["counts"], {"model_calls": 2, "http_attempts": 0,
-                                            "python_calls": 1, "python_failures": 0})
+        self.assertEqual(result["counts"], {"model_calls": 3, "http_attempts": 0,
+                                            "python_calls": 2, "python_failures": 0})
 
 
 if __name__ == "__main__":

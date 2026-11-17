@@ -7,6 +7,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -70,6 +71,22 @@ class PythonToolConfigurationTests(unittest.TestCase):
         self.assertNotIn('(allow file-read* (subpath "/runtime/lib/python3.13/site-packages"))', profile)
         self.assertGreater(profile.index('(allow file-read* (subpath "/runtime/lib/python3.13/site-packages/numpy")'),
                            profile.index('(deny file-read* (subpath "/runtime/lib/python3.13/site-packages")'))
+
+    def test_session_creation_is_lazy_and_unsupported_platform_fails_closed(self):
+        with mock.patch("eth_harness.python_tool.sys.platform", "linux"), \
+                mock.patch("eth_harness.python_tool.subprocess.Popen") as launch:
+            with PythonTool().session() as session:
+                launch.assert_not_called()
+                result = session.execute("print(1)")
+            self.assertEqual(result["status"], "unavailable")
+            launch.assert_not_called()
+
+    def test_session_invalid_code_never_launches_interpreter(self):
+        with mock.patch("eth_harness.python_tool.subprocess.Popen") as launch:
+            with PythonTool().session() as session:
+                for code in [None, b"pass", "x" * (128 * 1024 + 1), "\ud800"]:
+                    self.assertEqual(session.execute(code)["status"], "error")
+            launch.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"), "Requires the macOS OS sandbox")
@@ -284,6 +301,210 @@ print(rc, ctypes.get_errno())
     def test_resource_limits_cannot_be_raised_by_user_code(self):
         result = self.tool.execute("import resource\nresource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))")
         self.assertEqual(result["status"], "error", result)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"), "Requires the macOS OS sandbox")
+class PythonSessionExecutionTests(unittest.TestCase):
+    def test_variables_functions_imports_and_final_expression_persist(self):
+        with PythonTool().session() as session:
+            first = session.execute("import numpy as np\nimport sympy as sp\nx = sp.Symbol('x')\na = np.array([1, 2, 3])\ndef double(value):\n    return 2 * value")
+            self.assertEqual(first["status"], "ok", first)
+            child = session._child
+            second = session.execute("double(a.sum()) + sp.integrate(x, (x, 0, 2))")
+            self.assertEqual(second["status"], "ok", second)
+            self.assertEqual(second["stdout"], "14\n")
+            self.assertIs(child, session._child)
+            self.assertEqual(session.execute("print(_)")["stdout"], "14\n")
+            self.assertEqual(session.execute("None")["stdout"], "")
+
+    def test_regular_exception_preserves_partial_state_and_allows_next_cell(self):
+        with PythonTool().session() as session:
+            failed = session.execute("x = 7\nraise ValueError('synthetic calculation error')")
+            self.assertEqual(failed["status"], "error", failed)
+            self.assertIn("ValueError", failed["stderr"])
+            result = session.execute("x + 1")
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual(result["stdout"], "8\n")
+            self.assertEqual(session.execute("x =")["status"], "error")
+            self.assertEqual(session.execute("x")["stdout"], "7\n")
+
+    def test_two_live_sessions_are_isolated_and_closing_one_preserves_other(self):
+        tool = PythonTool()
+        with tool.session() as first, tool.session() as second:
+            self.assertEqual(first.execute("x = 11")["status"], "ok")
+            self.assertEqual(second.execute("'x' in globals()")["stdout"], "False\n")
+            self.assertEqual(second.execute("x = 22")["status"], "ok")
+            self.assertEqual(first.execute("x")["stdout"], "11\n")
+            self.assertNotEqual(first._child.pid, second._child.pid)
+            first.close()
+            self.assertEqual(second.execute("x")["stdout"], "22\n")
+        with tool.session() as third:
+            self.assertEqual(third.execute("'x' in globals()")["stdout"], "False\n")
+
+    def test_context_exit_kills_process_and_removes_scratch_after_exception(self):
+        session = PythonTool().session()
+        with self.assertRaisesRegex(RuntimeError, "synthetic interruption"):
+            with session:
+                self.assertEqual(session.execute("x = 3")["status"], "ok")
+                child = session._child
+                scratch = Path(session._temporary.name)
+                raise RuntimeError("synthetic interruption")
+        self.assertIsNotNone(child.poll())
+        self.assertFalse(scratch.exists())
+        self.assertFalse(session._monitor.is_alive())
+        session.close()
+        result = session.execute("x")
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("state is lost", result["stderr"])
+
+    def test_timeout_closes_session_without_replaying_or_resetting_it(self):
+        with PythonTool(timeout_seconds=0.2).session() as session:
+            self.assertEqual(session.execute("x = 41")["status"], "ok")
+            child = session._child
+            failed = session.execute("while True: pass")
+            self.assertEqual(failed["status"], "timeout", failed)
+            self.assertIn("state is lost", failed["stderr"])
+            self.assertIsNotNone(child.poll())
+            self.assertEqual(session.execute("x")["status"], "unavailable")
+            self.assertIs(session._child, child)
+
+    def test_process_exit_is_detected_without_waiting_for_full_timeout(self):
+        with PythonTool().session() as session:
+            result = session.execute("import os\nos._exit(3)")
+            self.assertEqual(result["status"], "error", result)
+            self.assertIn("state is lost", result["stderr"])
+            self.assertLess(result["elapsed_seconds"], 2)
+            self.assertEqual(session.execute("print(1)")["status"], "unavailable")
+
+    def test_per_call_deadline_does_not_include_time_between_model_turns(self):
+        with PythonTool(timeout_seconds=0.3).session() as session:
+            self.assertEqual(session.execute("x = 1")["status"], "ok")
+            time.sleep(0.4)
+            result = session.execute("x + 1")
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual(result["stdout"], "2\n")
+
+    def test_fast_consecutive_cells_do_not_race_with_idle_watchdog(self):
+        with PythonTool().session() as session:
+            self.assertEqual(session.execute("counter = 0")["status"], "ok")
+            for expected in range(1, 61):
+                # Interleave immediate calls and idle intervals across watchdog
+                # ticks; legitimate output must always belong to this cell.
+                if expected % 5 == 0:
+                    time.sleep(0.02)
+                result = session.execute("counter += 1\ncounter")
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["stdout"], f"{expected}\n")
+
+    def test_worker_is_paused_between_cells_even_if_code_forges_completion(self):
+        with PythonTool(timeout_seconds=0.3).session() as session:
+            result = session.execute("""import __main__, os
+boundary = __main__.marker + b'ok\\x1e\\n'
+os.write(1, boundary)
+os.write(2, boundary)
+while True: pass
+""")
+            self.assertEqual(result["status"], "ok", result)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                state = subprocess.run(["/bin/ps", "-o", "state=", "-p", str(session._child.pid)],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LANG": "C"},
+                                       check=True).stdout.strip()
+                if state.startswith(b"T"):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(state.startswith(b"T"), state)
+            time.sleep(0.35)
+            self.assertIsNone(session._child.poll())
+            result = session.execute("print('cannot reach this cell')")
+            self.assertEqual(result["status"], "timeout", result)
+            self.assertIn("state is lost", result["stderr"])
+
+    def test_watchdog_start_interruption_cleans_up_launched_child(self):
+        session = PythonTool().session()
+        with mock.patch("eth_harness.python_tool.threading.Thread.start", side_effect=RuntimeError("synthetic thread failure")):
+            with self.assertRaisesRegex(RuntimeError, "synthetic thread failure"):
+                session.execute("print(1)")
+        self.assertTrue(session._closed)
+        self.assertIsNotNone(session._child.poll())
+        self.assertIsNone(session._temporary)
+        self.assertTrue(session._child.stdin.closed)
+        session.close()
+
+    def test_memory_is_monitored_between_calls(self):
+        with PythonTool().session() as session:
+            self.assertEqual(session.execute("x = 1")["status"], "ok")
+            with mock.patch("eth_harness.python_tool._resident_bytes", return_value=1024 * 1024 * 1024):
+                deadline = time.monotonic() + 2
+                while session._child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            self.assertIsNotNone(session._child.poll())
+            result = session.execute("x")
+            self.assertEqual(result["status"], "error", result)
+            self.assertIn("memory", result["stderr"])
+            self.assertIn("state is lost", result["stderr"])
+
+    def test_monitor_failure_during_cell_closes_session(self):
+        with PythonTool().session() as session:
+            self.assertEqual(session.execute("x = 1")["status"], "ok")
+            with mock.patch("eth_harness.python_tool._resident_bytes", return_value=None):
+                result = session.execute("import time\ntime.sleep(3)")
+            self.assertEqual(result["status"], "unavailable", result)
+            self.assertIn("state is lost", result["stderr"])
+            self.assertLess(result["elapsed_seconds"], 2)
+
+    def test_background_threads_do_not_leak_output_into_next_cell(self):
+        with PythonTool().session() as session:
+            result = session.execute("import threading, time\nthreading.Thread(target=lambda: time.sleep(10), daemon=True).start()")
+            self.assertEqual(result["status"], "error", result)
+            self.assertIn("state is lost", result["stderr"])
+            self.assertEqual(session.execute("print('next cell')")["status"], "unavailable")
+
+    def test_output_bound_and_framing_survive_a_large_then_small_cell(self):
+        with PythonTool(max_output_bytes=200).session() as session:
+            result = session.execute("import os, sys\nprint('a' * 100000)\nos.write(2, b'\\xff' * 100000)")
+            self.assertEqual(result["status"], "ok", result)
+            self.assertTrue(result["truncated"])
+            self.assertLessEqual(len(result["stdout"].encode()) + len(result["stderr"].encode()), 200)
+            result = session.execute("print('next cell')")
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual(result["stdout"], "next cell\n")
+            self.assertEqual(result["stderr"], "")
+            self.assertFalse(result["truncated"])
+
+    def test_large_code_is_sent_without_blocking_request_pipe(self):
+        with PythonTool().session() as session:
+            result = session.execute("# " + "x" * 100000 + "\nprint(42)")
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual(result["stdout"], "42\n")
+
+    def test_closing_output_pipes_cannot_evade_session_deadline(self):
+        with PythonTool(timeout_seconds=0.2).session() as session:
+            result = session.execute("import os, time\nos.close(1)\nos.close(2)\ntime.sleep(10)")
+            self.assertIn(result["status"], {"error", "timeout"}, result)
+            self.assertIn("state is lost", result["stderr"])
+            self.assertLess(result["elapsed_seconds"], 2)
+            self.assertIsNotNone(session._child.poll())
+
+    def test_persistent_session_keeps_file_network_and_process_isolation(self):
+        with tempfile.TemporaryDirectory(prefix="eth-synthetic-private-") as directory:
+            target = Path(directory) / "canary.txt"
+            target.write_text("synthetic session secret", encoding="utf-8")
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                port = listener.getsockname()[1]
+                with mock.patch.dict(os.environ, {"ETH_SESSION_CANARY": "synthetic-only"}), PythonTool().session() as session:
+                    for code in [f"open({str(target)!r}).read()", "open('output.txt', 'w').write('x')",
+                                 f"import socket\nsocket.create_connection(('127.0.0.1', {port}), timeout=1)",
+                                 "import os\nos.fork()"]:
+                        result = session.execute(code)
+                        self.assertEqual(result["status"], "error", result)
+                        self.assertNotIn("synthetic session secret", result["stdout"])
+                    result = session.execute("import os\nos.environ.get('ETH_SESSION_CANARY')")
+                    self.assertEqual(result["status"], "ok", result)
+                    self.assertEqual(result["stdout"], "")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@
   directories. Keep real exam content, solutions and results out of tools/chat.
 - Use the repository's shared uv environment and lockfile. Run Python
   with `uv run --locked --no-env-file`; do not activate component-specific venvs.
-- Baseline code is in `eth_agent_harness/`; its AGENTS.md adds data safeguards.
-  Harness features remain placeholders until the user asks to resume them.
+- App code is in `eth_agent_harness/`; its AGENTS.md adds data safeguards.
+  Standard and user-authorized Python solving are active. The old calculator
+  `--mode harness` prototype remains disabled; preserve saved-run compatibility.
 - Test with synthetic fixtures only. Never run the extractor against real exams
   or send live API requests as part of migration or environment verification.

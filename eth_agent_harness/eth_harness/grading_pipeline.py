@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import time
 
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, bounded_text, grading_mode,
@@ -176,7 +177,9 @@ class MajorityGradingPipeline:
 
             with ThreadPoolExecutor(max_workers=self.vote_concurrency,
                                     thread_name_prefix="grading-vote") as executor:
-                futures = [executor.submit(grade_vote, index) for index in range(3)]
+                # A fresh context per worker carries the answer-level control;
+                # sharing one Context would prohibit concurrent entry.
+                futures = [executor.submit(copy_context().run, grade_vote, index) for index in range(3)]
                 # Vote order is part of the deterministic median tie policy;
                 # arrival order must never change the saved ballots or marks.
                 ballots = [future.result() for future in futures]

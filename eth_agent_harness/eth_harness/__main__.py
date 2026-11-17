@@ -106,6 +106,24 @@ def parser():
     python_run.add_argument("--python-timeout", type=float, default=10, help="Wall seconds per Python execution (default: 10)")
     python_status = sub.add_parser("python-status", help="Show saved Qwen/Python counters without reading answers or credentials")
     python_status.add_argument("--name", required=True)
+    exam_python_status = sub.add_parser("exam-python-status", help="Show aggregate Python exam failure categories and counters only")
+    exam_python_status.add_argument("--run-id", required=True)
+    compare_solvers = sub.add_parser("exam-compare-solvers", help="LIVE: compare Standard and Python once on one saved failed group; keep campaign results unchanged")
+    compare_solvers.add_argument("--run-id", required=True)
+    compare_solvers.add_argument("--question-id", required=True)
+    compare_solvers.add_argument("--request-id", required=True, help="Unique UUID for this explicit comparison; reuse it to inspect, never replay")
+    compare_status = sub.add_parser("exam-compare-solvers-status", help="Show content-free diagnostics for a saved Standard/Python comparison")
+    compare_status.add_argument("--request-id", required=True)
+    python_probe = sub.add_parser("exam-python-probe", help="LIVE: test Python solving once on a frozen Standard question or failed matching Python question; preserve saved results")
+    python_probe.add_argument("--run-id", required=True)
+    python_probe.add_argument("--question-id", required=True)
+    python_probe.add_argument("--request-id", required=True, help="Unique UUID for this explicit test; reuse it to inspect, never replay")
+    python_probe.add_argument("--model", choices=("SwissAI-Research/Qwen/Qwen3.8-27B",
+                                                "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+                              default="SwissAI-Research/Qwen/Qwen3.8-27B",
+                              help="Solver for this isolated test only; saved campaign settings are unchanged")
+    python_probe_status = sub.add_parser("exam-python-probe-status", help="Show content-free diagnostics for a saved single-question Python test")
+    python_probe_status.add_argument("--request-id", required=True)
     python_demo = sub.add_parser("python-demo", help="Offline Qwen/Python workflow fixture; no model, credentials or network")
     python_demo.add_argument("--name", default="python-offline-demo")
     grade = sub.add_parser("evaluate", help="Local numeric grading or LIVE Swiss AI rubric grading")
@@ -155,6 +173,37 @@ def dispatch(args, root=ROOT):
             if not {q["id"] for q in questions} <= set(answers):
                 raise HarnessError("Some question IDs are missing reference answers.")
         print("Input validation passed locally. No data was sent and no keys were read.")
+    elif args.command in {"exam-compare-solvers", "exam-compare-solvers-status", "exam-python-probe", "exam-python-probe-status"}:
+        from .solver_mode_comparison import comparison_status, run_comparison, python_probe_status, run_python_probe
+        try:
+            if args.command == "exam-compare-solvers-status":
+                summary = comparison_status(root, args.request_id)
+            elif args.command == "exam-python-probe-status":
+                summary = python_probe_status(root, args.request_id)
+            else:
+                def comparison_client(model, request_started, *, temperature=0.0, reasoning_effort=None):
+                    return make_client(root, "solver", model=model, temperature=temperature,
+                                       reasoning_effort=reasoning_effort, request_started=request_started)
+                runner = run_python_probe if args.command == "exam-python-probe" else run_comparison
+                options = {"model": args.model} if args.command == "exam-python-probe" else {}
+                summary = runner(root, args.run_id, args.question_id, args.request_id, comparison_client, **options)
+        except HarnessError:
+            raise
+        except Exception:
+            raise HarnessError("Could not complete the saved solver comparison. Check its content-free status before retrying.") from None
+        print(json.dumps(summary, indent=2))
+    elif args.command == "exam-python-status":
+        from .exams import ExamStore, RUN_ID
+        from .python_exam import python_run_status
+        if not isinstance(args.run_id, str) or not RUN_ID.fullmatch(args.run_id):
+            raise HarnessError("Select one valid saved Python exam run ID.")
+        try:
+            summary = python_run_status(ExamStore(root).run(args.run_id))
+        except Exception:
+            # Corrupt local records and loader errors must not disclose paths,
+            # record contents or arbitrary exception messages through this CLI.
+            raise HarnessError("Could not read Python run diagnostics.") from None
+        print(json.dumps(summary, indent=2))
     elif args.command in {"python-run", "python-demo", "python-status"}:
         from .python_pipeline import pipeline_status, run_python_pipeline, validate_limits
         from .python_solver import QWEN_SOLVER_MODEL
@@ -179,10 +228,20 @@ def dispatch(args, root=ROOT):
                     self.turn = 0
                 def complete(self, messages, max_tokens=None):
                     self.turn += 1
-                    return Completion("<python>print(12 * 3)</python>" if self.turn == 1
-                                      else "F = ma = 12 × 3 = 36 N.", 0, 0, "stop")
-            # A synthetic client makes zero HTTP attempts, even though its two
-            # scripted model turns exercise exactly the same solver loop.
+                    if self.turn > 1:
+                        tool_result = json.loads(messages[-1]["content"].split("\n", 2)[1])
+                        expected = "" if self.turn == 2 else "36"
+                        if tool_result["status"] != "ok" or tool_result["stdout"].strip() != expected:
+                            raise HarnessError("The synthetic Python session did not preserve the calculation.")
+                    responses = ["<python>mass = 12\nacceleration = 3</python>",
+                                 "<python>print(mass * acceleration)</python>",
+                                 "F = ma = 12 × 3 = 36 N."]
+                    return Completion(responses[self.turn - 1], 0, 0, "stop")
+                # The offline demo returns complete scripted messages for both
+                # transports and never opens a model connection.
+                complete_stream = complete
+            # A synthetic client makes zero HTTP attempts. Its three scripted
+            # turns exercise state carried between two calls in one session.
             tool = PythonTool()
             if tool.check_available()["status"] != "ok":
                 raise HarnessError("Isolated Python is unavailable; no model request was started.")

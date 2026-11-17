@@ -63,9 +63,11 @@ def load_run(directory: Path) -> tuple[dict, list[dict]]:
     if not isinstance(manifest["modes"], list) or not manifest["modes"] or set(manifest["modes"]) - {"baseline", "harness", "qwen_python"}:
         raise HarnessError("Invalid run modes.")
     if "qwen_python" in manifest["modes"]:
-        from .python_solver import QWEN_SOLVER_MODEL
+        from .python_solver import LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICIES, QWEN_SOLVER_MODEL
+        python_policy = manifest.get("python_policy", LEGACY_PYTHON_SOLVER_POLICY)
         if (manifest.get("pipeline") != "qwen-python-v1" or manifest["modes"] != ["qwen_python"]
-                or manifest["solver_model"] != QWEN_SOLVER_MODEL):
+                or manifest["solver_model"] != QWEN_SOLVER_MODEL
+                or not isinstance(python_policy, str) or python_policy not in PYTHON_SOLVER_POLICIES):
             raise HarnessError("Invalid separate Qwen Python pipeline provenance.")
     if len(manifest["modes"]) != len(set(manifest["modes"])):
         raise HarnessError("Duplicate run modes.")
@@ -85,6 +87,9 @@ def load_run(directory: Path) -> tuple[dict, list[dict]]:
             raise HarnessError("Saved predictions do not match the run manifest.")
         if record["split"] != questions[record["id"]]["split"] or record["status"] not in {"ok", "failed"}:
             raise HarnessError("Invalid saved prediction status or split.")
+        if record["mode"] == "qwen_python" and (record.get("policy") != python_policy
+                or record.get("pipeline") != manifest["pipeline"]):
+            raise HarnessError("Saved Python predictions do not match the run's execution policy.")
         actual.add(key)
         records.append(record)
     if actual != expected:
@@ -140,6 +145,7 @@ def evaluate_run(directory: Path, answers: dict, method: str, *, questions=None,
     report = {"kind": manifest["kind"], "method": method, "solver_model": manifest["solver_model"],
               "solver_output_token_budget": manifest.get("total_output_token_budget"),
               "pipeline": manifest.get("pipeline"),
+              "python_policy": manifest.get("python_policy", "qwen-python-v1") if "qwen_python" in manifest["modes"] else None,
               "solver_output_token_budget_per_call": manifest.get("output_token_budget_per_call"),
               "solver_call_counts": manifest.get("call_counts"),
               "grader_model": client.model if method == "rubric" else None,

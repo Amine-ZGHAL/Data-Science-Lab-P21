@@ -1,6 +1,7 @@
 """Offline tests: no real credentials, benchmark content, or network calls."""
 
 import http.client
+import errno
 import json
 import os
 import socket
@@ -53,6 +54,8 @@ class TLSContextTests(unittest.TestCase):
                 with self.assertRaisesRegex(ClientError, "no usable trusted HTTPS certificates") as caught:
                     verified_ssl_context()
                 self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(caught.exception.transport_error, "trust_store_unavailable")
+                self.assertEqual(caught.exception.transport_phase, "tls_setup")
 
 
 def completion_response(**updates):
@@ -305,6 +308,63 @@ class SwissClientTests(unittest.TestCase):
                 self.assertNotIn("synthetic-test-key", str(caught.exception))
                 self.assertTrue(caught.exception.__suppress_context__)
 
+    def test_transport_error_types_and_phases_are_content_free(self):
+        cases = [
+            (self.connection.connect, "connect", socket.gaierror("PRIVATE"), "dns_resolution"),
+            (self.connection.connect, "connect", ssl.SSLCertVerificationError("PRIVATE"), "tls_certificate"),
+            (self.connection.connect, "connect", ssl.SSLEOFError("PRIVATE"), "tls_eof"),
+            (self.connection.connect, "connect", ssl.SSLError("PRIVATE"), "tls_error"),
+            (self.connection.connect, "connect", ConnectionRefusedError("PRIVATE"), "connection_refused"),
+            (self.connection.connect, "connect", OSError(errno.ENETUNREACH, "PRIVATE"), "network_unreachable"),
+            (self.connection.request, "send", BrokenPipeError("PRIVATE"), "broken_pipe"),
+            (self.connection.request, "send", ConnectionResetError("PRIVATE"), "connection_reset"),
+            (self.connection.request, "send", ConnectionAbortedError("PRIVATE"), "connection_aborted"),
+            (self.connection.getresponse, "receive_headers", http.client.RemoteDisconnected("PRIVATE"), "remote_disconnected"),
+            (self.connection.getresponse, "receive_headers", http.client.BadStatusLine("PRIVATE"), "invalid_http_status_line"),
+            (self.connection.getresponse, "receive_headers", http.client.LineTooLong("PRIVATE"), "http_header_too_long"),
+            (self.connection.getresponse, "receive_headers", http.client.ResponseNotReady("PRIVATE"), "http_state_error"),
+            (self.response.read, "read_body", http.client.IncompleteRead(b"PRIVATE", 20), "incomplete_response_body"),
+            (self.response.read, "read_body", http.client.HTTPException("PRIVATE"), "http_protocol_error"),
+            (self.response.read, "read_body", TimeoutError("PRIVATE"), "socket_timeout"),
+            (self.response.read, "read_body", ValueError("PRIVATE"), "transport_value_error"),
+            (self.response.read, "read_body", UnicodeError("PRIVATE"), "transport_encoding_error"),
+            (self.response.read, "read_body", OSError("PRIVATE"), "socket_error"),
+        ]
+        for method, phase, error, subtype in cases:
+            with self.subTest(subtype=subtype):
+                self.factory.reset_mock()
+                method.side_effect = error
+                try:
+                    with self.assertRaises(ClientError) as caught:
+                        self.complete()
+                    actual = caught.exception
+                    self.assertEqual(actual.code, "timeout" if subtype == "socket_timeout" else "connection_error")
+                    self.assertEqual(actual.transport_error, subtype)
+                    self.assertEqual(actual.transport_phase, phase)
+                    self.assertIsNone(actual.http_status)
+                    self.assertNotIn("PRIVATE", str(actual))
+                    self.assertNotIn("PRIVATE", json.dumps(actual.__dict__))
+                    self.factory.assert_called_once()
+                    self.connection.close.assert_called_once()
+                finally:
+                    method.side_effect = None
+
+    def test_transport_diagnostic_constructor_excludes_arbitrary_or_unrelated_values(self):
+        for code, subtype, phase in (("connection_error", "PRIVATE", []),
+                                     ("timeout", True, "PRIVATE"),
+                                     ("http_error", "tls_error", "connect")):
+            error = ClientError("safe", code=code, transport_error=subtype, transport_phase=phase)
+            self.assertIsNone(error.transport_error)
+            self.assertIsNone(error.transport_phase)
+
+    def test_json_parse_failure_after_body_read_is_not_a_transport_error(self):
+        self.response.read.return_value = b'{"x":NaN}'
+        with self.assertRaises(ClientError) as caught:
+            self.complete()
+        self.assertEqual(caught.exception.code, "invalid_json")
+        self.assertIsNone(caught.exception.transport_error)
+        self.assertIsNone(caught.exception.transport_phase)
+
     def test_tls_dns_and_timeout_errors_are_distinct_and_safe(self):
         cases = [(ssl.SSLCertVerificationError("synthetic-test-key private"), "certificate verification failed"),
                  (ssl.SSLError("synthetic-test-key private"), "secure HTTPS connection"),
@@ -410,7 +470,7 @@ class SwissClientTests(unittest.TestCase):
         self.assertIn("No retry was attempted", str(error))
         self.assertEqual(set(vars(error)), {
             "finish_reason", "input_tokens", "output_tokens", "reasoning_present", "reasoning_tokens",
-            "code", "http_status", "retry_after_seconds",
+            "code", "http_status", "retry_after_seconds", "transport_error", "transport_phase",
         })
         for representation in (str(error), repr(error), repr(vars(error)), repr(error.args)):
             self.assertNotIn("private synthetic reasoning", representation)

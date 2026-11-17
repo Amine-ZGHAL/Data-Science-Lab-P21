@@ -147,8 +147,8 @@ def make_pipeline(device: str):
         from paddleocr import PaddleOCRVL
     except ImportError as exc:
         raise ExtractionError(
-            "Install the Paddle environment described in README.md "
-            "(requirements-paddle.txt)."
+            "Install shared dependencies from the repository root with 'uv sync --locked' "
+            "for CPU; for GPU, follow pdf_text_extractor/README_GPU.md."
         ) from exc
     gpu_options = {}
     if device.startswith("gpu"):
@@ -272,7 +272,10 @@ def convert_pdf(source: Path, device: str, *, retain_images=True) -> Extraction:
     try:
         from pypdf import PdfReader
     except ImportError as exc:
-        raise ExtractionError("Install requirements-paddle.txt in the Paddle environment.") from exc
+        raise ExtractionError(
+            "Install shared dependencies from the repository root with 'uv sync --locked' "
+            "for CPU; for GPU, follow pdf_text_extractor/README_GPU.md."
+        ) from exc
     with source.open("rb") as stream:
         reader = PdfReader(stream)
         if reader.is_encrypted:

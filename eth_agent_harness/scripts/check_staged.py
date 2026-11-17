@@ -11,7 +11,8 @@ SAFE_FILES = {".gitignore", ".env.example", "README.md", "AGENTS.md", "pyproject
               "eth_harness/web/index.html", "eth_harness/web/app.js", "eth_harness/web/style.css",
               "eth_harness/web/batch-results.html", "eth_harness/web/batch-results.js",
               "eth_harness/web/batch-results.css", "tests/test_batch_results_web.js",
-              "tests/test_python_ui.js"}
+              "eth_harness/web/question-controls.js", "tests/test_question_controls_web.js",
+              "tests/test_retry_model_override_web.js", "tests/test_python_ui.js"}
 
 
 def allowed(path):

@@ -127,8 +127,8 @@ class App:
         self.jobs[identifier] = {"status": "running", "kind": kind, **deepcopy(payload)}
         return {"job_id": identifier}
 
-    def start_exam_run(self, payload):
-        return self._start("solver", payload)
+    def start_exam_run(self, payload, *, python_policy=None):
+        return self._start("solver", {**payload, **({"python_policy": python_policy} if python_policy is not None else {})})
 
     def start_exam_assessment(self, payload):
         return self._start("grader", payload)

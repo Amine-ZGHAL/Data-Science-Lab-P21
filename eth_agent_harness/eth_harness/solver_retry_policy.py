@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from .python_solver import PYTHON_SOLVER_POLICIES
+
 
 _HTTP = re.compile(r"API request failed \(HTTP ([1-5][0-9]{2})\); no retry was attempted\.")
 _TIMEOUT = re.compile(r"The Swiss AI request timed out while (?:establishing HTTPS|sending the request|waiting for the response)(?: \([0-9.e+-]+-second socket limit\))?\. No retry was attempted\.")
@@ -68,7 +70,8 @@ def failure_diagnostic(part):
         stage, request = "formatter", part["formatting"]
     metrics = request.get("python_metrics")
     if (stage == "solver" and isinstance(metrics, dict)
-            and metrics.get("policy") == "qwen-python-v1" and metrics.get("error_code") == "api_error"):
+            and isinstance(metrics.get("policy"), str) and metrics["policy"] in PYTHON_SOLVER_POLICIES
+            and metrics.get("error_code") == "api_error"):
         status = metrics.get("http_status")
         if type(status) is int and 100 <= status <= 599:
             return {"code": "http_504" if status == 504 else "http_error", "stage": stage, "http_status": status}
@@ -109,6 +112,45 @@ def retry_candidates(run):
                     reason = "affected_" + other["code"]
                     break
         result.append({"question_id": identifier, **diagnostic, "eligible": reason is None,
+                       "excluded_reason": reason, "affected_question_ids": affected})
+    return result
+
+
+def diagnostic_retry_candidates(run):
+    """Failed solver work eligible only for an explicit selected diagnostic retry.
+
+    Unlike the normal non-504 policy, an unknown cause may be selected. Every
+    affected group must already have a failed solver attempt; successful,
+    formatter-only, missing and unattempted work can never be included.
+    """
+    if (run.get("execution_mode") != "markdown_subquestions" or run.get("markdown_preflight_error")
+            or not (run.get("subquestion_plan") or {}).get("questions")):
+        return []
+    from .markdown_subquestion_runs import retry_affected_ids
+    questions = run["subquestion_plan"]["questions"]
+    parts = {part["question_id"]: part for part in run.get("markdown_results", [])}
+
+    def failed_solver(part):
+        request = part.get("solver_request") or part
+        return (part.get("status") in {"failed", "invalid_output", "truncated"}
+                and not part.get("blocked_by") and part.get("api_calls", 0) > 0
+                and request.get("status") in {"failed", "invalid_output", "truncated"}
+                and request.get("api_calls", 0) > 0
+                and not (part.get("formatting") or {}).get("missing_answer_ids"))
+
+    result = []
+    for question in questions:
+        identifier = question["id"]
+        if not failed_solver(parts.get(identifier, {})):
+            continue
+        affected = sorted(retry_affected_ids(run, identifier))
+        reason = None
+        if any(not failed_solver(parts.get(target, {})) for target in affected):
+            reason = "affected_excluded_work"
+        elif any(dependency not in affected and parts.get(dependency, {}).get("status") != "ok"
+                 for target in questions if target["id"] in affected for dependency in target["depends_on"]):
+            reason = "blocked"
+        result.append({"question_id": identifier, "eligible": reason is None,
                        "excluded_reason": reason, "affected_question_ids": affected})
     return result
 

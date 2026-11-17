@@ -8,6 +8,7 @@
   <title>ETH Exam Lab</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
+  <script src="/question-controls.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -33,7 +34,7 @@
         <h1 id="welcome-title">Your exams.<br><span>A clearer baseline.</span></h1>
         <p>Choose an extracted exam to test a model,<br class="desktop-break"> grade the results, and review them if needed.</p>
         <div class="workflow-grid"><div><span>01</span><strong>Choose an exam</strong><p>Markdown and structured exams appear here.</p></div><div><span>02</span><strong>Run a baseline</strong><p>Subquestions run separately; their nested parts stay together.</p></div><div><span>03</span><strong>Grade the exam</strong><p>Get a model score; review marks if needed.</p></div></div>
-        <div class="welcome-note"><span class="status-dot"></span> Standard solver or Qwen with Python</div>
+        <div class="welcome-note"><span class="status-dot"></span> Standard solver or Python-assisted solving</div>
       </section>
       <section id="pdf-workspace" hidden aria-label="PDF pages">
         <div class="exam-heading"><div><div class="eyebrow">DIRECT PDF INPUT</div><h1>Choose your page groups.</h1><p class="muted">One fresh request per group · up to 4 at once · separate answers and grades for each subpart</p></div><span class="tag">Baseline</span></div>
@@ -62,8 +63,10 @@
           <div class="panel-heading"><div><h2 id="new-run-title">Test a model</h2><p>Separate solver requests with question context</p></div><span id="solver-mode-tag" class="tag">Standard</span></div>
           <p id="question-preparation-note" class="field-hint">Loading the server's question preparation settings…</p>
           <form id="run-form">
-            <div class="solver-mode-controls"><label class="model-field">Solver mode<select id="solver-pipeline" aria-describedby="solver-pipeline-note"><option value="">Standard</option><option id="qwen-python-option" value="qwen_python" disabled>Qwen + Python</option></select></label><p id="solver-pipeline-note" class="field-hint">Choose a Markdown exam to use Qwen with Python.</p></div>
-            <div id="python-settings" class="python-settings" hidden><label>Maximum model calls per subquestion<input id="python-model-limit" type="number" min="1" max="100" step="1" value="8"></label><label>Maximum Python runs per subquestion<input id="python-call-limit" type="number" min="0" max="100" step="1" value="6"></label><p class="field-hint">Qwen can use Python while solving. Numbered subquestions stay separate and nested parts stay together. A separate Qwen formatter prepares the answers for DeepSeek grading.</p></div>
+            <div class="solver-mode-controls"><label class="model-field">Solver mode<select id="solver-pipeline" aria-describedby="solver-pipeline-note"><option value="">Standard</option><option id="qwen-python-option" value="qwen_python" disabled>Qwen + Python</option><option id="deepseek-python-option" value="deepseek_python" disabled>DeepSeek + Python</option></select></label><p id="solver-pipeline-note" class="field-hint">Choose a Markdown exam to use Qwen or DeepSeek with Python.</p></div>
+            <div class="solver-mode-controls"><label class="model-field">Answer strategy<select id="answer-strategy" aria-describedby="answer-strategy-note"><option value="">One solver</option><option id="three-solver-option" value="three-solver-judge-v1" disabled>Three solvers + judge</option></select></label><p id="answer-strategy-note" class="field-hint">Three independent attempts per numbered subquestion. The judge keeps one answer unchanged.</p></div>
+            <div id="answer-selection-settings" class="python-settings" hidden><p class="field-hint">The chosen solver model produces three independent answers, then acts as the selection judge. When answers agree, it chooses the strongest reasoning in the agreeing group; otherwise it chooses the most coherent answer. The judge receives no official solutions and cannot rewrite the selected answer. Formatting and grading follow selection. Python limits apply separately to each candidate.</p></div>
+            <div id="python-settings" class="python-settings" hidden><label>Maximum model calls per subquestion<input id="python-model-limit" type="number" min="1" max="100" step="1" value="8"></label><label>Maximum Python runs per subquestion<input id="python-call-limit" type="number" min="0" max="100" step="1" value="6"></label><p class="field-hint">The solver can use Python while solving. Numbered subquestions stay separate and nested parts stay together. A separate Qwen formatter prepares the answers for DeepSeek grading.</p></div>
             <div class="run-controls"><label class="model-field">Swiss AI model<div class="input-action"><input id="solver-model" type="text" list="model-options" placeholder="Use the model from your local configuration" autocomplete="off"><button id="load-models" type="button" class="secondary-button">Load models</button></div></label><button id="run-button" type="submit" class="primary-button">Run baseline <span aria-hidden="true">↗</span></button></div>
             <datalist id="model-options"></datalist><div class="run-footnote"><span id="models-note">Leave the model blank to use your local configuration.</span><span>No app output cap · provider defaults apply</span></div><div id="run-error" class="inline-error" role="alert" hidden></div>
           </form>
@@ -94,7 +97,7 @@
           <section id="model-score-panel" class="model-score-panel" aria-label="Automatic exam score">
             <div id="model-score-summary" class="model-score-summary" aria-live="polite"></div>
             <div class="model-score-controls"><label class="model-field">Grader model<input id="grader-model" type="text" list="model-options" placeholder="Use the grader from your local configuration" autocomplete="off"></label><button id="grade-exam" type="button" class="primary-button">Grade exam</button><button id="accept-grader-score" type="button" class="secondary-button" hidden>Use grader score as final</button><button id="human-review" type="button" class="secondary-button" hidden>Human review</button></div>
-            <p id="python-grader-note" class="field-hint" hidden>Qwen + Python uses DeepSeek with official solution pages. Select Grade exam when solving finishes; solutions are never sent to the solver.</p>
+            <p id="python-grader-note" class="field-hint" hidden>Python-assisted solving uses DeepSeek grading with official solution pages. Select Grade exam when solving finishes; solutions are never sent to the solver.</p>
             <p id="accept-grader-score-hint" class="field-hint" hidden></p>
             <div id="finalized-grader-score" class="finalized-grader-score" role="status" hidden></div>
             <p class="field-hint">Up to four answers are graded at once, each with three independent votes running concurrently. All calls share 10 requests per minute; extra calls wait automatically. The majority decides. Human review is optional.</p>

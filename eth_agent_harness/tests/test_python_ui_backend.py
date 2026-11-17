@@ -2,7 +2,7 @@
 
 from unittest.mock import Mock, patch
 
-from eth_harness.python_solver import QWEN_SOLVER_MODEL
+from eth_harness.python_solver import DEEPSEEK_PROBE_MODEL, LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
 from eth_harness.storage import HarnessError
 from eth_harness.ui_server import PYTHON_GRADER_MODEL
 import test_ui as fixtures
@@ -23,6 +23,7 @@ class PythonUIBackendTests(fixtures.UITestCase):
         def run_exam(identifier, received_client, budget, **options):
             self.assertIs(received_client, client)
             self.assertEqual(options["solver_pipeline"], "qwen_python")
+            self.assertEqual(options["python_policy"], PYTHON_SOLVER_POLICY)
             self.assertEqual(options["python_settings"], {"max_model_calls": 8, "max_python_calls": 6})
             for flag in ("per_question", "markdown_groups", "markdown_subquestions", "markdown_numbered_groups"):
                 self.assertTrue(options[flag])
@@ -38,10 +39,68 @@ class PythonUIBackendTests(fixtures.UITestCase):
         solver.assert_called_once_with(job["id"], {"max_model_calls": 8, "max_python_calls": 6})
         make.assert_called_once_with(self.root, "formatter", model=QWEN_SOLVER_MODEL)
 
+    def test_deepseek_python_keeps_qwen_formatter_and_numbered_pipeline(self):
+        request = {**self.request, "solver_pipeline": "deepseek_python", "model": DEEPSEEK_PROBE_MODEL}
+        solver_client = Mock(model=DEEPSEEK_PROBE_MODEL)
+
+        def run_exam(identifier, client, budget, **options):
+            self.assertIs(client, solver_client)
+            self.assertEqual(options["solver_pipeline"], "deepseek_python")
+            self.assertEqual(options["python_settings"], {"max_model_calls": 8, "max_python_calls": 6})
+            self.assertEqual(options["python_policy"], PYTHON_SOLVER_POLICY)
+            self.assertTrue(options["markdown_numbered_groups"])
+            self.assertTrue(options["markdown_subquestions"])
+            self.assertEqual(options["formatter_factory"]().model, QWEN_SOLVER_MODEL)
+            return "invented-deepseek-run"
+
+        self.app.exam_store.run_exam.side_effect = run_exam
+        with patch.object(self.app, "_python_solver_client", return_value=solver_client) as solver, \
+                patch("eth_harness.__main__.make_client", return_value=Mock(model=QWEN_SOLVER_MODEL)) as make:
+            job = self.finish(self.app, self.app.start_exam_run(request))
+        self.assertEqual(job["model"], DEEPSEEK_PROBE_MODEL)
+        solver.assert_called_once_with(job["id"], {"max_model_calls": 8, "max_python_calls": 6},
+                                       solver_pipeline="deepseek_python")
+        make.assert_called_once_with(self.root, "formatter", model=QWEN_SOLVER_MODEL)
+
+    def test_deepseek_python_client_preflights_before_credentials_and_preserves_transport(self):
+        with patch("eth_harness.python_tool.PythonTool") as tool, \
+                patch("eth_harness.__main__.make_client", return_value=Mock(model=DEEPSEEK_PROBE_MODEL)) as make:
+            tool.return_value.check_available.return_value = {"status": "unavailable"}
+            with self.assertRaisesRegex(HarnessError, "no model request"):
+                self.app._python_solver_client("invented-job", None, solver_pipeline="deepseek_python")
+            make.assert_not_called()
+            tool.return_value.check_available.return_value = {"status": "ok"}
+            client = self.app._python_solver_client("invented-job", None, solver_pipeline="deepseek_python")
+        make.assert_called_once_with(self.root, "solver", model=DEEPSEEK_PROBE_MODEL)
+        self.assertEqual(client.model, DEEPSEEK_PROBE_MODEL)
+
+    def test_deepseek_pipeline_rejects_other_solver_and_nondefault_reasoning(self):
+        with patch.object(self.app, "_start") as start:
+            for changes in ({"model": QWEN_SOLVER_MODEL}, {"reasoning_effort": "high"}):
+                with self.subTest(changes=changes), self.assertRaises(HarnessError):
+                    self.app.start_exam_run({**self.request, "solver_pipeline": "deepseek_python", **changes})
+        start.assert_not_called()
+
+    def test_deepseek_retry_preserves_solver_and_formatter_models(self):
+        settings = {"max_model_calls": 8, "max_python_calls": 6}
+        parent = {"id": "invented-run", "model": DEEPSEEK_PROBE_MODEL,
+                  "exam_id": "invented-exam", "status": "truncated", "solver_pipeline": "deepseek_python",
+                  "python_settings": settings, "answer_formatting_policy": "verbatim-answer-format-v1",
+                  "formatter_model": QWEN_SOLVER_MODEL}
+        self.app.exam_store.retryable_run.return_value = parent
+        self.app.exam_store.retry_run.return_value = "invented-child"
+        with patch.object(self.app, "_python_solver_client", return_value=Mock()) as solver, \
+                patch("eth_harness.__main__.make_client", return_value=Mock(model=QWEN_SOLVER_MODEL)) as make:
+            job = self.finish(self.app, self.app.retry_exam_run({"run_id": parent["id"], "question_id": "q1"}))
+            self.app.exam_store.retry_run.call_args.kwargs["formatter_factory"]()
+        solver.assert_called_once_with(job["id"], settings, solver_pipeline="deepseek_python")
+        make.assert_called_once_with(self.root, "formatter", model=QWEN_SOLVER_MODEL)
+
     def test_incompatible_configuration_rejected_before_start(self):
         invalid = ({"model": "different-model"}, {"reasoning_effort": "high"},
                    {"python_settings": {"max_model_calls": 0, "max_python_calls": 6}},
                    {"solver_pipeline": "baseline", "python_settings": {}},
+                   {"python_policy": LEGACY_PYTHON_SOLVER_POLICY},
                    {"solver_pipeline": []})
         with patch.object(self.app, "_start") as start:
             for changes in invalid:
@@ -50,6 +109,22 @@ class PythonUIBackendTests(fixtures.UITestCase):
             self.app.exam_store.exam.return_value["structured_questions"] = {"questions": []}
             with self.assertRaises(HarnessError):
                 self.app.start_exam_run(self.request)
+        start.assert_not_called()
+
+    def test_internal_campaign_dispatch_preserves_legacy_policies(self):
+        for policy in (LEGACY_PYTHON_SOLVER_POLICY, "qwen-python-persistent-v2"):
+            with self.subTest(policy=policy), patch.object(self.app, "_python_solver_client", return_value=Mock()):
+                self.finish(self.app, self.app.start_exam_run(self.request, python_policy=policy))
+            self.assertEqual(self.app.exam_store.run_exam.call_args.kwargs["python_policy"], policy)
+
+    def test_invalid_internal_policy_rejected_before_start(self):
+        with patch.object(self.app, "_start") as start:
+            for policy in ("unknown", [], True):
+                with self.subTest(policy=policy), self.assertRaises(HarnessError):
+                    self.app.start_exam_run(self.request, python_policy=policy)
+            with self.assertRaises(HarnessError):
+                self.app.start_exam_run({"exam_id": "invented-exam", "model": "standard"},
+                                        python_policy=LEGACY_PYTHON_SOLVER_POLICY)
         start.assert_not_called()
 
     def test_sandbox_preflight_precedes_credentials(self):
@@ -96,10 +171,11 @@ class PythonUIBackendTests(fixtures.UITestCase):
         self.assertIn("formatter_factory", self.app.exam_store.retry_run.call_args.kwargs)
 
     def test_grading_requires_deepseek_and_official_references(self):
-        self.app.exam_store.run.return_value = {"solver_pipeline": "qwen_python", "status": "completed"}
-        for changes in ({"model": "different-grader"}, {"solution_pdf": False}):
-            with self.subTest(changes=changes), self.assertRaises(HarnessError):
-                self.app.start_exam_assessment({"run_id": "invented-run", "model": "", **changes})
+        for pipeline in ("qwen_python", "deepseek_python"):
+            self.app.exam_store.run.return_value = {"solver_pipeline": pipeline, "status": "completed"}
+            for changes in ({"model": "different-grader"}, {"solution_pdf": False}):
+                with self.subTest(pipeline=pipeline, changes=changes), self.assertRaises(HarnessError):
+                    self.app.start_exam_assessment({"run_id": "invented-run", "model": "", **changes})
 
     def test_formatter_only_retry_does_not_require_python_isolation(self):
         parent = {"id": "invented-run", "model": QWEN_SOLVER_MODEL,

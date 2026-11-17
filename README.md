@@ -3,8 +3,8 @@
 Evaluate Swiss AI models on ETH D-MAVT exams: extract PDFs, solve each question
 in a separate baseline request, then grade its answers with a rubric, a solution, or
 neither. Structured exams get a provisional model score; human review is
-optional. Runs, answers, and grading history stay local. **Harness development
-is a placeholder; no model training is required.**
+optional. Runs, answers, and grading history stay local. Standard solving and
+optional Qwen/DeepSeek Python solving are available; no model training is required.
 
 ## Quick start
 
@@ -45,17 +45,19 @@ Each completed group is saved with separate answers for its subparts.
 Solution pages go **only to the grader**. No OCR or extractor output is
 required. Choose vision-capable solver and grader models. Page groups are saved
 locally for later models; smaller groups reduce input size but cannot guarantee
-that a provider request will avoid timing out. Requests have no local socket timeout,
-response-size cap or automatic retries.
+that a provider request will avoid timing out. Requests have no local socket timeout
+or response-size cap. HTTP 429 cooldowns are handled by the shared request gate;
+non-429 failures follow the selected run or batch retry policy.
 
 All input formats share the same grading preparation: the grader first reads
 printed subpart maxima and marking instructions from saved question text/images
 and any available official solution text/pages, including solution PDFs attached
 after solving. This adds one grader request per problem, sequentially before
 parallel answer grading starts. Explicit maxima
-become numeric grading criteria; your existing rubrics are preserved. Missing or
-unreadable marks fall back to provisional equal weighting, and a problem total
-is never copied to every subpart. Reading details and warnings are saved with
+become numeric grading criteria; your existing rubrics are preserved. If no official
+points are known, provisional equal weighting is available. Partially known point
+allocations keep scores incomplete, and conflicting allocations make them unavailable.
+A problem total is never copied to every subpart. Reading details and warnings are saved with
 the assessment. Start a new assessment to use this on an older run or after
 attaching solution pages; existing assessments and retries keep their frozen materials.
 
@@ -91,7 +93,8 @@ no app-set output-token cap. Existing runs keep their original response pipeline
 The boundary split preserves printed points and choices as source text. The shared
 grading preparation reads those points and any printed allocations in official
 solution materials; supplied rubrics and matched structured points are preserved.
-If complete point allocations are unavailable, scores use provisional equal weights.
+Known parent totals are preserved; missing subpart allocations can leave a score
+incomplete rather than silently replacing those totals with equal weights.
 Choose vision-capable solver and grader models for exams with diagrams.
 Then choose a grader and press **Grade exam** to see the model
 score and per-question results. **Human review** opens an optional manual draft.
@@ -128,6 +131,17 @@ Confirmation removes their saved answers and grades; source exams stay untouched
 New grading failures show safe cause details for each vote, such as an API error,
 timeout, incomplete stream or invalid response. Older saved failures cannot recover
 details that were not recorded. These diagnostics do not fix provider/model failures.
+
+For the same Markdown pipeline with calculations, choose **Qwen + Python** or
+**DeepSeek + Python**. The solver receives an isolated persistent Python interpreter
+with NumPy and SymPy; Qwen still formats its answer verbatim, and DeepSeek grades
+against official problem-specific solution crops. New Python runs use streaming
+and include tool instructions in the user message. Standard remains available
+without Python. Batches schedule up to four jobs and retry failed solver questions
+up to twice after the initial attempt. Unresolved grades retry continuously by
+default, preserving substantive grades. See the
+[Python pipeline guide](eth_agent_harness/README.md#python-in-the-existing-exam-pipeline)
+for call counters, execution limits, and saved-run compatibility.
 
 Configure `SWISSAI_GRADER_MODEL` locally or choose a grader in the UI. Available
 solutions and rubrics load only for grading; the baseline receives questions

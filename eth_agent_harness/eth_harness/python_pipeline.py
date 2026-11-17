@@ -16,7 +16,8 @@ import threading
 import time
 
 from .experiment import code_digest
-from .python_solver import QWEN_SOLVER_MODEL, solve_python
+from .python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICIES,
+                            PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL, solve_python)
 from .storage import HarnessError, digest, read_record, valid_id, write_new
 
 
@@ -68,6 +69,11 @@ request before transport begins. No request or response payload is recorded.
         self._on_request()
         return self._client.complete(messages, max_tokens=max_tokens)
 
+    def complete_stream(self, messages, max_tokens=None):
+        method = self._client.complete_stream
+        self._on_request()
+        return method(messages, max_tokens=max_tokens)
+
     def __getattr__(self, name):
         return getattr(self._client, name)
 
@@ -80,6 +86,7 @@ class CallMonitor:
         self._active = None
         self._state = {
             "schema_version": 1, "pipeline": PIPELINE, "model": QWEN_SOLVER_MODEL,
+            "python_policy": PYTHON_SOLVER_POLICY,
             "status": "preparing", "pid": os.getpid(), "started_at": _now(),
             "updated_at": _now(), "elapsed_seconds": 0.0,
             "limits_per_question": {"model_calls": max_model_calls, "python_calls": max_python_calls},
@@ -177,6 +184,7 @@ def run_python_pipeline(client_factory, questions, output: Path, *, python_tool,
                           max_model_calls=max_model_calls, max_python_calls=max_python_calls)
     manifest = {
         "schema_version": 1, "kind": kind, "pipeline": PIPELINE, "created_at": _now(),
+        "python_policy": PYTHON_SOLVER_POLICY,
         "solver_model": QWEN_SOLVER_MODEL, "temperature": 0.0, "modes": ["qwen_python"],
         "output_token_budget_per_call": budget,
         "max_model_calls_per_question": max_model_calls,
@@ -239,6 +247,9 @@ def pipeline_status(output: Path):
     if (not isinstance(value, dict) or value.get("pipeline") != PIPELINE
             or value.get("schema_version") != 1 or value.get("model") != QWEN_SOLVER_MODEL):
         invalid()
+    policy = value.get("python_policy", LEGACY_PYTHON_SOLVER_POLICY)
+    if not isinstance(policy, str) or policy not in PYTHON_SOLVER_POLICIES:
+        invalid()
     if value.get("status") not in {"preparing", "running", "complete", "complete_with_failures", "interrupted"}:
         invalid()
     for key in ("started_at", "updated_at"):
@@ -281,5 +292,5 @@ def pipeline_status(output: Path):
         "pipeline", "model", "status", "pid", "started_at", "updated_at", "elapsed_seconds",
         "limits_per_question", "counts", "usage")}
     result.update(counts=counts, usage=usage, limits_per_question=limits, questions=public_questions,
-                  state_source="saved_checkpoint")
+                  python_policy=policy, state_source="saved_checkpoint")
     return result

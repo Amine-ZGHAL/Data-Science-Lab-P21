@@ -28,6 +28,27 @@
     }
     return label(item?.status);
   }
+  function endpointOverrides(item) {
+    const overrides = item?.solver?.question_model_overrides;
+    if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return [];
+    return Object.values(overrides).filter((entry) => entry &&
+      typeof entry.solver_model === "string" && typeof entry.formatter_model === "string");
+  }
+  function mixedEndpointText(item) {
+    const entries = endpointOverrides(item).filter((entry) =>
+      entry.solver_model !== item.model || entry.formatter_model !== item.model);
+    if (!entries.length) return "";
+    const models = [...new Set(entries.map((entry) => shortModel(entry.solver_model)))].join(", ");
+    const sameFormatter = entries.every((entry) => entry.solver_model === entry.formatter_model);
+    return `Mixed endpoints: ${entries.length} ${entries.length === 1 ? "question uses" : "questions use"} ${models}${sameFormatter ? " for solving and answer formatting" : " for solving"}.`;
+  }
+  function endpointRetryText(item) {
+    const mixed = mixedEndpointText(item);
+    const returned = endpointOverrides(item).filter((entry) =>
+      entry.solver_model === item.model && entry.formatter_model === item.model).length;
+    const text = returned ? `Returned to ${shortModel(item.model)} for ${returned} ${returned === 1 ? "question" : "questions"}, including answer formatting. Earlier endpoint attempts remain in retry history.` : "";
+    return [mixed, text].filter(Boolean).join(" ");
+  }
   function gradingReferences(item) {
     const policy = item?.grading_reference_policy || "available_materials";
     if (policy !== "solution_pdf") return {policy, status: "available", short: "Available grading materials", text: "Reference policy: available grading materials."};
@@ -56,6 +77,7 @@
     const maximum = complete.reduce((total, item) => total + item.score.max_points, 0);
     return {
       total: (batch.exams || []).length, completed: complete.length,
+      mixedRuns: items.filter((item) => mixedEndpointText(item)).length,
       mean: complete.length ? complete.reduce((total, item) => total + item.score.percent, 0) / complete.length : null,
       weighted: complete.length && samePolicy && complete[0].score.policy === "provided_points" ? points / maximum * 100 : null,
       points, maximum,
@@ -92,6 +114,10 @@
     const warnings = [];
     (batch.exams || []).forEach((exam) => {
       const runs = (batch.items || []).filter((item) => item.exam_id === exam.exam_id);
+      runs.forEach((item) => {
+        const mixed = mixedEndpointText(item);
+        if (mixed) warnings.push(`${exam.label || exam.exam_id}: ${mixed} Its score includes more than one endpoint.`);
+      });
       const versions = new Set(runs.map((item) => item.exam_sha256).filter(Boolean));
       if (versions.size > 1) warnings.push(`${exam.label || exam.exam_id}: the source changed between model runs, so these results use different exam versions.`);
       const scores = runs.filter((item) => item.score).map((item) => item.score);
@@ -104,13 +130,13 @@
     });
     return warnings;
   }
-  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, itemLabel, gradingReferences};
+  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, itemLabel, gradingReferences, mixedEndpointText, endpointRetryText};
   if (typeof module !== "undefined" && module.exports) { module.exports = helpers; return; }
 
   const $ = (id) => document.getElementById(id);
   const token = document.querySelector('meta[name="ui-token"]').content;
   let selected = new URLSearchParams(window.location.hash.slice(1)).get("batch") || "";
-  let timer, loading = false, version = 0;
+  let timer, loading = false, version = 0, currentBatch = null;
   function node(tag, text, className) {
     const result = document.createElement(tag);
     if (text !== undefined) result.textContent = String(text);
@@ -123,14 +149,38 @@
     if (!href) return null;
     const link = node("a", text); link.href = href; return link;
   }
-  async function api(path) {
+  async function api(path, body) {
     let response;
-    try { response = await fetch(path, {headers: {"X-UI-Token": token}, credentials: "same-origin", cache: "no-store"}); }
+    const options = {headers: {"X-UI-Token": token}, credentials: "same-origin", cache: "no-store"};
+    if (body !== undefined) { options.method = "POST"; options.headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body); }
+    try { response = await fetch(path, options); }
     catch (_) { throw new Error("Cannot reach the local server. Refresh when it is running again."); }
     let data;
     try { data = await response.json(); } catch (_) { throw new Error("The local server returned an unreadable response."); }
     if (!response.ok) throw new Error(data.error || "The batch results could not be loaded.");
     return data;
+  }
+  function renderQuestionControls(batch, status) {
+    const panel = $("batch-question-controls"); panel.replaceChildren(); panel.hidden = true;
+    if (!status?.can_control_questions || !window.QuestionControls) return;
+    const jobs = window.QuestionControls.batchJobs(batch, status).filter((job) => job.question_controls?.length);
+    if (!jobs.length) return;
+    panel.hidden = false;
+    appendText(panel, "h3", "Active questions");
+    jobs.forEach((job) => {
+      const card = node("div", undefined, "batch-run");
+      const item = batch.items.find((entry) => entry.job_id === job.id);
+      const exam = batch.exams.find((entry) => entry.exam_id === item?.exam_id);
+      appendText(card, "h4", `${exam?.label || "Exam"} · ${shortModel(item?.model || job.model)}`);
+      const controls = window.QuestionControls.render(job, api, async () => {
+        try {
+          const fresh = await api("/api/status");
+          if (currentBatch?.id === batch.id) renderQuestionControls(currentBatch, fresh);
+        } catch (_) { /* Normal refresh reports connection errors; no mutation is repeated. */ }
+      });
+      if (controls) card.append(controls);
+      panel.append(card);
+    });
   }
   function renderMatrix(batch) {
     const table = $("batch-matrix"); table.replaceChildren();
@@ -151,6 +201,7 @@
         if (item?.score && item.score.status !== "complete") appendText(cell, "small", `${item.score.graded_count || 0} / ${item.score.total || 0} parts scored`);
         if (item?.grading_reference_policy === "solution_pdf") appendText(cell, "small", gradingReferences(item).short);
         if (item) {
+          const endpoints = endpointRetryText(item); if (endpoints) appendText(cell, "small", endpoints);
           const retries = retrySummary(item);
           if (retries.solverTotal || retries.gradingTotal) appendText(cell, "small", `Retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading`);
           if (item.retry_phase && !TERMINAL.has(item.status) && display.main !== itemLabel(item)) appendText(cell, "small", itemLabel(item));
@@ -177,6 +228,7 @@
     const body = node("tbody");
     (batch.models || []).forEach((model) => {
       const summary = modelSummary(batch, model), row = node("tr"), name = appendText(row, "th", shortModel(model)); name.scope = "row"; name.title = model;
+      if (summary.mixedRuns) appendText(name, "small", `Includes ${summary.mixedRuns} ${summary.mixedRuns === 1 ? "exam" : "exams"} with mixed endpoints`);
       const coverage = appendText(row, "td", `${summary.completed} / ${summary.total} complete`);
       if (finite(summary.weighted)) appendText(coverage, "small", `${number(summary.weighted)}% pooled points (${number(summary.points)} / ${number(summary.maximum)})`);
       if (summary.failedRuns) appendText(coverage, "small", `${summary.failedRuns} failed or interrupted runs`);
@@ -200,6 +252,13 @@
       const solver = item.solver, grading = item.grading;
       appendText(status, "span", solver ? `Solver: ${solver.completed_count || 0} / ${solver.question_count || 0} parts completed · ${solver.failed_count || 0} failed${solver.blocked_count ? ` · ${solver.blocked_count} blocked` : ""}` : "Solver waiting");
       card.append(status);
+      if (solver?.answer_selection?.policy === "three-solver-judge-v1") {
+        const counts = solver.answer_selection_counts;
+        appendText(card, "p", counts
+          ? `Answer selection: ${counts.selected_groups || 0} / ${counts.groups || 0} groups selected · ${counts.successful_candidates || 0} successful candidates · ${counts.solver_api_calls || 0} candidate model calls · ${counts.judge_api_calls || 0} selection judge calls. The selected answer is kept unchanged.`
+          : "Three solver candidates + same-model selection judge. Selection counts are unavailable.", "field-hint");
+      }
+      const endpoints = endpointRetryText(item); if (endpoints) appendText(card, "p", endpoints, "field-hint");
       appendText(card, "p", gradingReferences(item).text, "field-hint");
       if (item.retry_phase && item.retry_question_id && !TERMINAL.has(item.status)) appendText(card, "p", `Retry target: ${item.retry_question_id}`, "field-hint");
       const retries = retrySummary(item);
@@ -257,7 +316,12 @@
     $("batch-detail").hidden = false; $("batch-name").textContent = batch.name || "Exam comparison";
     $("batch-status").textContent = label(batch.status);
     const reasoning = batch.reasoning_effort ? ` · Solver reasoning: ${batch.reasoning_effort}` : "";
-    $("batch-method").textContent = `Baseline · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams${reasoning} · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
+    const pipeline = batch.solver_pipeline === "deepseek_python" ? "DeepSeek + Python"
+      : batch.solver_pipeline === "qwen_python" ? "Qwen + Python" : "Standard baseline";
+    const selection = batch.answer_selection?.policy === "three-solver-judge-v1"
+      ? " · Three solver candidates per numbered subquestion; the same solver model judges and selects one unchanged before formatting"
+      : "";
+    $("batch-method").textContent = `${pipeline}${selection} · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams${reasoning} · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
     const referencePolicy = $("batch-reference-policy");
     if (batch.reference_policy === "solution_pdf") {
       const ready = (batch.items || []).filter((item) => gradingReferences(item).status === "ready").length;
@@ -294,7 +358,10 @@
         $("batch-select").value = selected;
         const requested = selected, batch = await api(`/api/exam-batches/${encodeURIComponent(requested)}`);
         if (current !== version || requested !== selected) return;
-        render(batch); repeat = !TERMINAL.has(batch.status);
+        currentBatch = batch; render(batch); repeat = !TERMINAL.has(batch.status);
+        const status = await api("/api/status");
+        if (current !== version || requested !== selected) return;
+        renderQuestionControls(batch, status);
       }
       $("batch-error").hidden = true; $("batch-error").textContent = "";
     } catch (error) {

@@ -1,13 +1,14 @@
-# ETH exam baseline evaluation
+# ETH exam evaluation
 
-Current scope: measure a model's accuracy on D-MAVT exams using a direct baseline.
+Measure model accuracy on D-MAVT exams with Standard solving or an optional
+Python calculation tool, using individual runs or exam/model comparison batches.
 No model training is needed. In the browser, raw Markdown sends numbered questions
 such as 1.1, 1.2 and 1.3 separately, keeping 1.1(a), (b), (c) together. Up to four
 independent questions run at once; dependent questions receive the earlier solver
 answers they need. Each request includes shared givens and the problem's diagrams. Structured exams keep
 their existing separate question/subpart requests. Both use text and linked
 diagrams and no app-set output-token ceiling. The standard solver has no tools;
-the optional Qwen + Python solver adds isolated calculations to the Markdown flow.
+the optional Qwen + Python or DeepSeek + Python solver adds isolated calculations to the Markdown flow.
 Answers are displayed by problem/subpart. Structured exams get a provisional
 model score, with optional human review kept separate.
 
@@ -19,43 +20,118 @@ response-size cap. The provider can still close or reject a request.
 Extracted questions, choices, context, solutions and rubric text have no local
 length cap. Extractor documents and grading materials are read without byte caps.
 
-The browser and exam batches support an opt-in **Qwen + Python solver** in the
+The browser and exam batches support opt-in **Qwen + Python** and **DeepSeek + Python** solvers in the
 same pipeline (see below). Existing runs keep their original configuration. The old
-`--mode harness` calculator prototype and paired comparison remain disabled;
-historical results stay readable. No harness accuracy improvement has been established.
+calculator prototype modes, `--mode harness` and `--mode both`, remain disabled;
+historical results stay readable. These legacy modes are separate from the active
+Python pipelines and batch comparisons. No Python accuracy improvement has been established.
 
 The app now lives in `Data-Science-Lab-P21/eth_agent_harness/`. It shares the
 repository-root uv environment and lockfile with the PDF extractor. See
 [shared environment setup](../UV_SETUP.md). Existing local inputs, results, and
 configuration remain in this folder.
 
-## Qwen + Python in the existing exam pipeline
+## Python in the existing exam pipeline
 
-Select **Qwen + Python** in the browser's solver selector for a Markdown exam.
+Select **Qwen + Python** or **DeepSeek + Python** in the browser's solver selector for a Markdown exam.
 The pipeline remains:
 
-**Existing input split → Qwen with optional Python → Qwen verbatim formatter →
+**Existing input split → selected solver with optional Python → Qwen verbatim formatter →
 DeepSeek majority grader with official solution crops.**
 
 Numbered questions such as 1.1 and 1.2 still run separately; nested lettered parts
 stay together. Shared givens, diagrams, declared dependencies and reuse of earlier
-related answers follow the existing saved plan. Qwen can run a calculation and
+related answers follow the existing saved plan. The solver can run a calculation and
 use its output before giving its free-form answer. The existing formatter then
 selects verbatim answer spans without rewriting them. Only the grader receives
 official solutions. Python is available only to the solver.
 
-Both solver and formatter use `SwissAI-Research/Qwen/Qwen3.8-27B`. The grader stays
+The solver is either `SwissAI-Research/Qwen/Qwen3.8-27B` or
+`RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`. The formatter uses Qwen3.8-27B, with an explicit per-question FP8 endpoint override available for failed v3 retries as described below. The grader stays
 `RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`, with the existing three-vote grading
 flow and point accounting. Individual browser runs retain the **Grade exam**
 action; comparison batches schedule grading automatically. Python mode rejects
-structured JSON/PDF solving, a different solver or grader, and reference-free
+structured JSON/PDF solving, a model that does not match the selected pipeline, a different grader, and reference-free
 grading instead of silently changing pipelines.
 
+### Three solvers and a selection judge
+
+Choose **Three solvers + judge** under **Answer strategy** for a new Markdown
+run. This works with Standard solving and either Python mode. Each numbered
+subquestion group receives three independent attempts from the selected solver
+model, using the same question, diagrams and declared prerequisite answers.
+Nested lettered parts stay together. Candidate sampling temperature is 0.7;
+each Python candidate has its own session and its own saved call limits.
+
+The same solver model then acts as a selection judge, at temperature 0. It sees
+the question and the three candidate solutions, never official solutions,
+rubrics or grades. It groups equivalent final answers and selects the strongest
+reasoning within the agreeing majority. If all three differ, it selects the most
+coherent solution. Its response contains only candidate IDs and agreement
+groups. The harness validates that selection and copies the chosen solver text
+unchanged; it does not accept a rewritten answer from the judge. The usual
+verbatim formatter and separate grader run afterward.
+
+Completed candidates are saved before later requests. A retry reuses successful
+candidates; a failed judge can be retried without repeating them. All three
+candidates must be available before selection, and a formatting retry reuses
+the selected answer. Candidate and selection calls are reported separately and
+share the existing request pacing. Existing runs retain their original strategy.
+
+### Stop or restart one active question
+
+The active-job panel and **Batch results → Active questions** provide **Stop**
+and **Restart** for each active Markdown solver/formatter question and grading
+answer. Stop cancels that question's unfinished model requests; other questions
+continue. Restart also works directly on a running question, first stopping its
+calls and then continuing only unfinished requests. Completed solver candidates,
+selected answers, Python state and completed grading votes are retained.
+
+Replacement requests start only after the cancelled transports have exited and
+still use the shared request queue. No timeout is added. A connection still in
+DNS/TLS setup may show **Stopping…** until that setup returns; the cancelled
+request is then prevented from sending. Closing the connection cannot guarantee
+that the provider immediately stops its remote generation. A local Python step
+already executing finishes once before the next pause boundary.
+
+These are live-server controls: stopped questions keep their job slot and wait
+for an explicit Restart. They do not launch a new run, reset saved attempt counts,
+change automatic retry limits or regrade completed work. Manual restart counts
+shown next to a question are runtime recovery counts, not new logical solver or
+grading attempts; they are not added to saved attempt history. Controls disappear
+when that phase finishes and are not restored after a server restart. Existing
+interrupted-run recovery remains the mechanism after a server disconnect.
+
+`GET /api/status` advertises `can_control_questions` and includes content-free
+`question_controls` metadata for active jobs; `GET /api/jobs/<id>` includes the
+same metadata. Authenticated `POST /api/question-control` accepts exactly
+`job_id`, `control_id`, `action` (`stop` or `restart`) and the current `revision`.
+Replayed or stale revisions are rejected. After an unknown response, refresh
+metadata instead of automatically repeating the action. Servers already running
+must be restarted **when idle** to load this feature; do not interrupt a batch to
+activate it.
+
+### Selection API configuration
+
+The optional `answer_selection` object is accepted by the exam-run and batch
+APIs; omitting it retains one-solver behavior:
+
+```json
+{
+  "policy": "three-solver-judge-v1",
+  "candidate_count": 3,
+  "judge_policy": "same_as_solver",
+  "candidate_temperature": 0.7
+}
+```
+
 An authenticated batch creation request can opt in with
-`"solver_pipeline": "qwen_python"` and
-`"python_settings": {"max_model_calls": 8, "max_python_calls": 6}`. Use only the Qwen
+`"solver_pipeline": "qwen_python"` or `"solver_pipeline": "deepseek_python"`, and
+`"python_settings": {"max_model_calls": 8, "max_python_calls": 6}`. Use only the matching
 solver in `models`, DeepSeek in `grader_model`, and `"reference_policy": "solution_pdf"`.
-Omitting the new fields leaves the standard pipeline unchanged.
+New Python batches save the current v3 policy automatically; do not include a
+`python_policy` field in the creation request. `"grading_retry_policy": "until_graded"`
+is the default. Omitting the Python fields leaves the standard pipeline unchanged.
 
 The default limits are **8 model turns and 6 Python executions per numbered
 question group**. Live jobs display model turns, actual HTTP attempts, Python
@@ -69,10 +145,37 @@ including no local socket timeout; Python calculations retain their execution li
 Batch summaries accumulate new calls across retries while excluding copied work;
 a saved run's counters describe its current group results.
 
+For saved exam runs,
+`uv run --locked --no-env-file python -m eth_harness exam-python-status --run-id run_<id>`
+prints only aggregate solver failure categories, formatter/missing-answer group
+counts and Python/model call counters; it neither reads credentials nor starts
+or retries work.
+
 Retries retain the selected pipeline, limits and saved question plan. A
 formatter-only retry reuses the saved solver answer. Successful answers and grades
 retain the existing retry and recovery rules. This option does not automatically
 rerun older comparisons or demonstrate an accuracy improvement.
+
+Each new Python solving attempt uses one persistent, isolated interpreter:
+imports, variables, functions and intermediate calculations survive successive
+tool calls. The solver receives each execution result before continuing its work. A
+numbered question group owns its session; concurrent groups, different exams and
+new retries never share Python state. Sessions close when the attempt finishes
+or fails. The interpreter pauses between calls while retaining its memory. Only
+the existing declared related answers pass between groups.
+
+New Python runs record `qwen-python-persistent-v3`: the solver receives Python
+instructions in its initial user message and uses streamed inference. The exam
+system instructions stay the same as Standard solving. A streamed answer is used
+only after normal completion; partial output is never accepted as a finished
+answer, and failed streams do not silently fall back to a nonstreaming request.
+Saved `qwen-python-v1` and `qwen-python-persistent-v2` runs remain readable and keep
+their original nonstreaming prompts when retried: v1 starts fresh Python processes,
+and v2 retains its persistent interpreter. No saved answers, scores or attempt
+counts are rewritten by this change. Standard solving
+remains available without Python; numbered splitting, Qwen's verbatim formatter
+and DeepSeek grading are unchanged. This implements the persistent Python
+feedback loop used by notebook-style solvers, not parallel solution voting.
 
 The isolated Python environment supports the standard library, NumPy and SymPy,
 as described below. Isolation is checked before loading credentials or starting
@@ -130,16 +233,21 @@ by the eight logical-turn limit. Completed answers are saved as
 each row finishes. Interruptions retain those answers and recorded counters; a
 run name cannot be overwritten, and unfinished work is not automatically resent.
 
-Python is isolated using macOS `sandbox-exec`, with a fresh process for every
-call, a clean environment, no network, no host exam/credential files, no file
+Python is isolated using macOS `sandbox-exec`, with one process per solving
+attempt, a clean environment, no network, no host exam/credential files, no file
 writes and no child processes. It supports the **Python standard library, NumPy
 and SymPy**, plus mpmath as SymPy's numerical dependency. These libraries are
 installed through the shared lockfile and narrowly allowed inside the sandbox;
 other site packages and package installation are unavailable. The solver prompt
-lists the available libraries and reminds Qwen to repeat imports and definitions
-on every call. Default execution time is
+lists the available libraries and explains that imports and definitions persist.
+Both `print(...)` and a final non-`None` expression can display a result.
+Ordinary Python errors preserve any state established before the error. A timeout,
+process exit or resource failure closes the session and reports that state was
+lost; code is never silently replayed to reconstruct it. The session is in memory,
+so restarting the server does not preserve an unfinished Python namespace.
+Default execution time is
 10 seconds (`--python-timeout`, maximum 60), and returned output is capped at
-16 KiB. CPU/file/descriptor limits are enforced; a 256 MiB memory watchdog is
+16 KiB. File/descriptor limits are enforced; a 256 MiB memory watchdog is
 polled rather than an instantaneous kernel memory cap. Isolation is checked
 before credentials are loaded. Other platforms or unavailable isolation fail
 closed; there is no unrestricted execution fallback. The synthetic preflight
@@ -274,18 +382,39 @@ Scores are provisional automatic grades from the same configured grader, using
 three votes per answer. The mean includes only complete exam scores; incomplete
 scores remain subtotals and failures are never silently counted as zero. Coverage
 is shown alongside every mean. Batch records and results stay in ignored local
-storage. This page compares baseline models; the agent harness remains a placeholder.
+storage. The page supports Standard model comparisons and the optional Qwen or
+DeepSeek Python pipelines, with their saved configuration shown separately.
 New comparisons created through `/api/exam-batches` can set
 `"reference_policy": "solution_pdf"` alongside `name`, `exam_ids`, `models` and
 `grader_model`. This requires the matching official solution crops from the first
-grading pass; missing references fail explicitly. Omitting the policy keeps the
-existing available-materials behavior. Solver summaries record the execution mode,
+grading pass; missing references fail explicitly. Omitting the policy uses available
+materials for Standard batches and official solution PDFs for Python batches.
+Solver summaries record the execution mode,
 grouping policy and formatter model so the pipeline can be checked without opening
 exam answers.
-Batch experiments retry a failed solver question at most **twice after its initial
-attempt**. New comparisons retry failed, unfinished or unassessable grades
+By default, batch experiments retry a failed solver question at most **twice after
+its initial attempt**. An explicit, selected solver-retry authorization can grant
+an additional allowance; interruption recovery never resets recorded counts.
+For a saved Qwen Python v3 run, the authenticated
+`POST /api/exam-batches-solver-diagnostics` action also accepts an optional
+`"model_override": "CSCS-Inference/Qwen/Qwen3.8-27B-FP8"` alongside its
+`batch_id`, `item_id`, one-element `question_ids` list and durable `request_id`.
+This grants one extra attempt only to the selected failed solver group, which
+must have no affected descendants. Both solving and verbatim formatting for
+that group use FP8. Its saved child run records `question_model_overrides`, and
+Results labels the mixed endpoints; the original base model is not relabelled.
+If that FP8 attempt fails, an explicit new authorization with
+`"model_override": "SwissAI-Research/Qwen/Qwen3.8-27B"` returns only that failed
+group to the base endpoint for solving and formatting. The child records this
+return explicitly, retaining the FP8 ancestor and both request receipts.
+Other answers, grades, frozen official references and attempt counts are
+preserved. A recovered answer continues the original assessment rather than
+regrading unchanged answers. Repeating the same request ID and selection does
+not grant another attempt; changing the selection or endpoint under that ID is
+rejected. This does not change the default solver or formatter for other runs.
+New comparisons retry failed, unfinished or unassessable grades
 **until a substantive grade is obtained**, without a grading-attempt cap.
-An uncertain vote split therefore triggers another three-vote pass. Valid grades,
+A vote split reported as unassessable therefore triggers another three-vote pass. Valid grades,
 including incorrect answers and substantive grades flagged for review, are kept.
 Retries retain frozen answers and references, preserve attempt history, share the
 request limiter and pause briefly between repeated attempts. New solving and
@@ -308,15 +437,26 @@ adopts the uniquely matching saved checkpoint and resumes its unfinished questio
 Saved successful answers, frozen inputs and recorded attempt counts are retained.
 Repeated recovery requests do not launch duplicates. An ambiguous or missing
 checkpoint requires attention instead of starting the exam again.
+Recovery resumes at saved question checkpoints, not inside an unfinished Python
+conversation: an interrupted group starts a new isolated Python session.
 
 After an interrupted grading job, an explicit request to the authenticated
 `/api/exam-batches-retry-unfinished` endpoint with `batch_id` and selected
-`item_ids` resumes only answers without a saved grade. Completed grades and frozen
-solution references are preserved, and the batch report follows the new attempts.
+`item_ids` adopts the uniquely matching unfinished assessment. Missing answers or
+an interrupted unresolved target continue from its saved inputs. Substantive grades
+and frozen solution references are preserved, and the batch report follows the new attempts.
 Answers from the same assessment retry in sequence to preserve each completed
 retry; separate assessments can run concurrently. Existing attempt counts are
-retained, including the interrupted calls. Recovery does not rerun solvers or
-retry unrelated failed answers.
+retained; unreturned requests do not acquire invented usage or API-call totals.
+Recovery does not rerun solvers. Further failed or unassessable grades follow the
+batch's saved retry policy, including continuous grading when enabled.
+
+If the interruption occurred during initial solution/marking preparation, before
+any assessment checkpoint existed, the same endpoint can restart preparation for
+the finished saved solver run. It requires empty assessment history, no history
+warnings, no previous grading activity and no matching active job. Existing or
+ambiguous assessments cannot be bypassed. A durable recovery receipt prevents
+repeated requests from launching duplicate preparation jobs.
 
 To retry already recorded grading failures for selected batch entries, use
 `/api/exam-batches-retry-failed` with the same `batch_id` and `item_ids` selection.
@@ -416,12 +556,12 @@ selection even when both are in the same PDF.
 
 Manual grades and notes stay local and are versioned independently of model
 assessments. Existing saved marks and notes are preserved. The legacy CLI retains
-its numerical and rubric evaluation commands. Harness development and comparisons
-remain placeholders.
+its numerical and rubric evaluation commands. Only its old calculator-based
+`--mode harness` and `--mode both` remain disabled.
 
 Starting, browsing or importing exams makes no Swiss AI request and does not read credentials.
-Live requests happen only when you start a baseline run, explicitly start/retry
-model assessment, or load the model list.
+Live requests follow an explicit Standard/Python run, batch, assessment, diagnostic
+probe or model-list action, including the automatic retries authorized by a batch's policy.
 Enter API keys only in your local `.env`, never in the browser interface. Extracted
 exam text is sent to Swiss AI only for those explicit solve/assessment actions.
 Assessment requests also include the selected answer and its supplied reference
@@ -502,7 +642,8 @@ sequential ones. One answer or vote failing does not stop the others.
 New failures retain safe diagnostics at the answer, vote and reference-generation
 levels: API status codes, timeouts, incomplete streams, output limits, or invalid
 JSON/schema fields. Open the votes to see which request failed and why. No raw
-provider response or exception text is displayed, and no automatic retry is added.
+provider response or exception text is displayed. Recording diagnostics adds no
+retry of its own; the batch coordinator applies its saved retry policy.
 Older history without these details stays readable but cannot reveal its original
 failure cause. Diagnostics explain failures; they do not fix the model or provider.
 
@@ -529,15 +670,17 @@ Closing the connection requests cancellation on a best-effort basis; stopping
 upstream generation or billing depends on the provider. Streaming cannot skip
 reasoning before the final answer appears. Early closure often precedes final
 usage metadata, so unavailable token counts stay unknown. Unsupported or failed
-streams fail the attempt without an automatic nonstreaming retry. Solver and PDF
-structuring requests keep their existing nonstreaming behavior.
+streams fail the attempt without an automatic nonstreaming retry. Standard solver,
+PDF structuring and saved Python v1/v2 requests keep their existing nonstreaming
+behavior; new Python v3 solver runs stream complete model responses as described above.
 
 ### Model exam score
 
 The score uses the complete structured question inventory, including unanswered
-questions. If every question has a printed maximum or a rubric total, those
-provided point allocations determine its weight. If any allocation is missing,
-**all questions receive equal weight**.
+questions. New assessments preserve known whole-problem totals and subpart point
+allocations. Missing subpart allocations leave the score incomplete; unsupported
+or conflicting marking rules make it unavailable. Equal weighting is used when
+no official points are known. Historical inventories retain their saved fallback policy.
 
 - Rubric grades contribute their earned fraction of the criterion total.
 - Without a rubric, verdicts become estimated fractions: correct = 1,
@@ -564,8 +707,9 @@ answer run afresh; no other answer is sent to the grader.
 successful results; an already generated reference is reused if only its
 comparison failed. A retried majority assessment collects three fresh votes
 for each failed or unfinished answer. Historical single-call assessments keep
-their original method on retry. No automatic retries occur. Saved progress can be retried
-after a server interruption. The provisional model score and any human-reviewed
+their original method on retry. These individual UI actions do not create a new
+automatic retry loop; batch assessments follow their saved continuous or bounded
+policy. Saved progress can be recovered after a server interruption. The provisional model score and any human-reviewed
 score remain separate.
 For structured runs solved one question at a time, **Retry this question** uses
 only the saved target question, context and diagrams. For new raw Markdown runs,
@@ -617,6 +761,16 @@ Code boundaries are deliberately small:
   parts together and retries dependencies, retaining historical subquestion support.
 - `answer_formatter.py`: maps free-text solver output to answer fields through
   original line ranges, preserving the source and validating saved mappings offline.
+- `python_solver.py` / `python_tool.py`: the streamed model/tool loop and isolated
+  persistent Python sessions for new v3 runs, with saved v1/v2 behavior retained.
+- `python_exam.py`: connects that loop to the existing question split, formatter
+  and grading flow without exposing grading references to the solver.
+- `python_pipeline.py`: standalone JSONL runs and monitoring, plus request-counting
+  and limit-validation helpers shared by the exam pipeline.
+- `exam_batches.py`: durable scheduling, bounded solver retries, continuous grading
+  and explicit interruption recovery without replacing completed work.
+- `solver_mode_comparison.py`: optional CLI probes of one saved question, with
+  independent receipts and no mutation of campaign results.
 - `exams.py`: discovers exams, freezes question snapshots, and links compatible
   saved Markdown runs to structured inventories.
 - `exam_scoring.py`: combines per-answer assessments over the full inventory.
@@ -801,7 +955,8 @@ tokens, runtime and final answers. Historical harness records also include calcu
 operations. No keys are saved.
 Modified prediction records and mismatched question inputs are rejected at grading.
 Snapshots detect accidental changes; they are not a tamper-proof audit service.
-Interrupted runs are preserved and must be restarted under a new name.
+Interrupted legacy CLI runs are preserved and must be restarted under a new name;
+exam batches instead support the explicit checkpoint recovery described above.
 
 Baseline reports include per-question scores, point-weighted scores, failures,
 review flags and solver/grader usage. Paired score improvement and wins/ties/losses
@@ -815,18 +970,21 @@ grading policy, and evaluate unchanged held-out questions with `--split test` un
 a fresh name. Report runtime/usage alongside accuracy. Small pilots are debugging
 evidence; use enough representative questions and repeated runs for research claims.
 
-## Harness — placeholder for later work
+## Retained legacy calculator prototype
 
-The following parts are retained from the earlier prototype and are outside the
-current baseline work:
+The following compatibility code belongs to the earlier calculator prototype,
+not the active Python pipelines:
 
 - Harness prompts and orchestration in `eth_harness/solver.py`: a planning request,
   local calculator execution, then a final answer request with units/physics checks.
 - `eth_harness/calculator.py`: bounded arithmetic and math functions, without file,
   shell or network access. The baseline does not use it.
 - Paired experiment/reporting code and historical harness traces: retained so saved
-  results remain readable. New harness and comparison runs are blocked.
-- Harness/comparison features: retained as placeholders and unavailable for new runs.
+  results remain readable. New `--mode harness` and `--mode both` runs are blocked.
+- `solver.py` also contains parsing helpers used by current grading;
+  `evaluation.py` supplies the active rubric grader as well as legacy reporting.
+- `pdf_marking.py` preserves the old import name for the shared
+  `grading_preparation.py` marking reader.
 
 The historical prototype split a 4,096 output-token ceiling into 1,536 planning
 and 2,560 final tokens, using at most two model requests without automatic retries.
@@ -834,8 +992,11 @@ Equal output ceilings did not imply equal total compute or cost. Its physics/uni
 checks were model instructions, not independent verification. These details describe
 the retained prototype, not an active or validated harness.
 
-Future harness design, development and comparison are deferred. This version also
-does not include symbolic algebra, retrieval, training or automatic rubric generation.
+The current Python tool supports NumPy, SymPy and mpmath. Standard solving remains
+available without tools. Optional `exam-compare-solvers` and `exam-python-probe`
+commands run isolated diagnostics from saved inputs; they are distinct from the
+disabled legacy paired mode and do not alter campaign answers or grades.
+No model training or retrieval system is included.
 
 ## Privacy rules
 

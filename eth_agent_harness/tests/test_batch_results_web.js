@@ -122,7 +122,7 @@ function browser(fetcher, hash = "") {
 }
 async function settle() { for (let index = 0; index < 8; index++) await new Promise(setImmediate); }
 
-test("page renders metadata safely, preserves provisional scores and uses only batch endpoints", async () => {
+test("page renders metadata safely, preserves provisional scores and uses only aggregate endpoints", async () => {
   const batch = fixture([{run_id: "run-one", score: score(0, 10), solver: {completed_count: 1, question_count: 1},
     grading: {completed_count: 1, total: 1, reference_count: 0, rubric_count: 1, modes: {reference_free: 1}}}, {status: "failed"}],
     {name: "<script>Invented name</script>", status: "partial", reasoning_effort: "low"});
@@ -135,9 +135,29 @@ test("page renders metadata safely, preserves provisional scores and uses only b
   assert.match(view.elements.get("batch-runs").textContent, /generated reference/);
   assert.match(view.elements.get("batch-runs").textContent, /0 answers with supplied reference solutions/);
   assert.match(view.elements.get("batch-runs").textContent, /No official reference solutions were used/);
-  assert.deepEqual(view.calls.map((call) => call.url), ["/api/exam-batches", "/api/exam-batches/invented-batch"]);
+  assert.deepEqual(view.calls.map((call) => call.url), ["/api/exam-batches", "/api/exam-batches/invented-batch", "/api/status"]);
   assert.ok(view.calls.every((call) => call.options.headers["X-UI-Token"] === "invented-local-token"));
   assert.equal(view.timers.length, 0);
+});
+
+test("results label the saved solver pipeline without calling Python runs baseline", async () => {
+  for (const [solver_pipeline, expected] of [[undefined, "Standard baseline"], ["baseline", "Standard baseline"],
+    ["qwen_python", "Qwen + Python"], ["deepseek_python", "DeepSeek + Python"]]) {
+    const batch = fixture([], {solver_pipeline});
+    const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+    await settle();
+    assert.ok(view.elements.get("batch-method").textContent.startsWith(`${expected} · `));
+    assert.match(view.elements.get("batch-method").textContent, /Three independent grading votes/);
+  }
+});
+
+test("results distinguish same-model answer selection from grading votes", async () => {
+  const answer_selection = {policy: "three-solver-judge-v1", candidate_count: 3, judge_policy: "same_as_solver", candidate_temperature: 0.7};
+  const batch = fixture([], {answer_selection});
+  const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(view.elements.get("batch-method").textContent, /same solver model judges and selects one unchanged/);
+  assert.match(view.elements.get("batch-method").textContent, /Three independent grading votes/);
 });
 
 test("active batch refreshes automatically, and an empty catalog shows no details", async () => {
@@ -248,6 +268,13 @@ function questionView() {
     api: async () => ({}),
   };
   vm.createContext(context);
+  // The extracted refreshState helper uses the same public model constants as
+  // the complete app; include those declarations in this synthetic harness.
+  for (const name of ["QWEN_PYTHON_MODEL", "PYTHON_GRADER_MODEL", "PYTHON_MODELS"]) {
+    const declaration = source.match(new RegExp(`^  const ${name} = .*;$`, "m"));
+    assert.ok(declaration, `Missing app constant ${name}`);
+    vm.runInContext(declaration[0], context);
+  }
   for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "formattingRetry", "executionLabel", "markdownRunPreparation",
     "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderMarkdownSubquestionResults", "refreshState"]) {
     const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));

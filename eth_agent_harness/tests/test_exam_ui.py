@@ -7,6 +7,7 @@ from unittest.mock import call, patch
 from eth_harness.__main__ import dispatch, parser
 from eth_harness.client import Completion
 from eth_harness.storage import HarnessError
+from eth_harness.python_solver import PYTHON_SOLVER_POLICY
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
 from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
@@ -423,9 +424,13 @@ class ExamHTTPTests(fixtures.UITestCase):
         self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job", "active_jobs",
                                                 "max_active_jobs", "rate_limit", "can_delete_runs",
                                                 "can_attach_solution_pages", "can_accept_grader_score",
-                                            "markdown_solver_mode", "markdown_answer_formatting",
-                                            "python_solver_available", "python_solver_model"})
+                                        "markdown_solver_mode", "markdown_answer_formatting", "answer_selection_available", "can_control_questions",
+                                            "python_solver_available", "python_solver_model", "python_solver_pipelines", "python_solver_policy"})
         self.assertIs(json.loads(body)["can_delete_runs"], True)
         self.assertIs(json.loads(body)["can_attach_solution_pages"], True)
         self.assertIs(json.loads(body)["can_accept_grader_score"], True)
         self.assertEqual(json.loads(body)["markdown_solver_mode"], "numbered_groups")
+        self.assertEqual(json.loads(body)["python_solver_policy"], PYTHON_SOLVER_POLICY)
+        self.assertEqual(json.loads(body)["python_solver_pipelines"], {
+            "qwen_python": "SwissAI-Research/Qwen/Qwen3.8-27B",
+            "deepseek_python": "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"})

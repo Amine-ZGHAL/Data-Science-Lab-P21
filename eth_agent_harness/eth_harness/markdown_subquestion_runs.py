@@ -9,9 +9,13 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import copy_context
 import json
 import re
 import time
+from queue import Queue, Empty
+from threading import Event
 
 from .grading_contracts import bounded_text
 from .image_assets import multimodal_content, validate_image_snapshots
@@ -19,6 +23,9 @@ from .markdown_runs import MAX_SOLVER_CONCURRENCY, _label, _linked_images, _vali
 from .question_solver import (PREPARATION_FIELDS, REQUEST_FIELDS, _object, _request,
                               request_totals, validate_request_record)
 from .storage import HarnessError
+from .python_exam import is_python_pipeline
+from .question_controls import question_scope
+from .retry_models import effective_question_model, QWEN_FP8_MODEL
 from .structured_exams import validate_questions
 
 
@@ -211,7 +218,12 @@ def refresh_inventory(record):
 
 def _totals(record):
     preparation = record.get("subquestion_preparation")
-    stages = [item.get("solver_request") or item for item in record["markdown_results"]]
+    stages = [item.get("solver_request") or item for item in record["markdown_results"]
+              if item["question_id"] not in record.get("answer_selection_results", {})]
+    if record.get("answer_selection") is not None:
+        from .answer_selection import checkpoint_requests
+        for checkpoint in record.get("answer_selection_results", {}).values():
+            stages.extend(checkpoint_requests(checkpoint))
     stages.extend(item["formatting"] for item in record["markdown_results"] if item.get("formatting") is not None)
     return request_totals(record.get("question_preparation"),
                           ([preparation] if preparation is not None else []) + stages)
@@ -224,7 +236,7 @@ def _refresh(record, results, store, *, previous_items=None, reset_ids=None):
     refresh_inventory(record)
     store._reset_retry_grades(record, previous_items=previous_items, reset_ids=reset_ids)
     record.update(_totals(record))
-    if record.get("solver_pipeline") == "qwen_python":
+    if is_python_pipeline(record.get("solver_pipeline")):
         from .python_exam import python_counts
         record["python_counts"] = python_counts(record)
 
@@ -325,14 +337,16 @@ def _pending_format(question, request, context, *, reused=False):
 
 def _format(client, question, result):
     from .answer_formatter import format_answers
-    answers, formatting = format_answers(client, result["solver_request"]["raw_response"], _answer_targets(question))
-    result = deepcopy(result)
-    result.update(answers=answers, formatting=formatting,
-                  status=formatting["status"], error=formatting["error"])
-    return result
+    with question_scope(question["id"], "formatting"):
+        answers, formatting = format_answers(client, result["solver_request"]["raw_response"], _answer_targets(question))
+        result = deepcopy(result)
+        result.update(answers=answers, formatting=formatting,
+                      status=formatting["status"], error=formatting["error"])
+        return result
 
 
-def _solve(client, record, question, context):
+def _solver_prompt(record, question, context):
+    """Build the existing reference-free solver input without dispatching it."""
     data = {"question_id": question["id"], "problem": question["problem"], "subproblem": question["subproblem"],
             "shared_context": record["markdown_split"]["context"], "context": question["context"],
             "subquestion_markdown": question["markdown"], "previous_answers": deepcopy(context)}
@@ -346,29 +360,101 @@ def _solve(client, record, question, context):
             system = MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
     images = _target_images(record, question)
     content = multimodal_content(json.dumps(data, ensure_ascii=False, allow_nan=False), images)
-    if record.get("solver_pipeline") == "qwen_python":
-        from .python_exam import solve_python_request
-        request = solve_python_request(client, question["id"], content, record["python_settings"],
-                                       budget=record.get("budget"))
+    return system, content
+
+
+def _solve_request(client, record, question, context, *, observer_id=None):
+    system, content = _solver_prompt(record, question, context)
+    if is_python_pipeline(record.get("solver_pipeline")):
+        from .python_exam import solve_python_request, require_python_client
+        model = effective_question_model(record, question["id"])
+        require_python_client(client, pipeline=record["solver_pipeline"],
+                              model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
+        request = solve_python_request(client, observer_id or question["id"], content, record["python_settings"],
+                                       budget=record.get("budget"), python_policy=record["python_policy"])
+        if question["id"] in record.get("question_model_overrides", {}):
+            request["python_metrics"]["solver_model"] = model
     else:
         try:
             request = _request(client, [{"role": "system", "content": system},
                                         {"role": "user", "content": content}], record.get("budget"))
         except Exception:
             request = _failed_request()
-    if record.get("answer_formatting_policy"):
-        return _pending_format(question, request, context)
-    return _normalise(question, request, context)
+    return request
+
+
+def _judge_client(record, client=None, factory=None):
+    if record.get("answer_selection") is None:
+        if client is not None or factory is not None:
+            raise HarnessError("A judge requires the three-candidate selection policy.")
+        return None
+    if client is None and factory is not None:
+        client = factory()
+    if getattr(client, "model", None) != record["model"]:
+        raise HarnessError("The selection judge must use the chosen solver model.")
+    return client
+
+
+def _solve(client, record, question, context, *, judge_client=None, checkpoint=None, on_checkpoint=None):
+    # One control covers every candidate and its judge. Cancelling an in-flight
+    # transport retries that call in place; completed candidates stay saved.
+    with question_scope(question["id"], "solving"):
+        if record.get("answer_selection") is not None:
+            from .answer_selection import select_answer
+            _, content = _solver_prompt(record, question, context)
+            request, _ = select_answer(record["answer_selection"], content,
+                lambda index: _solve_request(client, record, question, context,
+                                             observer_id=question["id"] + ":candidate:" + str(index)), judge_client,
+                checkpoint=checkpoint, on_checkpoint=on_checkpoint, solver_model=client.model)
+        else:
+            request = _solve_request(client, record, question, context)
+        if record.get("answer_formatting_policy"):
+            return _pending_format(question, request, context)
+        return _normalise(question, request, context)
 
 
 def _execute(store, record, client, targets, *, progress=None, previous_items=None,
-             reset_ids=None, elapsed_before=0, formatter_client=None, reusable_solver=None):
+             reset_ids=None, elapsed_before=0, formatter_client=None, reusable_solver=None, judge_client=None):
     """Schedule ready nodes; failures block only declared dependent nodes."""
     started = time.monotonic()
     questions = _questions(record)
     results = {item["question_id"]: item for item in record["markdown_results"]
                if item["question_id"] not in targets}
     pending, running = {}, set()
+    checkpoint_events, stopping = Queue(), Event()
+
+    def checkpoint_callback(identifier):
+        def checkpointed(checkpoint):
+            if stopping.is_set():
+                raise HarnessError("Selection checkpointing was interrupted.")
+            acknowledged, errors = Event(), []
+            checkpoint_events.put((identifier, deepcopy(checkpoint), acknowledged, errors))
+            while not acknowledged.wait(0.1):
+                if stopping.is_set():
+                    raise HarnessError("Selection checkpointing was interrupted.")
+            if errors:
+                raise errors[0]
+        return checkpointed
+
+    def drain_checkpoints():
+        while True:
+            try:
+                identifier, checkpoint, acknowledged, errors = checkpoint_events.get_nowait()
+            except Empty:
+                return
+            try:
+                record["answer_selection_results"][identifier] = checkpoint
+                from .answer_selection import outcome_request
+                question = next(item for item in questions if item["id"] == identifier)
+                context, _ = _dependencies(questions, identifier, results)
+                results[identifier] = _pending_format(question, outcome_request(checkpoint), context)
+                save()
+            except Exception as exc:
+                errors.append(exc)
+                stopping.set()
+                raise
+            finally:
+                acknowledged.set()
 
     def save():
         _refresh(record, results, store, previous_items=previous_items, reset_ids=reset_ids)
@@ -381,8 +467,26 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
             progress(f"Solving Markdown subquestions: {finished} of {len(questions)} finished; "
                      f"{len(pending)} in progress (up to {record['solver_concurrency']} simultaneous)")
 
+    @contextmanager
+    def managed_executor():
+        executor = ThreadPoolExecutor(max_workers=record["solver_concurrency"], thread_name_prefix="subquestion-solver")
+        try:
+            yield executor
+        finally:
+            # Release checkpoint waiters before joining workers on every exit,
+            # including a worker/observer/store failure in the coordinator.
+            stopping.set()
+            while True:
+                try:
+                    _, _, acknowledged, errors = checkpoint_events.get_nowait()
+                except Empty:
+                    break
+                errors.append(HarnessError("Selection checkpointing was interrupted."))
+                acknowledged.set()
+            executor.shutdown(wait=True)
+
     save()
-    with ThreadPoolExecutor(max_workers=record["solver_concurrency"], thread_name_prefix="subquestion-solver") as executor:
+    with managed_executor() as executor:
         def fill_slots():
             # A newly blocked node can immediately unblock failure propagation.
             for question in questions:
@@ -400,15 +504,24 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                     if frozen is not None:
                         results[identifier] = _pending_format(question, frozen, context, reused=True)
                         save()
-                        pending[executor.submit(_format, formatter_client, question, results[identifier])] = (question, "format")
+                        pending[executor.submit(copy_context().run, _format, formatter_client, question,
+                                                results[identifier])] = (question, "format")
                     else:
-                        pending[executor.submit(_solve, client, record, question, context)] = (question, "solve")
+                        selection_options = {}
+                        if record.get("answer_selection") is not None:
+                            selection_options = {"judge_client": judge_client,
+                                "checkpoint": deepcopy(record["answer_selection_results"].get(identifier)),
+                                "on_checkpoint": checkpoint_callback(identifier)}
+                        pending[executor.submit(copy_context().run, _solve, client, record, question,
+                                                context, **selection_options)] = (question, "solve")
                     running.add(identifier)
 
         fill_slots()
         announce()
         while pending:
-            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            completed, _ = wait(pending, timeout=0.05 if record.get("answer_selection") else None,
+                                return_when=FIRST_COMPLETED)
+            drain_checkpoints()
             order = {question["id"]: index for index, question in enumerate(questions)}
             for future in sorted(completed, key=lambda future: order[pending[future][0]["id"]]):
                 question, stage = pending.pop(future)
@@ -416,7 +529,7 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                 try:
                     results[identifier] = future.result()
                 except Exception:
-                    if stage == "solve" and record.get("solver_pipeline") == "qwen_python":
+                    if stage == "solve" and (is_python_pipeline(record.get("solver_pipeline")) or record.get("answer_selection") is not None):
                         # An unexpected adapter failure cannot truthfully be
                         # represented by the baseline's invented one-call error.
                         # Leave the last valid checkpoint available for recovery.
@@ -424,7 +537,7 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                     context, _ = _dependencies(questions, identifier, results)
                     if stage == "format":
                         from .answer_formatter import POLICY
-                        formatting = {**_failed_request(), "model": record["formatter_model"],
+                        formatting = {**_failed_request(), "model": effective_question_model(record, identifier, "formatter"),
                                       "policy": POLICY, "missing_answer_ids": []}
                         formatting["error"] = "Answer formatting failed; the solver answer was saved. Retry this part to format it again."
                         results[identifier].update(formatting=formatting, status="failed", error=formatting["error"])
@@ -436,11 +549,14 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                 # formatter worker can start; workers never write run files.
                 save()
                 if stage == "solve" and formatter_client is not None and results[identifier]["error"] == FORMATTING_PENDING:
-                    pending[executor.submit(_format, formatter_client, question, results[identifier])] = (question, "format")
+                    pending[executor.submit(copy_context().run, _format, formatter_client, question,
+                                            results[identifier])] = (question, "format")
                 else:
                     running.remove(identifier)
             fill_slots()
             announce()
+    stopping.set()
+    drain_checkpoints()
     if any(identifier not in results for identifier in targets):
         raise HarnessError("The saved subquestion dependency plan could not be scheduled.")
     incomplete = sum(results.get(question["id"], {}).get("status") != "ok" for question in questions)
@@ -455,7 +571,7 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
 def run_subquestions(store, record, solver_client, splitter_client=None, *, preparation_factory=None,
                      saved_preparation_factory=None, image_inventory=None, progress=None,
                      concurrency=MAX_SOLVER_CONCURRENCY, numbered_groups=False,
-                     formatter_client=None, formatter_factory=None):
+                     formatter_client=None, formatter_factory=None, judge_client=None, judge_factory=None):
     """Reuse source plans, then solve each target with only related prior work."""
     from .markdown_split_store import MarkdownSplitStore
     from .markdown_splitter import split_markdown
@@ -470,13 +586,19 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         from .answer_formatter import POLICY as FORMAT_POLICY
         formatter_client = _formatter_client(formatter_client, formatter_factory)
         record.update(answer_formatting_policy=FORMAT_POLICY, formatter_model=formatter_client.model)
-    if record.get("solver_pipeline") == "qwen_python":
+    if is_python_pipeline(record.get("solver_pipeline")):
         from .answer_formatter import DEFAULT_FORMATTER_MODEL
         from .python_exam import require_python_client, validate_python_settings
-        require_python_client(solver_client)
+        require_python_client(solver_client, pipeline=record["solver_pipeline"])
         validate_python_settings(record.get("python_settings"))
         if not numbered_groups or getattr(formatter_client, "model", None) != DEFAULT_FORMATTER_MODEL:
             raise HarnessError("The Python pipeline requires numbered groups and the original Qwen formatter.")
+    if record.get("answer_selection") is not None:
+        if not numbered_groups or formatter_client is None:
+            raise HarnessError("Three-candidate selection requires numbered groups and answer formatting.")
+        if getattr(solver_client, "temperature", None) != record["answer_selection"]["candidate_temperature"]:
+            raise HarnessError("Use the frozen candidate sampling temperature.")
+    judge_client = _judge_client(record, judge_client, judge_factory)
     available = _validated_images(image_inventory)
     started, prepared_client = time.monotonic(), splitter_client
 
@@ -545,29 +667,45 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         return record["id"]
     elapsed = time.monotonic() - started
     _execute(store, record, solver_client, {question["id"] for question in _questions(record)},
-             progress=progress, elapsed_before=elapsed, formatter_client=formatter_client)
+             progress=progress, elapsed_before=elapsed, formatter_client=formatter_client, judge_client=judge_client)
     return record["id"]
 
 
 def retry_subquestion(store, record, client, *, question_id, progress=None,
-                      formatter_client=None, formatter_factory=None):
+                      formatter_client=None, formatter_factory=None, judge_client=None, judge_factory=None):
     """Recompute one failed target and descendants, retaining independent work."""
     if record.get("markdown_preflight_error"):
         raise HarnessError("Adjust this exam's diagrams and start a new run before retrying it.")
     validate_subquestion_run(record)
-    if record.get("solver_pipeline") == "qwen_python":
+    if is_python_pipeline(record.get("solver_pipeline")):
         from .python_exam import require_python_client
-        require_python_client(client)
+        model = effective_question_model(record, question_id)
+        require_python_client(client, pipeline=record["solver_pipeline"],
+                              model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
     targets = retry_affected_ids(record, question_id)
+    if any(effective_question_model(record, target) != getattr(client, "model", None)
+           for target in targets):
+        raise HarnessError("A retry cannot mix solver endpoints across affected questions.")
     results = {item["question_id"]: item for item in record["markdown_results"]}
     if question_id in results and results[question_id]["status"] == "ok":
         raise HarnessError("This subquestion already finished successfully. Select a failed or unattempted one.")
     _, blocked = _dependencies(_questions(record), question_id, results)
     if blocked:
         raise HarnessError("Retry the failed prerequisite subquestion first; its dependent parts will be retried too.")
+    judge_client = _judge_client(record, judge_client, judge_factory)
+    if record.get("answer_selection") is not None:
+        if getattr(client, "temperature", None) != record["answer_selection"]["candidate_temperature"]:
+            raise HarnessError("Use the frozen candidate sampling temperature.")
+        # Descendants may receive changed prerequisite answers, so their saved
+        # candidate states cannot be reused. Their parent retains the history.
+        for target in targets - {question_id}:
+            record["answer_selection_results"].pop(target, None)
     reusable_solver = {}
     if record.get("answer_formatting_policy"):
-        formatter_client = _formatter_client(formatter_client, formatter_factory, model=record["formatter_model"])
+        model = effective_question_model(record, question_id, "formatter")
+        if any(effective_question_model(record, target, "formatter") != model for target in targets):
+            raise HarnessError("A retry cannot mix formatter endpoints across affected questions.")
+        formatter_client = _formatter_client(formatter_client, formatter_factory, model=model)
         selected = results.get(question_id, {})
         frozen = selected.get("solver_request")
         if frozen and frozen["status"] == "ok" and frozen["finish_reason"] == "stop" and frozen["raw_response"].strip():
@@ -577,7 +715,7 @@ def retry_subquestion(store, record, client, *, question_id, progress=None,
     record.update(status="running", error=None)
     _execute(store, record, client, targets, progress=progress, previous_items=previous_items,
              reset_ids=retry_affected_answer_ids(record, question_id), elapsed_before=elapsed,
-             formatter_client=formatter_client, reusable_solver=reusable_solver)
+             formatter_client=formatter_client, reusable_solver=reusable_solver, judge_client=judge_client)
     return record["id"]
 
 
@@ -606,14 +744,25 @@ def _validate_formatted_result(record, question, result, context):
     """Reconstruct the adapter result offline from preserved solver text."""
     from .answer_formatter import validate_formatting
     solver = result["solver_request"]
-    python_mode = record.get("solver_pipeline") == "qwen_python"
-    fields = REQUEST_FIELDS | ({"python_metrics"} if python_mode else set())
+    python_mode = is_python_pipeline(record.get("solver_pipeline"))
+    selection_mode = record.get("answer_selection") is not None
+    has_python_metrics = python_mode and (not selection_mode or "python_metrics" in solver)
+    fields = REQUEST_FIELDS | ({"python_metrics"} if has_python_metrics else set())
     validate_request_record(solver, fields=fields,
-                            max_api_calls=record["python_settings"]["max_model_calls"] if python_mode else 1)
-    if python_mode:
+                            max_api_calls=record["python_settings"]["max_model_calls"] if has_python_metrics else 1)
+    if selection_mode:
+        from .answer_selection import outcome_request
+        if solver != outcome_request(record["answer_selection_results"][question["id"]]):
+            raise HarnessError("The kept answer differs from the judge's selected candidate.")
+    if has_python_metrics:
         from .python_exam import validate_python_metrics
-        validate_python_metrics(solver, record["python_settings"])
-    if (not python_mode and solver["api_calls"] != 1) or type(result["solver_reused"]) is not bool:
+        validate_python_metrics(solver, record["python_settings"], python_policy=record["python_policy"])
+        expected_model = effective_question_model(record, question["id"])
+        saved_model = solver["python_metrics"].get("solver_model", record["model"])
+        if (saved_model != expected_model or ("solver_model" in solver["python_metrics"]
+                and question["id"] not in record.get("question_model_overrides", {}))):
+            raise HarnessError("The saved solver request differs from its selected endpoint.")
+    if (not python_mode and not selection_mode and solver["api_calls"] != 1) or type(result["solver_reused"]) is not bool:
         raise HarnessError("Invalid saved solver stage provenance.")
     if result["solver_reused"] and "parent_id" not in record:
         raise HarnessError("Only a retry may reuse its parent's solver response.")
@@ -627,7 +776,7 @@ def _validate_formatted_result(record, question, result, context):
             raise HarnessError("The pending formatter record differs from its saved solver response.")
     else:
         if (expected["error"] != FORMATTING_PENDING or not isinstance(formatting, dict)
-                or formatting.get("model") != record["formatter_model"]):
+                or formatting.get("model") != effective_question_model(record, question["id"], "formatter")):
             raise HarnessError("Answer formatting requires a completed solver response and the saved formatter model.")
         answers = validate_formatting(solver["raw_response"], _answer_targets(question), formatting)
         expected.update(formatting=formatting, answers=answers, status=formatting["status"], error=formatting["error"])
@@ -658,6 +807,16 @@ def validate_subquestion_run(record):
             raise HarnessError("Invalid saved answer-formatting policy or model.")
     elif "formatter_model" in record:
         raise HarnessError("A saved formatter model requires its formatting policy.")
+    selection_mode = record.get("answer_selection") is not None
+    selection_checkpoints = record.get("answer_selection_results", {})
+    if selection_mode:
+        from .answer_selection import validate_selection_config
+        if (record["answer_selection"] != validate_selection_config(record["answer_selection"])
+                or formatting_policy is None or not isinstance(selection_checkpoints, dict)
+                or record.get("question_model_overrides")):
+            raise HarnessError("Invalid saved three-candidate selection configuration.")
+    elif "answer_selection_results" in record:
+        raise HarnessError("Candidate checkpoints require a selection policy.")
     results = record.get("markdown_results")
     if not isinstance(results, list):
         raise HarnessError("Invalid saved subquestion results.")
@@ -676,7 +835,7 @@ def validate_subquestion_run(record):
         raise HarnessError("Subquestions require a saved whole-problem split.")
     preflight = record.get("markdown_preflight_error")
     if plan is None:
-        if (results or record["answers"] or record.get("markdown_question_images") != {}
+        if (results or selection_checkpoints or record["answers"] or record.get("markdown_question_images") != {}
                 or record.get("question_images") not in (None, {}) or preflight is not None
                 or any(key in record for key in ("solver_questions", "markdown_answer_questions", "markdown_question_statuses"))):
             raise HarnessError("An unprepared subquestion plan cannot contain solver results.")
@@ -699,11 +858,31 @@ def validate_subquestion_run(record):
                     raise HarnessError("A diagram is not linked to its saved parent problem.")
         indexed = {question["id"]: (index, question) for index, question in enumerate(questions)}
         by_id = {item.get("question_id"): item for item in results if isinstance(item, dict)}
+        if selection_mode:
+            from .answer_selection import validate_checkpoint, checkpoint_requests
+            if not set(selection_checkpoints) <= set(indexed):
+                raise HarnessError("A candidate checkpoint has no saved question.")
+            for identifier, checkpoint in selection_checkpoints.items():
+                question = indexed[identifier][1]
+                context, blocked = _dependencies(questions, identifier, by_id)
+                if blocked:
+                    raise HarnessError("Candidate selection requires its selected prerequisite answers.")
+                _, content = _solver_prompt(record, question, context)
+                validate_checkpoint(record["answer_selection"], checkpoint, content, solver_model=record["model"])
+                for slot in checkpoint["candidates"]:
+                    for candidate in slot["attempts"]:
+                        fields = REQUEST_FIELDS | ({"python_metrics"} if python_mode else set())
+                        validate_request_record(candidate, fields=fields,
+                            max_api_calls=record["python_settings"]["max_model_calls"] if python_mode else 1)
+                        if python_mode:
+                            from .python_exam import validate_python_metrics
+                            validate_python_metrics(candidate, record["python_settings"], python_policy=record["python_policy"])
         previous, answers = -1, []
         for result in results:
-            formatted = formatting_policy is not None and isinstance(result, dict) and result.get("api_calls") != 0
+            has_checkpoint = selection_mode and isinstance(result, dict) and result.get("question_id") in selection_checkpoints
+            formatted = formatting_policy is not None and isinstance(result, dict) and (result.get("api_calls") != 0 or has_checkpoint)
             fields = FORMATTED_RESULT_FIELDS if formatted else RESULT_FIELDS
-            if python_mode and formatted:
+            if python_mode and formatted and (not selection_mode or "python_metrics" in result):
                 fields = fields | {"python_metrics"}
             validate_request_record(result, fields=fields,
                                     max_api_calls=record["python_settings"]["max_model_calls"] if python_mode else 1)
@@ -717,7 +896,7 @@ def validate_subquestion_run(record):
             if result["dependency_context"] != context:
                 raise HarnessError("Saved prerequisite answers are stale or detached from their solver results.")
             _validate_answers(result["answers"], allow_empty=result["status"] != "ok")
-            if result["api_calls"] == 0:
+            if result["api_calls"] == 0 and not has_checkpoint:
                 if (not blocked or any(dependency not in by_id for dependency in question["depends_on"])
                         or result != _blocked(question, context, blocked)):
                     raise HarnessError("Invalid blocked subquestion request.")
@@ -761,6 +940,37 @@ def validate_subquestion_run(record):
         if (not isinstance(counts, dict) or counts != expected or set(counts) != set(expected)
                 or any(type(value) is not int or value < 0 for value in counts.values())):
             raise HarnessError("Saved Python solver totals are inconsistent.")
+
+
+def validate_selection_ancestry(parent, child):
+    """Keep a retry's candidate policy and unaffected checkpoints immutable."""
+    if parent.get("answer_selection") != child.get("answer_selection") or child.get("answer_selection") is None:
+        raise HarnessError("A retry cannot change its saved answer-selection policy.")
+    frozen = ("model", "formatter_model", "solver_pipeline", "python_policy", "python_settings",
+              "execution_mode", "answer_formatting_policy", "reasoning_effort", "exam_id", "exam_sha256",
+              "exam_markdown", "markdown_split", "subquestion_plan", "markdown_question_images", "budget")
+    target = (child.get("retried_part") or {}).get("question_id")
+    if child.get("parent_id") != parent.get("id") or any(child.get(key) != parent.get(key) for key in frozen):
+        raise HarnessError("The selection retry changed its frozen inputs.")
+    affected = retry_affected_ids(parent, target)
+    old, new = parent["answer_selection_results"], child["answer_selection_results"]
+    for identifier in set(old) | set(new):
+        if identifier not in affected and old.get(identifier) != new.get(identifier):
+            raise HarnessError("A selection retry must preserve unrelated candidates and decisions.")
+    from .answer_selection import validate_checkpoint_ancestry
+    if target in old:
+        if target not in new:
+            raise HarnessError("A selection retry cannot discard saved candidates.")
+        validate_checkpoint_ancestry(old[target], new[target])
+    for identifier in (set(old) & set(new) & affected) - {target}:
+        if old[identifier]["input_sha256"] == new[identifier]["input_sha256"]:
+            validate_checkpoint_ancestry(old[identifier], new[identifier])
+    previous = {item["question_id"]: item for item in parent.get("markdown_results", [])
+                if item["question_id"] not in affected}
+    current = {item["question_id"]: item for item in child.get("markdown_results", [])
+               if item["question_id"] not in affected}
+    if previous != current:
+        raise HarnessError("A selection retry must preserve every unrelated formatted answer.")
 
 
 def hydrate_subquestion_run(record):

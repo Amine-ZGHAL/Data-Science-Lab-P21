@@ -1,9 +1,9 @@
 # Project data rules
 
-- Current scope is baseline exam evaluation. Harness prompts, calculator,
-  orchestration and comparisons are PLACEHOLDER prototype code for later work.
-  Keep new UI/CLI runs and demos baseline-only. Do not develop or re-enable
-  the harness unless the user requests it; retain saved-run compatibility.
+- Current scope includes Standard exam evaluation, batches, and the
+  user-authorized Qwen/DeepSeek Python pipelines. Keep the old calculator
+  `--mode harness` prototype disabled unless explicitly requested, and preserve
+  saved-run compatibility. New live runs still require user authorization.
 - Never open, print, upload, summarize or quote real exam content, solutions,
   rubrics, model responses or results into an assistant chat or cloud tool.
 - Never read or print `.env`, secrets or authentication headers through assistant

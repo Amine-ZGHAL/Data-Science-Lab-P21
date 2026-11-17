@@ -57,6 +57,29 @@ test("standard mode keeps the existing payload without Python options", () => {
   assert.deepEqual(plain(b.examRunPayload()), {exam_id: "invented-exam", model: "Invented/Standard", reasoning_effort: "high"});
 });
 
+test("three-solver selection keeps the judge tied to the chosen solver in both modes", () => {
+  for (const pipeline of ["", "qwen_python", "deepseek_python"]) {
+    const b = browser(); b.state.canPythonSolver = true; b.state.canDeepSeekPython = true; b.state.canAnswerSelection = true;
+    b.nodes.get("solver-pipeline").value = pipeline;
+    b.nodes.get("answer-strategy").value = "three-solver-judge-v1";
+    b.nodes.get("solver-model").value = "Invented/Solver";
+    const payload = plain(b.examRunPayload());
+    assert.deepEqual(payload.answer_selection, {policy: "three-solver-judge-v1", candidate_count: 3, judge_policy: "same_as_solver", candidate_temperature: 0.7});
+    assert.equal(Object.hasOwn(payload.answer_selection, "judge_model"), false);
+    if (pipeline) assert.equal(payload.solver_pipeline, pipeline);
+  }
+});
+
+test("three-solver selection cannot silently fall back for unsupported inputs or servers", () => {
+  for (const extra of [{canAnswerSelection: false}, {exam: {id: "invented", structured_questions: {questions: []}}}, {exam: {id: "invented", source_mode: "pdf_pages"}}]) {
+    const b = browser(); b.state.canAnswerSelection = true; Object.assign(b.state, extra);
+    b.nodes.get("answer-strategy").value = "three-solver-judge-v1";
+    assert.throws(() => b.examRunPayload(), /Markdown exam/);
+    b.syncControls();
+    assert.equal(b.nodes.get("three-solver-option").disabled, true);
+  }
+});
+
 test("Python mode fixes Qwen and sends only its explicit limits", () => {
   const b = browser(); b.state.canPythonSolver = true;
   b.nodes.get("solver-pipeline").value = "qwen_python";
@@ -132,4 +155,45 @@ test("live and saved counters show actual zero counts and HTTP resends separatel
   assert.match(content(b.nodes.get("run-python-summary")), /Splitting, formatting and grading calls are separate/);
   b.renderPythonSummary({}); assert.equal(b.nodes.get("run-python-summary").hidden, true);
   assert.match(b.pythonCountsLabel({}), /Solver model calls: —/);
+});
+
+
+test("DeepSeek Python sends its explicit model and keeps Standard choices", () => {
+  const b = browser(); b.state.canPythonSolver = true; b.state.canDeepSeekPython = true;
+  b.nodes.get("solver-model").value = "Invented/Saved";
+  b.nodes.get("reasoning-effort").value = "high";
+  const mode = b.nodes.get("solver-pipeline");
+  mode.value = "deepseek_python"; mode.listeners.change();
+  assert.deepEqual(plain(b.examRunPayload()), {
+    exam_id: "invented-exam", model: "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    reasoning_effort: null, solver_pipeline: "deepseek_python",
+    python_settings: {max_model_calls: 8, max_python_calls: 6},
+  });
+  assert.equal(b.nodes.get("solver-model").disabled, true);
+  assert.match(b.nodes.get("run-button").textContent, /DeepSeek/);
+  mode.value = "qwen_python"; mode.listeners.change();
+  assert.equal(b.nodes.get("solver-model").value, "SwissAI-Research/Qwen/Qwen3.8-27B");
+  mode.value = ""; mode.listeners.change();
+  assert.equal(b.nodes.get("solver-model").value, "Invented/Saved");
+  assert.equal(b.nodes.get("reasoning-effort").value, "high");
+});
+
+test("DeepSeek Python stays disabled on Qwen-only servers", () => {
+  const b = browser(); b.state.canPythonSolver = true;
+  b.nodes.get("solver-pipeline").value = "deepseek_python";
+  b.syncControls();
+  assert.equal(b.nodes.get("deepseek-python-option").disabled, true);
+  assert.equal(b.nodes.get("run-button").disabled, true);
+  assert.throws(() => b.examRunPayload(), /updated local server/);
+});
+
+test("DeepSeek Python saved runs show truthful labels and keep fixed grading", () => {
+  const b = browser();
+  const run = {solver_pipeline: "deepseek_python", python_counts: {model_calls: 2, http_attempts: 2, python_calls: 1, python_failures: 0}};
+  b.renderPythonSummary(run);
+  assert.equal(b.nodes.get("run-python-summary").hidden, false);
+  assert.match(content(b.nodes.get("run-python-summary")), /DeepSeek \+ Python/);
+  b.state.run = run; b.syncAssessmentControls();
+  assert.equal(b.nodes.get("grader-model").value, "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+  assert.equal(b.nodes.get("grader-model").disabled, true);
 });

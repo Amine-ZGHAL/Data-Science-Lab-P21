@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
+import errno
 import http.client
 import json
 import math
@@ -23,12 +24,22 @@ import time
 from typing import Callable
 from urllib.parse import urlsplit
 
+from .question_controls import check_cancelled, register_cancel
+
 
 BASE_URL = "https://api.swissai.svc.cscs.ch/v1"
 API_HOST = "api.swissai.svc.cscs.ch"
 MACOS_CA_FILE = "/etc/ssl/cert.pem"
 DEFAULT_CONNECT_TIMEOUT = None
 DEFAULT_RESPONSE_TIMEOUT = None
+TRANSPORT_ERROR_CODES = frozenset({
+    "trust_store_unavailable", "tls_certificate", "tls_eof", "tls_error", "dns_resolution",
+    "socket_timeout", "remote_disconnected", "incomplete_response_body", "invalid_http_status_line",
+    "http_header_too_long", "http_state_error", "http_protocol_error", "connection_refused",
+    "connection_reset", "connection_aborted", "broken_pipe", "network_unreachable", "socket_error",
+    "transport_value_error", "transport_encoding_error",
+})
+TRANSPORT_PHASES = frozenset({"tls_setup", "connect", "send", "receive_headers", "read_body"})
 
 
 class ClientError(ValueError):
@@ -36,7 +47,8 @@ class ClientError(ValueError):
 
     def __init__(self, message: str = "", *, code: str | None = None,
                  http_status: int | None = None, finish_reason: str | None = None,
-                 retry_after_seconds: float | None = None) -> None:
+                 retry_after_seconds: float | None = None, transport_error: str | None = None,
+                 transport_phase: str | None = None) -> None:
         # Persist only bounded, typed diagnostics. Callers must never classify
         # arbitrary exception text or retain provider bodies as diagnostics.
         codes = {
@@ -53,7 +65,32 @@ class ClientError(ValueError):
         self.retry_after_seconds = (float(retry_after_seconds)
                                     if _finite_number(retry_after_seconds) and retry_after_seconds >= 0
                                     else None)
+        transport = self.code in {"connection_error", "timeout"}
+        self.transport_error = (transport_error if transport and isinstance(transport_error, str)
+                                and transport_error in TRANSPORT_ERROR_CODES else None)
+        self.transport_phase = (transport_phase if transport and isinstance(transport_phase, str)
+                                and transport_phase in TRANSPORT_PHASES else None)
         super().__init__(message)
+
+
+def _transport_error(exception):
+    """Classify types/errno only; exception text may contain private headers/body."""
+    for kind, code in ((ssl.SSLCertVerificationError, "tls_certificate"), (ssl.SSLEOFError, "tls_eof"),
+                       (ssl.SSLError, "tls_error"), (socket.gaierror, "dns_resolution"),
+                       (TimeoutError, "socket_timeout"), (http.client.RemoteDisconnected, "remote_disconnected"),
+                       (http.client.IncompleteRead, "incomplete_response_body"),
+                       (http.client.LineTooLong, "http_header_too_long"),
+                       (http.client.BadStatusLine, "invalid_http_status_line"),
+                       (http.client.ImproperConnectionState, "http_state_error"),
+                       (http.client.HTTPException, "http_protocol_error"),
+                       (ConnectionRefusedError, "connection_refused"), (ConnectionResetError, "connection_reset"),
+                       (ConnectionAbortedError, "connection_aborted"), (BrokenPipeError, "broken_pipe"),
+                       (UnicodeError, "transport_encoding_error"), (ValueError, "transport_value_error")):
+        if isinstance(exception, kind):
+            return code
+    if isinstance(exception, OSError) and exception.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+        return "network_unreachable"
+    return "socket_error"
 
 
 class EmptyAnswerError(ClientError):
@@ -102,7 +139,9 @@ def verified_ssl_context() -> ssl.SSLContext:
                 raise ValueError("Empty system certificate bundle")
         except (OSError, ValueError):
             raise ClientError("Python has no usable trusted HTTPS certificates. "
-                              "Install Python's certificates; certificate verification remains required.", code="connection_error") from None
+                              "Install Python's certificates; certificate verification remains required.",
+                              code="connection_error", transport_error="trust_store_unavailable",
+                              transport_phase="tls_setup") from None
     return context
 
 
@@ -307,19 +346,41 @@ class SwissClient:
                 raise ClientError("Request must contain valid JSON data.", code="request_error") from None
         connection = None
         response = None
+        cancel_registration = None
+        connected_socket = None
         response_timeout = self.timeout
         timeout_limit = self.connect_timeout
         timeout_phase = "establishing HTTPS"
+        transport_phase = "tls_setup"
         try:
             connection = http.client.HTTPSConnection(
                 API_HOST, port=443, timeout=self.connect_timeout, context=verified_ssl_context()
             )
+            def abort_request():
+                # HTTPResponse.close() can wait for a concurrent buffered read.
+                # Shutting down this request's socket wakes that reader; its own
+                # worker retains responsibility for closing both resources.
+                if connected_socket is not None:
+                    try:
+                        connected_socket.shutdown(socket.SHUT_RDWR)
+                    except (OSError, ValueError):
+                        pass
+
+            cancel_registration = register_cancel(abort_request)
+            cancel_registration.__enter__()
+            check_cancelled()
             # Complete DNS/TCP/TLS setup before sending credentials. None keeps
             # the socket unbounded; explicit timeouts remain caller controlled.
+            transport_phase = "connect"
             connection.connect()
+            connected_socket = connection.sock
+            # DNS/TLS establishment may not yet expose an abortable socket.
+            # Never send the request after a stop received during that phase.
+            check_cancelled()
             connection.sock.settimeout(response_timeout)
             timeout_limit = response_timeout
             timeout_phase = "sending the request"
+            transport_phase = "send"
             connection.request(
                 method,
                 "/v1/" + path,
@@ -332,6 +393,7 @@ class SwissClient:
                 },
             )
             timeout_phase = "waiting for the response"
+            transport_phase = "receive_headers"
             response = connection.getresponse()
             # http.client does not follow redirects, and error bodies are not read.
             if not 200 <= response.status < 300:
@@ -349,23 +411,29 @@ class SwissClient:
                 if (not isinstance(declared_length, str) or not declared_length.isascii()
                         or not declared_length.isdecimal()):
                     raise ClientError("API returned invalid response headers.", code="invalid_fields")
+            transport_phase = "read_body"
             yield response
         except ClientError:
             raise
-        except ssl.SSLCertVerificationError:
+        except ssl.SSLCertVerificationError as exc:
             raise ClientError("HTTPS certificate verification failed. Check the local Python certificate setup; "
-                              "verification remains enabled. No retry was attempted.", code="connection_error") from None
-        except ssl.SSLError:
-            raise ClientError("The secure HTTPS connection could not be established. No retry was attempted.", code="connection_error") from None
-        except socket.gaierror:
+                              "verification remains enabled. No retry was attempted.", code="connection_error",
+                              transport_error=_transport_error(exc), transport_phase=transport_phase) from None
+        except ssl.SSLError as exc:
+            raise ClientError("The secure HTTPS connection could not be established. No retry was attempted.", code="connection_error",
+                              transport_error=_transport_error(exc), transport_phase=transport_phase) from None
+        except socket.gaierror as exc:
             raise ClientError("Cannot resolve the Swiss AI API hostname. Check internet access and DNS. "
-                              "No retry was attempted.", code="connection_error") from None
-        except TimeoutError:
+                              "No retry was attempted.", code="connection_error",
+                              transport_error=_transport_error(exc), transport_phase=transport_phase) from None
+        except TimeoutError as exc:
             limit_detail = "" if timeout_limit is None else f" ({timeout_limit:g}-second socket limit)"
             raise ClientError(f"The Swiss AI request timed out while {timeout_phase}"
-                              f"{limit_detail}. No retry was attempted.", code="timeout") from None
-        except (OSError, http.client.HTTPException, ValueError, UnicodeError):
-            raise ClientError("API connection failed; no retry was attempted.", code="connection_error") from None
+                              f"{limit_detail}. No retry was attempted.", code="timeout",
+                              transport_error=_transport_error(exc), transport_phase=transport_phase) from None
+        except (OSError, http.client.HTTPException, ValueError, UnicodeError) as exc:
+            raise ClientError("API connection failed; no retry was attempted.", code="connection_error",
+                              transport_error=_transport_error(exc), transport_phase=transport_phase) from None
         finally:
             # Closing failed sockets must not replace a safe error with a raw one.
             for resource in (response, connection):
@@ -374,6 +442,8 @@ class SwissClient:
                         resource.close()
                     except (OSError, http.client.HTTPException):
                         pass
+            if cancel_registration is not None:
+                cancel_registration.__exit__(None, None, None)
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         with self._response(method, path, payload) as response:
             raw = response.read()
@@ -503,6 +573,100 @@ class SwissClient:
             output_tokens=output_tokens,
             finish_reason=finish_reason,
         )
+
+    def complete_stream(self, messages: list[dict], max_tokens: int | None = None) -> Completion:
+        """Read a complete streamed answer before exposing any content to callers.
+
+        This differs from the grader's early JSON acceptance: a solver/tool
+        response needs both a normal terminal finish and the stream's [DONE].
+        Reasoning is discarded; only bounded metadata describes an empty answer.
+        No local timeout, output cap, alternate host or implicit retry is added.
+        """
+        payload = self._completion_payload(messages, max_tokens, stream=True)
+        parts: list[str] = []
+        input_tokens = output_tokens = reasoning_tokens = None
+        reasoning_present = finished = done = False
+        try:
+            with self._response("POST", "chat/completions", payload, accept="text/event-stream") as response:
+                content_type = response.getheader("Content-Type")
+                if (not isinstance(content_type, str)
+                        or content_type.split(";", 1)[0].strip().lower() != "text/event-stream"):
+                    raise ClientError("API did not return an event stream.", code="unsupported_stream")
+                for event in self._stream_events(response):
+                    if event == "[DONE]":
+                        done = True
+                        break
+                    try:
+                        chunk = json.loads(event, parse_constant=_reject_constant,
+                                           parse_float=_json_float, object_pairs_hook=_unique_object)
+                    except (ValueError, UnicodeError, RecursionError):
+                        raise ClientError("API returned invalid streaming JSON.", code="invalid_json") from None
+                    if not isinstance(chunk, dict):
+                        raise ClientError("API returned an invalid streaming response.", code="invalid_fields")
+                    if "error" in chunk:
+                        raise ClientError("API returned a streaming error; details were suppressed.", code="provider_error")
+                    if "object" in chunk and chunk["object"] != "chat.completion.chunk":
+                        raise ClientError("API returned an invalid streaming object.", code="invalid_fields")
+                    usage = chunk.get("usage")
+                    if usage is not None:
+                        if not isinstance(usage, dict):
+                            raise ClientError("API returned invalid token usage.", code="invalid_fields")
+                        _count(usage.get("total_tokens"))
+                        prompt_count = _count(usage.get("prompt_tokens"))
+                        completion_count = _count(usage.get("completion_tokens"))
+                        details = usage.get("completion_tokens_details")
+                        if details is not None:
+                            if not isinstance(details, dict):
+                                raise ClientError("API returned invalid token usage details.", code="invalid_fields")
+                            count = _count(details.get("reasoning_tokens"))
+                            if count is not None:
+                                reasoning_tokens = count
+                        if prompt_count is not None:
+                            input_tokens = prompt_count
+                        if completion_count is not None:
+                            output_tokens = completion_count
+                    choices = chunk.get("choices")
+                    if choices == [] and isinstance(usage, dict):
+                        continue
+                    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+                        raise ClientError("API returned invalid streaming choices.", code="invalid_fields")
+                    choice = choices[0]
+                    if finished or type(choice.get("index")) is not int or choice["index"] != 0:
+                        raise ClientError("API returned an invalid streaming choice sequence.", code="invalid_fields")
+                    delta, finish = choice.get("delta"), choice.get("finish_reason")
+                    if not isinstance(delta, dict):
+                        raise ClientError("API returned an invalid streaming delta.", code="invalid_fields")
+                    if delta.get("refusal") or finish == "content_filter":
+                        raise ClientError("Model refused the request or content was filtered.",
+                                          code="refused", finish_reason=finish)
+                    if finish == "length":
+                        raise ClientError("Model reached the provider's output limit before completing its answer.",
+                                          code="output_limit", finish_reason="length")
+                    if finish not in (None, "stop"):
+                        raise ClientError("API returned an unsupported streaming finish reason.", code="invalid_fields")
+                    if delta.get("tool_calls") not in (None, []) or delta.get("function_call") is not None:
+                        raise ClientError("Native streaming tool calls are unsupported.", code="unsupported_stream")
+                    if delta.get("role") not in (None, "assistant"):
+                        raise ClientError("API returned an invalid streaming role.", code="invalid_fields")
+                    for field in ("content", "reasoning", "reasoning_content", "refusal"):
+                        if delta.get(field) is not None and not isinstance(delta[field], str):
+                            raise ClientError("API returned invalid streaming content.", code="invalid_fields")
+                    # No reasoning strings are appended to the answer or saved.
+                    reasoning_present = reasoning_present or any(
+                        bool((delta.get(field) or "").strip()) for field in ("reasoning", "reasoning_content"))
+                    if delta.get("content"):
+                        parts.append(delta["content"])
+                    finished = finish == "stop"
+            if not finished or not done:
+                raise ClientError("Stream ended without a complete terminal answer.", code="incomplete_stream")
+            content = "".join(parts)
+            if not content.strip():
+                raise EmptyAnswerError(finish_reason="stop", input_tokens=input_tokens, output_tokens=output_tokens,
+                                      reasoning_present=reasoning_present or bool(reasoning_tokens),
+                                      reasoning_tokens=reasoning_tokens)
+            return Completion(content, input_tokens, output_tokens, "stop")
+        finally:
+            parts.clear()
 
     def complete_json(self, messages: list[dict], max_tokens: int | None = None,
                       *, validate: Callable[[dict], object]) -> Completion:

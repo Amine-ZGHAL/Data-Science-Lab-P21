@@ -10,6 +10,7 @@ import time
 from typing import Callable
 
 from .client import ClientError
+from .question_controls import check_cancelled, controlled_call, register_cancel
 
 
 class RequestLimiter:
@@ -68,6 +69,10 @@ class RequestLimiter:
                         if len(self._starts) >= self._limit else 0.0)
         return max(0.0, window_delay, self._next_start - now, self._cooldown_until - now)
 
+    def _wake_waiters(self):
+        with self._condition:
+            self._condition.notify_all()
+
     def acquire(self, on_wait: Callable[[], object] | None = None) -> float:
         """Wait for one request start; notify a queued caller once, outside locks."""
         if on_wait is not None and not callable(on_wait):
@@ -77,32 +82,35 @@ class RequestLimiter:
         with self._condition:
             self._queue.append(ticket)
         try:
-            while True:
-                notify = None
-                with self._condition:
-                    now = self._clock()
-                    self._expire(now)
-                    delay = self._delay(now)
-                    if self._queue[0] is ticket and delay <= 0 and self._shared is not None:
-                        delay = self._shared.try_acquire(self._spacing)
-                    if self._queue[0] is ticket and delay <= 0:
-                        self._starts.append(now)
-                        self._next_start = now + self._spacing
-                        self._queue.popleft()
-                        self._condition.notify_all()
-                        return now
-                    if not notified and on_wait is not None:
-                        notified = True
-                        notify = on_wait
-                    else:
-                        timeout = delay if delay > 0 else None
-                        self._wait(self._condition, timeout)
-                if notify is not None:
-                    # A UI progress notification must not cancel a model call.
-                    try:
-                        notify()
-                    except Exception:
-                        pass
+            with register_cancel(self._wake_waiters):
+                while True:
+                    check_cancelled()
+                    notify = None
+                    with self._condition:
+                        check_cancelled()
+                        now = self._clock()
+                        self._expire(now)
+                        delay = self._delay(now)
+                        if self._queue[0] is ticket and delay <= 0 and self._shared is not None:
+                            delay = self._shared.try_acquire(self._spacing)
+                        if self._queue[0] is ticket and delay <= 0:
+                            self._starts.append(now)
+                            self._next_start = now + self._spacing
+                            self._queue.popleft()
+                            self._condition.notify_all()
+                            return now
+                        if not notified and on_wait is not None:
+                            notified = True
+                            notify = on_wait
+                        else:
+                            timeout = delay if delay > 0 else None
+                            self._wait(self._condition, timeout)
+                    if notify is not None:
+                        # A UI progress notification must not cancel a model call.
+                        try:
+                            notify()
+                        except Exception:
+                            pass
         except BaseException:
             with self._condition:
                 self._queue.remove(ticket)
@@ -177,8 +185,12 @@ class RateLimitedClient:
         return started
 
     def _call(self, method, *args, **kwargs):
+        return controlled_call(lambda: self._paced_call(method, *args, **kwargs))
+
+    def _paced_call(self, method, *args, **kwargs):
         while True:
             started = self._admit()
+            check_cancelled()
             try:
                 result = method(*args, **kwargs)
             except ClientError as exc:
@@ -193,6 +205,9 @@ class RateLimitedClient:
 
     def complete(self, messages: list[dict], max_tokens: int | None = None):
         return self._call(self._client.complete, messages, max_tokens=max_tokens)
+
+    def complete_stream(self, messages: list[dict], max_tokens: int | None = None):
+        return self._call(self._client.complete_stream, messages, max_tokens=max_tokens)
 
     def list_models(self):
         return self._call(self._client.list_models)

@@ -9,6 +9,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/batch-results.css">
+  <script src="/question-controls.js" defer></script>
   <script src="/batch-results.js" defer></script>
 </head>
 <body class="batch-page">
@@ -28,6 +29,7 @@
       <p id="batch-reference-policy" class="field-hint batch-score-note"></p>
       <p id="batch-retry-policy" class="field-hint batch-score-note"></p>
       <div id="batch-progress" class="batch-progress" role="status" aria-live="polite"></div>
+      <section id="batch-question-controls" class="batch-question-controls" aria-label="Active questions" hidden></section>
       <p id="batch-warning" class="notice warning" hidden></p>
       <div class="batch-section-heading"><h3>Exam scores</h3><span class="field-hint">Automatic grades · provisional · open a run for human review</span></div>
       <div class="batch-table-scroll" tabindex="0" role="region" aria-label="Exam scores by model"><table id="batch-matrix" class="batch-table"><caption>Provisional exam scores by model</caption></table></div>

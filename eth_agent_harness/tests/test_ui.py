@@ -259,9 +259,10 @@ class UIWorkflowTests(UITestCase):
         spec = importlib.util.spec_from_file_location("ui_commit_guard", SOURCE / "scripts/check_staged.py")
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
-        for filename in ("index.html", "app.js", "style.css"):
+        for filename in ("index.html", "app.js", "style.css", "question-controls.js"):
             self.assertTrue(guard.allowed("eth_harness/web/" + filename))
-        self.assertTrue(guard.allowed("tests/test_python_ui.js"))
+        for filename in ("test_python_ui.js", "test_question_controls_web.js", "test_retry_model_override_web.js"):
+            self.assertTrue(guard.allowed("tests/" + filename))
         self.assertFalse(guard.allowed("tests/other.js"))
         for filename in ("questions.jsonl", "answers.jsonl", ".env", "results.json", "other.js", "nested/app.js"):
             self.assertFalse(guard.allowed("eth_harness/web/" + filename))

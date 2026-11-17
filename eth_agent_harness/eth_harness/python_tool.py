@@ -1,4 +1,4 @@
-"""Fresh, offline Python calculations behind a macOS OS sandbox.
+"""Offline Python calculations and persistent sessions in a macOS OS sandbox.
 
 This is deliberately separate from the prototype expression calculator. There is
 no unsandboxed fallback: hosts without the required macOS facilities return
@@ -25,7 +25,9 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import time
+import uuid
 
 
 _READY = b"\x1eETH_PYTHON_READY\x1e\n"
@@ -47,6 +49,52 @@ with open(sys.argv[1], 'r', encoding='utf-8') as source_file:
 os.write(2, b'\\x1eETH_PYTHON_READY\\x1e\\n')
 scope = {'__name__': '__main__', '__file__': '<python-tool>'}
 exec(compile(source, '<python-tool>', 'exec'), scope, scope)
+"""
+
+# No Jupyter server or socket is required: a session retains one Python namespace
+# and communicates over inherited pipes. The OS policy is identical to a one-shot
+# calculation. The parent enforces each cell's wall clock and continuously watches
+# memory, including while the solver is waiting for its next model response.
+_SESSION_RUNNER = r"""
+import ast, io, json, os, resource, sys, threading, traceback
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+sys.path.append(sys.argv[1])
+requests = sys.stdin
+output, errors = sys.stdout, sys.stderr
+sys.stdin = io.StringIO('')
+scope = {'__name__': '__main__', '__file__': '<python-tool>'}
+os.write(2, b'\x1eETH_PYTHON_READY\x1e\n')
+for request_line in requests:
+    request = json.loads(request_line)
+    marker = request['marker'].encode('ascii')
+    status = b'ok'
+    sys.stdout, sys.stderr = output, errors
+    try:
+        tree = ast.parse(request['code'], filename='<python-tool>', mode='exec')
+        final = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+        exec(compile(tree, '<python-tool>', 'exec'), scope, scope)
+        if final is not None:
+            value = eval(compile(ast.Expression(final.value), '<python-tool>', 'eval'), scope, scope)
+            if value is not None:
+                scope['_'] = value
+                print(repr(value), file=output)
+    except BaseException:
+        status = b'error'
+        traceback.print_exc(file=errors)
+    sys.stdout, sys.stderr = output, errors
+    if len(threading.enumerate()) != 1:
+        errors.write('Background Python threads cannot survive a cell.\n')
+        status = b'lost'
+    output.flush()
+    errors.flush()
+    boundary = marker + status + b'\x1e\n'
+    os.write(1, boundary)
+    os.write(2, boundary)
+    if status == b'lost':
+        os._exit(0)
 """
 
 
@@ -129,14 +177,26 @@ def _resident_bytes(pid: int) -> int | None:
 
 
 def _kill(child: subprocess.Popen) -> None:
+    if child.poll() is not None:
+        return
     try:
         os.killpg(child.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # macOS can report EPERM for a group whose final process is already
+        # exiting. Reap that child, or target the owned child PID directly.
+        if child.poll() is None:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                child.wait(timeout=1)
 
 
 class PythonTool:
-    """Execute one self-contained calculation; no state survives the call."""
+    """Offer legacy one-shot calculations and separately owned persistent sessions."""
 
     def __init__(self, timeout_seconds: float = 10, max_output_bytes: int = 16384):
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
@@ -149,6 +209,15 @@ class PythonTool:
             raise ValueError("max_output_bytes must be between 1 and 1048576")
         self.timeout_seconds = float(timeout_seconds)
         self.max_output_bytes = max_output_bytes
+
+    def session(self):
+        """Create an isolated, lazy session; use it as a context manager.
+
+        No state is shared between sessions, including sessions created by the
+        same tool. ``execute`` below intentionally retains its one-shot behavior
+        for saved legacy runs and availability probes.
+        """
+        return _PythonSession(self.timeout_seconds, self.max_output_bytes)
 
     def check_available(self) -> dict:
         """Probe isolation with synthetic code before credentials or inference."""
@@ -291,3 +360,297 @@ class PythonTool:
             if failure == "unavailable" or not ready:
                 return result("unavailable", stderr="Python isolation or resource monitoring could not be established.")
             return result("ok" if returncode == 0 else "error", stdout, stderr, truncated)
+
+
+class _PythonSession:
+    """One persistent interpreter, owned by exactly one solving attempt.
+
+    This is process isolation, not a Python object sandbox. Code can damage its
+    own interpreter; that ends the session rather than silently replaying cells
+    or rebuilding state. Output and memory are bounded by the parent process.
+    """
+
+    def __init__(self, timeout_seconds, max_output_bytes):
+        self.timeout_seconds = timeout_seconds
+        self.max_output_bytes = max_output_bytes
+        self._child = None
+        self._temporary = None
+        self._monitor = None
+        self._stop = threading.Event()
+        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._deadline = None
+        self._failure = None
+        self._closed = False
+        self._ready = False
+        self._paused = False
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError("The Python session is already closed.")
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        """Idempotently stop the interpreter, watchdog and temporary directory."""
+        with self._lock:
+            self._closed = True
+            self._stop.set()
+            if self._child is not None:
+                if self._child.poll() is None:
+                    _kill(self._child)
+                self._child.wait(timeout=2)
+            if self._monitor is not None and self._monitor.ident is not None:
+                self._monitor.join(timeout=2)
+            if self._child is not None:
+                for stream in (self._child.stdin, self._child.stdout, self._child.stderr):
+                    if stream is not None:
+                        stream.close()
+            if self._temporary is not None:
+                self._temporary.cleanup()
+                self._temporary = None
+
+    def _fail(self, status, message, expected_deadline=None):
+        with self._state_lock:
+            if expected_deadline is not None and self._deadline != expected_deadline:
+                return
+            if self._failure is None:
+                self._failure = (status, message)
+                _kill(self._child)
+
+    def _watch(self):
+        """Keep enforcing resident memory while no cell is running, too."""
+        while not self._stop.wait(0.05):
+            if self._child.poll() is not None:
+                return
+            deadline = self._deadline
+            if deadline is not None and time.monotonic() >= deadline:
+                self._fail("timeout", "Python execution timed out.", expected_deadline=deadline)
+                if self._failure is not None:
+                    return
+            resident = _resident_bytes(self._child.pid)
+            if resident is None and self._child.poll() is None:
+                self._fail("unavailable", "Python resource monitoring failed.")
+                return
+            if resident is not None and resident > _MEMORY_LIMIT_BYTES:
+                self._fail("error", "Python resident-memory budget exceeded.")
+                return
+            # Idle output cannot be attributed to a later cell. Python threads
+            # are rejected by the runner; this also catches native late writes.
+            if self._lock.acquire(blocking=False):
+                try:
+                    if self._deadline is None and self._child.poll() is None:
+                        selector = selectors.DefaultSelector()
+                        try:
+                            selector.register(self._child.stdout, selectors.EVENT_READ)
+                            selector.register(self._child.stderr, selectors.EVENT_READ)
+                            if selector.select(timeout=0):
+                                self._fail("error", "Python produced output outside a running cell.")
+                                return
+                        finally:
+                            selector.close()
+                finally:
+                    self._lock.release()
+
+    def _start(self):
+        if sys.platform != "darwin" or not os.access("/usr/bin/sandbox-exec", os.X_OK) or not os.access("/bin/ps", os.X_OK):
+            return "Isolated Python execution requires macOS sandbox-exec and ps."
+        try:
+            packages = _scientific_packages()
+        except (metadata.PackageNotFoundError, OSError, ValueError):
+            return "The isolated Python tool requires installed NumPy, SymPy and mpmath."
+        interpreter = os.path.realpath(sys.executable)
+        standard_library = os.path.realpath(sysconfig.get_path("stdlib"))
+        self._temporary = tempfile.TemporaryDirectory(prefix="eth-python-session-")
+        scratch = os.path.realpath(self._temporary.name)
+        try:
+            imports = Path(scratch) / "packages"
+            imports.mkdir()
+            for name, path in packages.items():
+                (imports / name).symlink_to(path, target_is_directory=True)
+            profile = _sandbox_profile(interpreter, standard_library, scratch, tuple(packages.values()))
+            self._child = subprocess.Popen(
+                ["/usr/bin/sandbox-exec", "-p", profile, interpreter,
+                 "-I", "-S", "-B", "-u", "-c", _SESSION_RUNNER, str(imports)],
+                cwd=scratch,
+                env={"PATH": "/usr/bin:/bin", "HOME": scratch, "TMPDIR": scratch, "LANG": "C.UTF-8",
+                     "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1"},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                close_fds=True, start_new_session=True,
+            )
+            os.set_blocking(self._child.stdin.fileno(), False)
+            self._monitor = threading.Thread(target=self._watch, name="eth-python-session-watch", daemon=True)
+            self._monitor.start()
+        except OSError:
+            self.close()
+            return "Could not start isolated Python execution."
+        return None
+
+    def _result(self, started, status, stdout="", stderr="", truncated=False):
+        # Bound decoded output as well: replacement characters can expand bytes.
+        out = stdout.encode("utf-8", errors="replace")
+        err = stderr.encode("utf-8", errors="replace")
+        if len(out) + len(err) > self.max_output_bytes:
+            stdout = out[:self.max_output_bytes].decode("utf-8", errors="ignore")
+            available = self.max_output_bytes - len(stdout.encode("utf-8"))
+            stderr = err[:available].decode("utf-8", errors="ignore")
+            truncated = True
+        return {"status": status, "stdout": stdout, "stderr": stderr,
+                "truncated": truncated, "elapsed_seconds": round(time.monotonic() - started, 6)}
+
+    def execute(self, code):
+        with self._lock:
+            started = time.monotonic()
+            if self._closed:
+                return self._result(started, "unavailable", stderr="The Python session is closed; its state is lost.")
+            if not isinstance(code, str):
+                return self._result(started, "error", stderr="Python code must be text.")
+            try:
+                encoded = code.encode("utf-8")
+            except UnicodeEncodeError:
+                return self._result(started, "error", stderr="Python code must contain valid Unicode text.")
+            if len(encoded) > _MAX_CODE_BYTES:
+                return self._result(started, "error", stderr="Python code exceeds the 128 KiB limit.")
+            if self._child is not None:
+                # Check the streams before dispatch, without consuming any late
+                # bytes as this cell's output.
+                selector = selectors.DefaultSelector()
+                try:
+                    selector.register(self._child.stdout, selectors.EVENT_READ)
+                    selector.register(self._child.stderr, selectors.EVENT_READ)
+                    if self._child.poll() is not None or selector.select(timeout=0):
+                        self._fail("unavailable", "The Python session stopped or produced unexpected output.")
+                finally:
+                    selector.close()
+                if self._failure is not None:
+                    status, reason = self._failure
+                    self.close()
+                    return self._result(started, status, stderr=reason + " The session is closed; its state is lost.")
+            try:
+                with self._state_lock:
+                    self._deadline = started + self.timeout_seconds
+                if self._child is None:
+                    error = self._start()
+                    if error is not None:
+                        self.close()
+                        return self._result(started, "unavailable", stderr=error)
+                elif self._paused:
+                    os.kill(self._child.pid, signal.SIGCONT)
+                    self._paused = False
+                return self._execute_cell(code, started)
+            except BaseException:
+                self.close()
+                raise
+
+    def _execute_cell(self, code, started):
+        marker = ("\x1eETH_PYTHON_CELL_" + uuid.uuid4().hex + "|").encode("ascii")
+        payload = json.dumps({"code": code, "marker": marker.decode("ascii")}, ensure_ascii=True).encode("ascii") + b"\n"
+        sent = 0
+        outputs = {"stdout": bytearray(), "stderr": bytearray()}
+        pending = {"stdout": bytearray(), "stderr": bytearray()}
+        completed = {}
+        retained = 0
+        truncated = False
+        startup = bytearray()
+
+        def capture(stream, chunk):
+            nonlocal retained, truncated
+            keep = min(len(chunk), self.max_output_bytes - retained)
+            outputs[stream].extend(chunk[:keep])
+            retained += keep
+            truncated = truncated or keep < len(chunk)
+
+        selector = selectors.DefaultSelector()
+        selector.register(self._child.stdin, selectors.EVENT_WRITE, "stdin")
+        selector.register(self._child.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(self._child.stderr, selectors.EVENT_READ, "stderr")
+        try:
+            while len(completed) != 2:
+                if self._failure is not None:
+                    break
+                if time.monotonic() >= self._deadline:
+                    self._fail("timeout", "Python execution timed out.")
+                    break
+                for key, _ in selector.select(timeout=0.05):
+                    stream = key.data
+                    if stream == "stdin":
+                        try:
+                            sent += os.write(key.fileobj.fileno(), payload[sent:sent + 65536])
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            self._fail("error", "The Python interpreter stopped.")
+                            break
+                        if sent == len(payload):
+                            selector.unregister(key.fileobj)
+                        continue
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        self._fail("error" if self._ready else "unavailable", "The Python interpreter stopped.")
+                        break
+                    if stream == "stderr" and not self._ready:
+                        startup.extend(chunk)
+                        if len(startup) < len(_READY) and _READY.startswith(startup):
+                            continue
+                        if not startup.startswith(_READY):
+                            self._fail("unavailable", "Python isolation could not be established.")
+                            break
+                        self._ready = True
+                        chunk = bytes(startup[len(_READY):])
+                        startup.clear()
+                    pending[stream].extend(chunk)
+                    boundary = pending[stream].find(marker)
+                    if boundary < 0:
+                        safe_length = max(0, len(pending[stream]) - len(marker) + 1)
+                        capture(stream, pending[stream][:safe_length])
+                        del pending[stream][:safe_length]
+                        continue
+                    capture(stream, pending[stream][:boundary])
+                    del pending[stream][:boundary]
+                    end = pending[stream].find(b"\x1e\n", len(marker))
+                    if end < 0:
+                        if len(pending[stream]) > len(marker) + 16:
+                            self._fail("error", "Invalid Python session response.")
+                        continue
+                    status = bytes(pending[stream][len(marker):end])
+                    if status not in (b"ok", b"error", b"lost") or len(pending[stream]) != end + 2:
+                        self._fail("error", "Invalid Python session response or late output.")
+                        break
+                    completed[stream] = status
+                    pending[stream].clear()
+                    selector.unregister(key.fileobj)
+                if self._child.poll() is not None and len(completed) != 2:
+                    # Drain already-readable completion markers on the next
+                    # iteration; an EOF then classifies a dead interpreter.
+                    continue
+        finally:
+            selector.close()
+        if len(completed) == 2 and len(set(completed.values())) != 1:
+            self._fail("error", "Inconsistent Python session response.")
+        if completed.get("stdout") == b"lost":
+            self._fail("error", "Background activity invalidated the Python session.")
+        if self._failure is None:
+            # Freeze every thread between cells, including native-library or
+            # deliberately background activity. Memory/state survives, but no
+            # computation can continue through a long model/network wait. The
+            # next execute arms its deadline before resuming this process.
+            try:
+                with self._state_lock:
+                    os.kill(self._child.pid, signal.SIGSTOP)
+                    self._paused = True
+                    self._deadline = None
+            except (ProcessLookupError, PermissionError):
+                self._fail("error", "The Python interpreter could not be paused safely.")
+        stdout = outputs["stdout"].decode("utf-8", errors="replace")
+        stderr = outputs["stderr"].decode("utf-8", errors="replace")
+        if self._failure is not None:
+            status, reason = self._failure
+            self.close()
+            # Preserve the fixed lifecycle explanation even after large output.
+            message = reason + " The session is closed; all Python state is lost."
+            room = max(0, self.max_output_bytes - len(message.encode("utf-8")))
+            stdout = stdout.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+            return self._result(started, status, stdout, message, truncated)
+        return self._result(started, completed["stdout"].decode("ascii"), stdout, stderr, truncated)

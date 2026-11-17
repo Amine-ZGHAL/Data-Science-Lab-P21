@@ -20,6 +20,7 @@ import time
 import uuid
 
 from .storage import HarnessError, finite_number, strict_json
+from .python_exam import is_python_pipeline
 from .client import ClientError, EmptyAnswerError
 from .structured_exams import render_questions, validate_documents, validate_questions
 from .question_solver import (PREPARATION_FIELDS, QUESTION_RESULT_FIELDS, prepare_questions,
@@ -328,9 +329,12 @@ def _validate_record(record, run_id: str) -> None:
                 "raw_response", "answers", "usage", "latency_seconds", "grading", "grade_history"}
     if not isinstance(record, dict) or not required <= set(record) or record["id"] != run_id:
         raise HarnessError("Invalid saved run fields.")
-    if any(key in record for key in ("solver_pipeline", "python_settings", "python_policy", "python_counts")):
+    if any(key in record for key in ("solver_pipeline", "python_settings", "python_policy", "python_counts", "question_model_overrides")):
         from .python_exam import validate_python_configuration
         validate_python_configuration(record, allow_unprepared=True)
+    if any(key in record for key in ("answer_selection", "answer_selection_results")):
+        if record.get("execution_mode") != "markdown_subquestions":
+            raise HarnessError("Answer selection requires numbered Markdown execution.")
     if "parent_id" in record or "retried_part" in record:
         parent, part = record.get("parent_id"), record.get("retried_part")
         field = {"per_question": "question_id", "markdown_questions": "question_id",
@@ -425,6 +429,7 @@ def _validate_record(record, run_id: str) -> None:
 
 
 def _run_summary(record: dict) -> dict:
+    from .answer_selection import run_selection_summary
     grading = record["grading"]
     return {"id": record["id"], "exam_id": record["exam_id"],
             "exam_sha256": record["exam_sha256"], "created_at": record["created_at"],
@@ -443,7 +448,12 @@ def _run_summary(record: dict) -> dict:
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             **({key: deepcopy(record[key]) for key in
                 ("solver_pipeline", "python_settings", "python_policy", "python_counts")}
-               if record.get("solver_pipeline") == "qwen_python" else {}),
+               if is_python_pipeline(record.get("solver_pipeline")) else {}),
+            **({"answer_selection": deepcopy(record["answer_selection"]),
+                "answer_selection_counts": run_selection_summary(record)}
+               if "answer_selection" in record else {}),
+            **({"question_model_overrides": deepcopy(record["question_model_overrides"])}
+               if "question_model_overrides" in record else {}),
             "grading": {"revision": grading["revision"], "finalized": grading["finalized"],
                         "summary": grading["summary"],
                         **({"source": deepcopy(grading["source"])} if "source" in grading else {})}}
@@ -698,6 +708,30 @@ class ExamStore:
         try:
             record = strict_json(_read_text(path, MAX_RUN_BYTES))
             _validate_record(record, run_id)
+            if record.get("answer_selection") is not None and "parent_id" in record:
+                from .markdown_subquestion_runs import validate_selection_ancestry
+                current, seen = record, {record["id"]}
+                while current.get("parent_id") is not None:
+                    parent_id = current["parent_id"]
+                    if parent_id in seen or len(seen) >= 1000:
+                        raise HarnessError("Invalid answer-selection ancestry.")
+                    seen.add(parent_id)
+                    parent = strict_json(_read_text(self._record_path(parent_id), MAX_RUN_BYTES))
+                    _validate_record(parent, parent_id)
+                    validate_selection_ancestry(parent, current)
+                    current = parent
+            if "question_model_overrides" in record:
+                from .retry_models import validate_override_ancestry
+                current, seen = record, {record["id"]}
+                while "question_model_overrides" in current:
+                    parent_id = current.get("parent_id")
+                    if parent_id in seen or len(seen) >= 1000:
+                        raise HarnessError("Invalid endpoint-override ancestry.")
+                    seen.add(parent_id)
+                    parent = strict_json(_read_text(self._record_path(parent_id), MAX_RUN_BYTES))
+                    _validate_record(parent, parent_id)
+                    validate_override_ancestry(parent, current)
+                    current = parent
         except (HarnessError, TypeError, ValueError, UnicodeError):
             raise HarnessError("This saved exam run is missing, incomplete or damaged.") from None
         if record.get("execution_mode") == "page_batches":
@@ -711,7 +745,7 @@ class ExamStore:
             hydrate_subquestion_run(record)
         return record
 
-    def retryable_run(self, run_id: str, *, question_id=None, batch_id=None) -> dict:
+    def retryable_run(self, run_id: str, *, question_id=None, batch_id=None, model_override=None) -> dict:
         """Validate one failed/unattempted request using only the saved snapshot."""
         if (question_id is None) == (batch_id is None):
             raise HarnessError("Select exactly one failed question or PDF page group to retry.")
@@ -756,30 +790,43 @@ class ExamStore:
             raise HarnessError("Retry one part only for runs solved separately by question or PDF page group.")
         if selected is not None and selected["status"] == "ok":
             raise HarnessError("This part already finished successfully. Select a failed or unattempted part.")
+        if model_override is not None:
+            from .retry_models import validate_retry_model_override
+            validate_retry_model_override(record, question_id, model_override)
         return record
 
     def retry_run(self, run_id: str, client, *, question_id=None, batch_id=None, progress=None,
-                  formatter_client=None, formatter_factory=None) -> str:
+                  formatter_client=None, formatter_factory=None, model_override=None,
+                  judge_client=None, judge_factory=None) -> str:
         """Create a child run, replacing exactly one request and preserving its parent."""
-        parent = self.retryable_run(run_id, question_id=question_id, batch_id=batch_id)
+        parent = self.retryable_run(run_id, question_id=question_id, batch_id=batch_id, model_override=model_override)
+        if parent.get("answer_selection") is not None and model_override is not None:
+            raise HarnessError("A selected-answer retry must retain its frozen candidate endpoints.")
+        from .retry_models import effective_question_models, QWEN_FP8_MODEL
+        models = effective_question_models(parent, question_id)
+        if model_override is not None:
+            models = {"solver_model": model_override, "formatter_model": model_override}
         model = getattr(client, "model", None)
-        if not isinstance(model, str) or model != parent["model"]:
+        if not isinstance(model, str) or model != models["solver_model"]:
             raise HarnessError("Retry this part with the original saved solver model.")
         if getattr(client, "reasoning_effort", None) != parent.get("reasoning_effort"):
             raise HarnessError("Retry this part with the original saved reasoning setting.")
-        if parent.get("solver_pipeline") == "qwen_python":
+        if is_python_pipeline(parent.get("solver_pipeline")):
             from .python_exam import require_python_client
-            require_python_client(client)
+            require_python_client(client, pipeline=parent["solver_pipeline"],
+                                  model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
         if parent.get("answer_formatting_policy"):
             from .markdown_subquestion_runs import _formatter_client
-            formatter_client = _formatter_client(formatter_client, formatter_factory, model=parent["formatter_model"])
+            formatter_client = _formatter_client(formatter_client, formatter_factory, model=models["formatter_model"])
         record = deepcopy(parent)
         record.update(id="run_" + uuid.uuid4().hex, parent_id=parent["id"],
                       retried_part={"question_id": question_id} if question_id is not None else {"batch_id": batch_id},
                       created_at=_now(), status="running", error=None,
-                      budget=parent["budget"] if parent.get("solver_pipeline") == "qwen_python" else None,
+                      budget=parent["budget"] if (is_python_pipeline(parent.get("solver_pipeline")) or parent.get("answer_selection") is not None) else None,
                       grading={"revision": 0, "finalized": False, "items": [], "summary": _summary([], False)},
                       grade_history=[])
+        if model_override is not None:
+            record.setdefault("question_model_overrides", {})[question_id] = dict(models)
         reset_ids = ({answer["id"] for item in parent["markdown_results"] if item["question_id"] == question_id for answer in item["answers"]}
                      if parent.get("execution_mode") in {"markdown_questions", "markdown_subquestions"} else
                      {question_id} if question_id is not None else
@@ -788,11 +835,22 @@ class ExamStore:
             from .markdown_subquestion_runs import retry_affected_answer_ids
             reset_ids = retry_affected_answer_ids(parent, question_id)
         self._reset_retry_grades(record, previous_items=parent["grading"]["items"], reset_ids=reset_ids)
+        if model_override is not None:
+            # The copied failed request belongs to the old endpoint. Remove it
+            # before the first child checkpoint claims the selected override.
+            from .markdown_subquestion_runs import _refresh
+            retained = {item["question_id"]: item for item in record["markdown_results"]
+                        if item["question_id"] != question_id}
+            _refresh(record, retained, self, previous_items=parent["grading"]["items"], reset_ids=reset_ids)
+        if "question_model_overrides" in record:
+            from .retry_models import validate_override_ancestry
+            validate_override_ancestry(parent, record)
         self._write(record)
         if parent.get("execution_mode") == "markdown_subquestions":
             from .markdown_subquestion_runs import retry_subquestion
             return retry_subquestion(self, record, client, question_id=question_id, progress=progress,
-                                     formatter_client=formatter_client if parent.get("answer_formatting_policy") else None)
+                                     formatter_client=formatter_client if parent.get("answer_formatting_policy") else None,
+                                     judge_client=judge_client, judge_factory=judge_factory)
         if parent.get("execution_mode") == "markdown_questions":
             from .markdown_runs import retry_markdown_question
             return retry_markdown_question(self, record, client, question_id=question_id, progress=progress)
@@ -863,7 +921,8 @@ class ExamStore:
                  markdown_subquestions: bool = False, markdown_numbered_groups: bool = False,
                  preparation_client=None, preparation_factory=None,
                  formatter_client=None, formatter_factory=None,
-                 solver_pipeline: str = "baseline", python_settings=None) -> str:
+                 solver_pipeline: str = "baseline", python_settings=None, python_policy=None,
+                 answer_selection=None, judge_client=None, judge_factory=None) -> str:
         if (type(per_question) is not bool or type(markdown_groups) is not bool
                 or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
                 or (markdown_groups and not per_question)
@@ -872,24 +931,37 @@ class ExamStore:
             raise HarnessError("Choose a valid exam execution mode.")
         if budget is not None and (type(budget) is not int or budget < 512):
             raise HarnessError("An optional output-token budget must be an integer of at least 512.")
-        if solver_pipeline not in ("baseline", "qwen_python"):
-            raise HarnessError("Choose the baseline or Qwen/Python solver pipeline.")
-        if solver_pipeline == "qwen_python":
+        if solver_pipeline != "baseline" and not is_python_pipeline(solver_pipeline):
+            raise HarnessError("Choose the baseline or a supported Python solver pipeline.")
+        if is_python_pipeline(solver_pipeline):
             from .python_exam import require_python_client, validate_python_settings
-            require_python_client(client)
+            from .python_solver import PYTHON_SOLVER_POLICIES, PYTHON_SOLVER_POLICY
+            require_python_client(client, pipeline=solver_pipeline)
             python_settings = validate_python_settings(python_settings)
+            python_policy = PYTHON_SOLVER_POLICY if python_policy is None else python_policy
+            if not isinstance(python_policy, str) or python_policy not in PYTHON_SOLVER_POLICIES:
+                raise HarnessError("Invalid frozen Python execution policy.")
             if (not markdown_numbered_groups or
                     (formatter_client is None and formatter_factory is None)):
                 raise HarnessError("Python solving requires the existing numbered Markdown and formatter pipeline.")
-        elif python_settings is not None:
-            raise HarnessError("Python settings require the Qwen/Python pipeline.")
+        elif python_settings is not None or python_policy is not None:
+            raise HarnessError("Python settings require a Python solver pipeline.")
+        if answer_selection is not None:
+            from .answer_selection import validate_selection_config
+            answer_selection = validate_selection_config(answer_selection)
+            if not markdown_numbered_groups or (formatter_client is None and formatter_factory is None):
+                raise HarnessError("Three-candidate selection requires the numbered Markdown and formatter pipeline.")
+        elif judge_client is not None or judge_factory is not None:
+            raise HarnessError("A judge requires the three-candidate selection policy.")
         exam = self.exam(exam_id)
+        if answer_selection is not None and exam.get("structured_questions") is not None:
+            raise HarnessError("Select an extracted Markdown exam for three-candidate selection.")
         if not exam["available"]:
             raise HarnessError("Restore the extracted exam output before starting a new run.")
         if exam.get("image_error"):
             raise HarnessError(exam["image_error"])
-        if solver_pipeline == "qwen_python" and exam.get("structured_questions") is not None:
-            raise HarnessError("Select an extracted Markdown exam for the Qwen/Python pipeline.")
+        if is_python_pipeline(solver_pipeline) and exam.get("structured_questions") is not None:
+            raise HarnessError("Select an extracted Markdown exam for the Python pipeline.")
         model = getattr(client, "model", None)
         if not isinstance(model, str) or not model.strip() or len(model) > 512:
             raise HarnessError("Select a valid model for the exam run.")
@@ -903,11 +975,12 @@ class ExamStore:
                   "latency_seconds": 0, "api_calls": 1, "finish_reason": None,
                   "grading": {"revision": 0, "finalized": False, "items": [],
                               "summary": _summary([], False)}, "grade_history": []}
-        if solver_pipeline == "qwen_python":
+        if answer_selection is not None:
+            record.update(answer_selection=deepcopy(answer_selection), answer_selection_results={})
+        if is_python_pipeline(solver_pipeline):
             from .python_exam import COUNTERS
-            from .python_solver import PYTHON_SOLVER_POLICY
             record.update(solver_pipeline=solver_pipeline, python_settings=python_settings,
-                          python_policy=PYTHON_SOLVER_POLICY, python_counts=dict.fromkeys(COUNTERS, 0))
+                          python_policy=python_policy, python_counts=dict.fromkeys(COUNTERS, 0))
         if exam.get("structured_questions") is not None:
             record["structured_questions"] = exam["structured_questions"]
             record["structured_bundle"] = exam["structured_bundle"]
@@ -917,6 +990,7 @@ class ExamStore:
                 return run_subquestions(self, record, client, preparation_client,
                                         numbered_groups=markdown_numbered_groups,
                                         formatter_client=formatter_client, formatter_factory=formatter_factory,
+                                        judge_client=judge_client, judge_factory=judge_factory,
                                         image_inventory=exam["image_inventory"], progress=progress,
                                         preparation_factory=preparation_factory,
                                         saved_preparation_factory=lambda: self.saved_markdown_preparation(record["exam_sha256"]))

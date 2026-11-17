@@ -17,7 +17,11 @@ import threading
 import uuid
 
 from .exams import EXAM_ID, RUN_ID, _no_symlinks, _read_text
-from .python_solver import PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
+from .python_exam import PIPELINES as PYTHON_PIPELINES, expected_model as python_solver_model
+from .python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICIES,
+                            PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL)
+from .retry_models import (BASE_QWEN_MODEL, QWEN_FP8_MODEL, validate_override_ancestry,
+                           validate_question_model_overrides, validate_retry_model_override)
 from .storage import HarnessError, strict_json
 
 
@@ -38,15 +42,21 @@ ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run
                "_known_assessments", "_phase_started_at", "_retry_affected", "retry_phase", "retry_question_id",
                "attempts", "solver_attempt_counts", "grading_attempt_counts",
                "grading_reference_policy", "grading_history", "_grading_recovery_targets", "retry_not_before",
-               "_solver_recovery_targets", "_solver_recovery_receipts", "solver_retry_allowances", "_solver_retry"}
+               "_solver_recovery_targets", "_solver_recovery_receipts", "solver_retry_allowances", "_solver_retry",
+               "_grading_preparation_recovered"}
 REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
 GRADING_RETRY_POLICIES = {"bounded", "until_graded"}
 CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
 REASONING_CONFIG_FIELDS = {"reasoning_effort"}
+SELECTION_CONFIG_FIELDS = {"answer_selection"}
+SELECTION_SUMMARY_FIELDS = {"answer_selection", "answer_selection_counts"}
+SELECTION_COUNT_FIELDS = {"groups", "selected_groups", "successful_candidates", "candidate_attempts",
+                          "judge_calls", "solver_api_calls", "judge_api_calls"}
 SOLVER_PROVENANCE_FIELDS = {"execution_mode", "answer_formatting_policy", "formatter_model", "subquestion_policy"}
 PYTHON_CONFIG_FIELDS = {"solver_pipeline", "python_settings"}
 PYTHON_SUMMARY_FIELDS = PYTHON_CONFIG_FIELDS | {"python_policy", "python_counts"}
 PYTHON_COUNTERS = {"model_calls", "http_attempts", "python_calls", "python_failures"}
+QUESTION_MODEL_FIELDS = {"question_model_overrides"}
 PYTHON_GRADER_MODEL = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 SOLVER_START_ERROR = "The solver could not start. Check exam availability and model configuration."
 GRADING_HISTORY_FIELDS = {"reference_policy", "assessment_id", "grading", "score", "human_score",
@@ -69,14 +79,78 @@ def _uuid(value):
         return False
 
 
+def _validate_model_selection(record, selection):
+    """Keep endpoint changes within the one explicitly authorized Python group."""
+    if "model_override" not in selection:
+        return
+    if (not isinstance(selection["model_override"], str)
+            or selection["model_override"] not in {QWEN_FP8_MODEL, BASE_QWEN_MODEL}
+            or len(selection["question_ids"]) != 1
+            or record.get("models") != [BASE_QWEN_MODEL]
+            or record.get("solver_pipeline") != "qwen_python"
+            or record.get("python_policy") != "qwen-python-persistent-v3"):
+        raise HarnessError("Model overrides require one selected Qwen Python v3 group and a supported Qwen endpoint.")
+
+
+def _validate_summary_model_overrides(record, item, solver):
+    """Expose fixed endpoint metadata only, backed by a saved authorization."""
+    if "question_model_overrides" not in solver:
+        return
+    overrides = solver["question_model_overrides"]
+    if (not isinstance(overrides, dict) or not overrides
+            or any(not _text(question_id) or value not in (
+                       {"solver_model": QWEN_FP8_MODEL, "formatter_model": QWEN_FP8_MODEL},
+                       {"solver_model": BASE_QWEN_MODEL, "formatter_model": BASE_QWEN_MODEL})
+                   for question_id, value in overrides.items())):
+        raise HarnessError("Invalid campaign per-question model provenance.")
+    authorized = {
+        (question_id, selection["model_override"])
+        for receipt in record["solver_retry_requests"]
+        for selection in [receipt.get("diagnostic_selection", {})]
+        if selection.get("item_id") == item["id"]
+        and selection.get("model_override") in (QWEN_FP8_MODEL, BASE_QWEN_MODEL)
+        for question_id in selection.get("question_ids", [])
+    }
+    if not {(question_id, value["solver_model"]) for question_id, value in overrides.items()} <= authorized:
+        raise HarnessError("Per-question model provenance requires its exact saved retry authorization.")
+    for question_id, value in overrides.items():
+        _validate_model_selection(record, {"model_override": value["solver_model"], "question_ids": [question_id]})
+
+
+def _answer_selection(payload):
+    if "answer_selection" not in payload:
+        return None
+    from .answer_selection import validate_answer_selection
+    return validate_answer_selection(payload["answer_selection"])
+
+
+def _validate_selection_summary(solver, configuration):
+    if solver.get("answer_selection") != configuration:
+        raise HarnessError("The saved answer-selection policy does not match this campaign.")
+    if configuration is None:
+        if any(key in solver for key in SELECTION_SUMMARY_FIELDS):
+            raise HarnessError("Unexpected answer-selection metadata in a single-solver campaign.")
+        return
+    from .answer_selection import validate_answer_selection
+    validate_answer_selection(configuration)
+    counts = solver.get("answer_selection_counts")
+    if (not isinstance(counts, dict) or set(counts) != SELECTION_COUNT_FIELDS
+            or any(type(value) is not int or value < 0 for value in counts.values())
+            or counts["selected_groups"] > counts["groups"]
+            or counts["successful_candidates"] > 3 * counts["groups"]
+            or counts["candidate_attempts"] < counts["successful_candidates"]
+            or counts["judge_calls"] < counts["selected_groups"]):
+        raise HarnessError("Answer-selection reports may contain valid aggregate counters only.")
+
+
 def _python_settings(payload):
     """Return validated opt-in settings; old campaigns remain baseline-shaped."""
     pipeline = payload.get("solver_pipeline", "baseline")
-    if pipeline not in ("baseline", "qwen_python"):
-        raise HarnessError("Select the baseline or Qwen Python solver pipeline.")
+    if not isinstance(pipeline, str) or pipeline not in {"baseline", *PYTHON_PIPELINES}:
+        raise HarnessError("Select the baseline or a supported Python solver pipeline.")
     if pipeline == "baseline":
         if "python_settings" in payload:
-            raise HarnessError("Python limits require the Qwen Python pipeline.")
+            raise HarnessError("Python limits require a Python solver pipeline.")
         return None
     settings = payload.get("python_settings", {"max_model_calls": 8, "max_python_calls": 6})
     if (not isinstance(settings, dict) or set(settings) != {"max_model_calls", "max_python_calls"}
@@ -88,11 +162,23 @@ def _python_settings(payload):
 
 def _validate_python_campaign(payload):
     settings = _python_settings(payload)
-    if settings is not None and (payload.get("models") != [QWEN_SOLVER_MODEL]
+    if settings is not None:
+        _python_policy(payload)
+    elif "python_policy" in payload:
+        raise HarnessError("Python execution policy requires a Python solver pipeline.")
+    if settings is not None and (payload.get("models") != [python_solver_model(payload["solver_pipeline"])]
                                  or payload.get("grader_model") != PYTHON_GRADER_MODEL
                                  or payload.get("reference_policy", "solution_pdf") != "solution_pdf"):
-        raise HarnessError("Qwen Python campaigns require Qwen as solver, DeepSeek as grader and official solution PDFs.")
+        raise HarnessError("Python campaigns require their matching solver, DeepSeek as grader and official solution PDFs.")
     return settings
+
+
+def _python_policy(record):
+    """Old unstarted campaigns keep the execution behavior they were created for."""
+    policy = record.get("python_policy", LEGACY_PYTHON_SOLVER_POLICY)
+    if not isinstance(policy, str) or policy not in PYTHON_SOLVER_POLICIES:
+        raise HarnessError("Invalid campaign Python execution policy.")
+    return policy
 
 
 def _reasoning_effort(payload):
@@ -117,10 +203,11 @@ def creation_reference_policy(payload):
     """Validate the creation envelope without loading exams or starting work."""
     if (not isinstance(payload, dict)
             or not CREATE_FIELDS <= set(payload)
-            or not set(payload) <= CREATE_FIELDS | {"reference_policy", "grading_retry_policy"} | PYTHON_CONFIG_FIELDS | REASONING_CONFIG_FIELDS):
+            or not set(payload) <= CREATE_FIELDS | {"reference_policy", "grading_retry_policy"} | PYTHON_CONFIG_FIELDS | REASONING_CONFIG_FIELDS | SELECTION_CONFIG_FIELDS):
         raise HarnessError("Select a campaign name, available exams, distinct models and a grader model.")
     settings = _validate_python_campaign(payload)
     _reasoning_effort(payload)
+    _answer_selection(payload)
     policy = payload.get("reference_policy", "solution_pdf" if settings is not None else "available_materials")
     if not isinstance(policy, str) or policy not in REFERENCE_POLICIES:
         raise HarnessError("Select available materials or official solution PDFs for campaign grading.")
@@ -164,17 +251,31 @@ def _solver_summary(run):
             "blocked_count": blocked_count,
             "usage": {key: run.get("usage", {}).get(key) for key in ("input_tokens", "output_tokens")},
             "latency_seconds": run.get("latency_seconds"), "api_calls": run.get("api_calls")}
-    if run.get("solver_pipeline") == "qwen_python":
+    if run.get("solver_pipeline") in PYTHON_PIPELINES:
+        if run.get("model") != python_solver_model(run["solver_pipeline"]):
+            raise HarnessError("The Python solver model does not match its saved pipeline.")
         summary.update({key: deepcopy(run.get(key)) for key in PYTHON_SUMMARY_FIELDS})
-        _validate_python_summary(summary, _python_settings(run))
+        _validate_python_summary(summary, _python_settings(run), pipeline=run["solver_pipeline"])
     if run.get("reasoning_effort") is not None:
         summary["reasoning_effort"] = run["reasoning_effort"]
+    if "answer_selection" in run:
+        from .answer_selection import run_selection_summary
+        summary.update(answer_selection=_answer_selection(run),
+                       answer_selection_counts=run_selection_summary(run))
+        _validate_selection_summary(summary, summary["answer_selection"])
+    if "question_model_overrides" in run:
+        validate_question_model_overrides(run)
+        summary["question_model_overrides"] = deepcopy(run["question_model_overrides"])
     return summary
 
 
-def _validate_python_summary(solver, settings):
-    if (solver.get("solver_pipeline") != "qwen_python" or solver.get("python_settings") != settings
-            or solver.get("python_policy") != PYTHON_SOLVER_POLICY
+def _validate_python_summary(solver, settings, *, policy=None, pipeline=None):
+    if (solver.get("solver_pipeline") not in PYTHON_PIPELINES
+            or (pipeline is not None and solver["solver_pipeline"] != pipeline)
+            or solver.get("python_settings") != settings
+            or not isinstance(solver.get("python_policy"), str)
+            or solver["python_policy"] not in PYTHON_SOLVER_POLICIES
+            or (policy is not None and solver["python_policy"] != policy)
             or not isinstance(solver.get("python_counts"), dict)
             or set(solver["python_counts"]) != PYTHON_COUNTERS
             or any(type(value) is not int or value < 0 for value in solver["python_counts"].values())
@@ -211,13 +312,32 @@ def _python_attempt_counts(run, parts, *, selected=False):
 
 
 def _check_solver_pipeline(record, run):
+    if _answer_selection(run) != _answer_selection(record):
+        raise HarnessError("The saved answer-selection policy does not match this campaign.")
     settings = _python_settings(record)
     if settings is not None:
-        _validate_python_summary(_solver_summary(run), settings)
+        _validate_python_summary(_solver_summary(run), settings, policy=_python_policy(record),
+                                 pipeline=record["solver_pipeline"])
     elif run.get("solver_pipeline", "baseline") != "baseline":
         raise HarnessError("The saved solver pipeline does not match this campaign.")
     if run.get("reasoning_effort") != record.get("reasoning_effort"):
         raise HarnessError("The saved solver reasoning effort does not match this campaign.")
+    if "question_model_overrides" in run:
+        validate_question_model_overrides(run)
+        matching = [item for item in record["items"]
+                    if item["exam_id"] == run["exam_id"] and item["model"] == run["model"]]
+        if len(matching) != 1:
+            raise HarnessError("The overridden solver run does not match one campaign entry.")
+        _validate_summary_model_overrides(record, matching[0], run)
+
+
+def _check_retry_model_result(item, parent, run):
+    validate_override_ancestry(parent, run)
+    selection = item.get("_solver_retry") or {}
+    if "model_override" in selection:
+        expected = {"solver_model": selection["model_override"], "formatter_model": selection["model_override"]}
+        if run.get("question_model_overrides", {}).get(item["retry_question_id"]) != expected:
+            raise HarnessError("The solver retry did not retain its explicitly selected endpoint provenance.")
 
 
 def _new_solver_requests(parts):
@@ -232,6 +352,47 @@ def _new_solver_requests(parts):
         if part.get("formatting") is not None:
             requests.append(part["formatting"])
     return requests
+
+
+def _selection_new_requests(run, parts, parent=None):
+    """Exclude copied candidates and prior judge attempts from retry accounting."""
+    from .answer_selection import checkpoint_requests, new_checkpoint_requests
+    requests = []
+    previous = (parent or {}).get("answer_selection_results", {})
+    for part in parts:
+        identifier = part["question_id"]
+        checkpoint = run.get("answer_selection_results", {}).get(identifier)
+        if checkpoint is not None:
+            old = previous.get(identifier)
+            changed_dependency_input = (old is not None
+                                        and checkpoint.get("input_sha256") != old.get("input_sha256"))
+            if changed_dependency_input:
+                from .markdown_subquestion_runs import retry_affected_ids
+                target = (run.get("retried_part") or {}).get("question_id")
+                if (not target or identifier == target or parent is None
+                        or identifier not in retry_affected_ids(parent, target)
+                        or checkpoint.get("config") != old.get("config")
+                        or checkpoint.get("judge_model") != old.get("judge_model")):
+                    raise HarnessError("Only affected dependent questions may replace selection inputs.")
+            requests.extend(checkpoint_requests(checkpoint) if old is None or changed_dependency_input
+                            else new_checkpoint_requests(checkpoint, old))
+        if part.get("formatting") is not None:
+            requests.append(part["formatting"])
+    return requests
+
+
+def _selection_python_counts(requests):
+    counts = dict.fromkeys(PYTHON_COUNTERS, 0)
+    for request in requests:
+        metrics = request.get("python_metrics")
+        if metrics is not None:
+            values = metrics.get("counts")
+            if (not isinstance(values, dict) or set(values) != PYTHON_COUNTERS
+                    or any(type(value) is not int or value < 0 for value in values.values())):
+                raise HarnessError("Invalid saved selection candidate Python counters.")
+            for key in counts:
+                counts[key] += values[key]
+    return counts
 
 
 def _grading_summary(record):
@@ -331,6 +492,7 @@ class BatchManager:
                     item.setdefault("grading_reference_policy", "available_materials")
                     item.setdefault("grading_history", [])
                     item.setdefault("_grading_recovery_targets", [])
+                    item.setdefault("_grading_preparation_recovered", False)
                     item.setdefault("_solver_recovery_targets", [])
                     item.setdefault("_solver_recovery_receipts", [])
                     item.setdefault("solver_retry_allowances", {})
@@ -343,7 +505,8 @@ class BatchManager:
     @staticmethod
     def _validate(record, identifier):
         if (not isinstance(record, dict) or not RECORD_FIELDS <= set(record)
-                or set(record) - RECORD_FIELDS - REASONING_CONFIG_FIELDS not in (set(), PYTHON_CONFIG_FIELDS)
+                or set(record) - RECORD_FIELDS - REASONING_CONFIG_FIELDS - SELECTION_CONFIG_FIELDS not in
+                    (set(), PYTHON_CONFIG_FIELDS, PYTHON_CONFIG_FIELDS | {"python_policy"})
                 or record.get("id") != identifier
                 or record.get("schema_version") != 1 or not _text(record.get("name"))
                 or not isinstance(record.get("items"), list) or not record["items"]
@@ -353,19 +516,42 @@ class BatchManager:
             raise HarnessError("Invalid campaign record.")
         python_settings = _validate_python_campaign(record)
         reasoning_effort = _reasoning_effort(record)
+        answer_selection_config = _answer_selection(record)
+        if answer_selection_config is not None and record["answer_selection"] != answer_selection_config:
+            raise HarnessError("Save the canonical answer-selection configuration.")
         if PYTHON_CONFIG_FIELDS <= set(record) and python_settings is None:
             raise HarnessError("Only Python campaigns may persist Python settings.")
         receipts = record["solver_retry_requests"]
         if not isinstance(receipts, list):
             raise HarnessError("Invalid explicit solver retry history.")
         request_ids = set()
+        diagnostic_receipts = {}
+        endpoint_selections = {}
         for receipt in receipts:
-            if (not isinstance(receipt, dict) or set(receipt) != {"request_id", "created_at", "item_ids"}
+            if (not isinstance(receipt, dict) or set(receipt) not in
+                    ({"request_id", "created_at", "item_ids"},
+                     {"request_id", "created_at", "item_ids", "diagnostic_selection"})
                     or not _uuid(receipt["request_id"]) or receipt["request_id"] in request_ids
                     or not _text(receipt["created_at"]) or not isinstance(receipt["item_ids"], list)
                     or len(set(receipt["item_ids"])) != len(receipt["item_ids"])
                     or any(not _text(value) for value in receipt["item_ids"])):
                 raise HarnessError("Invalid explicit solver retry receipt.")
+            if "diagnostic_selection" in receipt:
+                selection = receipt["diagnostic_selection"]
+                if (not isinstance(selection, dict) or set(selection) not in
+                        ({"item_id", "question_ids"}, {"item_id", "question_ids", "model_override"})
+                        or receipt["item_ids"] != [selection["item_id"]]
+                        or not isinstance(selection["question_ids"], list) or not selection["question_ids"]
+                        or any(not _text(value) for value in selection["question_ids"])
+                        or len(set(selection["question_ids"])) != len(selection["question_ids"])):
+                    raise HarnessError("Invalid diagnostic solver retry receipt.")
+                _validate_model_selection(record, selection)
+                if "model_override" in selection:
+                    key = (selection["item_id"], selection["question_ids"][0])
+                    if selection["model_override"] == BASE_QWEN_MODEL and endpoint_selections.get(key) != QWEN_FP8_MODEL:
+                        raise HarnessError("Returning to base Qwen requires the prior selected FP8 retry receipt.")
+                    endpoint_selections[key] = selection["model_override"]
+                diagnostic_receipts[receipt["request_id"]] = selection
             request_ids.add(receipt["request_id"])
         pairs = set()
         for exam in record["exams"]:
@@ -393,7 +579,8 @@ class BatchManager:
                     or not isinstance(item["grading_history"], list)):
                 raise HarnessError("Invalid campaign reference metadata.")
             recovery = item["_grading_recovery_targets"]
-            if (not isinstance(recovery, list) or any(not _text(value) for value in recovery)
+            if (type(item["_grading_preparation_recovered"]) is not bool
+                    or not isinstance(recovery, list) or any(not _text(value) for value in recovery)
                     or len(set(recovery)) != len(recovery)):
                 raise HarnessError("Invalid campaign grading recovery targets.")
             recovery = item["_solver_recovery_targets"]
@@ -441,7 +628,10 @@ class BatchManager:
                 raise HarnessError("Invalid explicit solver retry allowances.")
             state = item["_solver_retry"]
             if state is not None:
-                if (not isinstance(state, dict) or set(state) != {"request_id", "remaining", "ceilings", "assessment_id"}
+                if (not isinstance(state, dict) or set(state) not in
+                        ({"request_id", "remaining", "ceilings", "assessment_id"},
+                         {"request_id", "remaining", "ceilings", "assessment_id", "diagnostic_targets"},
+                         {"request_id", "remaining", "ceilings", "assessment_id", "diagnostic_targets", "model_override"})
                         or state["request_id"] not in request_ids
                         or not isinstance(state["remaining"], list)
                         or any(not _text(value) for value in state["remaining"])
@@ -453,6 +643,16 @@ class BatchManager:
                         or not set(state["remaining"]) <= set(state["ceilings"])
                         or (state["assessment_id"] is not None and not _text(state["assessment_id"]))):
                     raise HarnessError("Invalid authorized solver retry state.")
+                selection = diagnostic_receipts.get(state["request_id"])
+                if selection is not None:
+                    if (selection["item_id"] != item["id"]
+                            or state.get("diagnostic_targets") != selection["question_ids"]
+                            or set(state["ceilings"]) != set(selection["question_ids"])
+                            or state.get("model_override") != selection.get("model_override")
+                            or ("model_override" in state) != ("model_override" in selection)):
+                        raise HarnessError("The diagnostic retry no longer matches its frozen selection.")
+                elif "diagnostic_targets" in state:
+                    raise HarnessError("Diagnostic solver retries require a matching explicit receipt.")
             for phase in ("solver", "grading"):
                 counts = item[phase + "_attempt_counts"]
                 bounded = phase == "solver" or record["grading_retry_policy"] == "bounded"
@@ -477,10 +677,14 @@ class BatchManager:
             for key, fields in (("solver", {"status", "answer_count", "question_count", "completed_count", "failed_count", "blocked_count", "usage", "latency_seconds", "api_calls"} | SOLVER_PROVENANCE_FIELDS),
                                 ("grading", {"status", "model", "completed_count", "failed_count", "total", "usage", "latency_seconds", "api_calls", "modes", "voting_policy", "reference_count", "rubric_count"}),
                                 ("human_score", {"finalized", "points", "max_points", "percent"})):
+                if key == "solver" and answer_selection_config is not None:
+                    fields |= SELECTION_SUMMARY_FIELDS
                 if key == "solver" and python_settings is not None:
                     fields |= PYTHON_SUMMARY_FIELDS
                 if key == "solver" and isinstance(item[key], dict) and "reasoning_effort" in item[key]:
                     fields |= REASONING_CONFIG_FIELDS
+                if key == "solver" and isinstance(item[key], dict) and "question_model_overrides" in item[key]:
+                    fields |= QUESTION_MODEL_FIELDS
                 if item[key] is not None and (not isinstance(item[key], dict) or set(item[key]) != fields):
                     raise HarnessError("Campaign reports may contain aggregate metadata only.")
             if item["solver"] is not None and any(
@@ -490,7 +694,11 @@ class BatchManager:
             if item["solver"] is not None and item["solver"].get("reasoning_effort") != reasoning_effort:
                 raise HarnessError("Invalid campaign solver reasoning provenance.")
             if python_settings is not None and item["solver"] is not None:
-                _validate_python_summary(item["solver"], python_settings)
+                _validate_python_summary(item["solver"], python_settings, policy=_python_policy(record),
+                                         pipeline=record["solver_pipeline"])
+            if item["solver"] is not None:
+                _validate_selection_summary(item["solver"], answer_selection_config)
+                _validate_summary_model_overrides(record, item, item["solver"])
         if pairs != {(exam, model) for exam in exam_ids for model in record["models"]}:
             raise HarnessError("The campaign matrix is incomplete.")
 
@@ -535,6 +743,7 @@ class BatchManager:
             item.pop("_phase_started_at")
             item.pop("_retry_affected")
             item.pop("_grading_recovery_targets")
+            item.pop("_grading_preparation_recovered")
             item.pop("_solver_recovery_targets")
             item.pop("_solver_recovery_receipts")
             item.pop("_solver_retry")
@@ -566,7 +775,11 @@ class BatchManager:
                             for identifier in payload["exam_ids"]], "items": [], "summary": {}}
         python_settings = _python_settings(payload)
         if python_settings is not None:
-            record.update(solver_pipeline="qwen_python", python_settings=python_settings)
+            record.update(solver_pipeline=payload["solver_pipeline"], python_settings=python_settings,
+                          python_policy=PYTHON_SOLVER_POLICY)
+        selection = _answer_selection(payload)
+        if selection is not None:
+            record["answer_selection"] = selection
         reasoning_effort = _reasoning_effort(payload)
         if reasoning_effort is not None:
             record["reasoning_effort"] = reasoning_effort
@@ -583,7 +796,8 @@ class BatchManager:
                                         "attempts": {"solver": [], "grading": []},
                                         "solver_attempt_counts": {}, "grading_attempt_counts": {},
                                         "grading_reference_policy": reference_policy, "grading_history": [],
-                                        "_grading_recovery_targets": [], "retry_not_before": None,
+                                        "_grading_recovery_targets": [], "_grading_preparation_recovered": False,
+                                        "retry_not_before": None,
                                         "_solver_recovery_targets": [], "_solver_recovery_receipts": [],
                                         "solver_retry_allowances": {}, "_solver_retry": None})
         with self._lock:
@@ -661,8 +875,11 @@ class BatchManager:
             if identifier not in self._records:
                 raise HarnessError("Exam campaign not found.")
             current = self._records[identifier]
-            if any(receipt["request_id"] == request_id for receipt in current["solver_retry_requests"]):
-                return self._public(current)
+            for receipt in current["solver_retry_requests"]:
+                if receipt["request_id"] == request_id:
+                    if "diagnostic_selection" in receipt:
+                        raise HarnessError("This retry request already belongs to a selected diagnostic retry.")
+                    return self._public(current)
             record = deepcopy(current)
             metadata = self._solver_retry_candidates(record)
             by_id = {item["id"]: item for item in record["items"]}
@@ -701,6 +918,96 @@ class BatchManager:
             self._wake.set()
             return self._public(record)
 
+    def authorize_diagnostic_solving(self, payload):
+        """Grant one additional attempt to an explicitly selected failed scope.
+
+        Unknown causes remain unknown. This separate authorization never widens
+        the normal non-504 policy, and its receipt freezes the exact selection.
+        """
+        if (not isinstance(payload, dict)
+                or set(payload) not in ({"batch_id", "item_id", "question_ids", "request_id"},
+                                       {"batch_id", "item_id", "question_ids", "request_id", "model_override"})
+                or not _uuid(payload["request_id"]) or not _text(payload["item_id"])
+                or not isinstance(payload["question_ids"], list) or not payload["question_ids"]
+                or any(not _text(value) for value in payload["question_ids"])
+                or len(set(payload["question_ids"])) != len(payload["question_ids"])):
+            raise HarnessError("Select one campaign entry, distinct failed solver groups and a unique request ID.")
+        identifier, request_id = payload["batch_id"], payload["request_id"]
+        self._path(identifier)
+        selection = {"item_id": payload["item_id"], "question_ids": sorted(payload["question_ids"])}
+        if "model_override" in payload:
+            selection["model_override"] = payload["model_override"]
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            current = self._records[identifier]
+            for receipt in current["solver_retry_requests"]:
+                if receipt["request_id"] == request_id:
+                    if receipt.get("diagnostic_selection") != selection:
+                        raise HarnessError("This retry request already belongs to another selection.")
+                    return self._public(current)
+            record = deepcopy(current)
+            _validate_model_selection(record, selection)
+            item = next((entry for entry in record["items"] if entry["id"] == payload["item_id"]), None)
+            if item is None:
+                raise HarnessError("Select a solver entry from this campaign.")
+            if (item["status"] not in {"complete", "partial", "failed"} or item["_solver_retry"] is not None
+                    or item["retry_phase"] is not None or self._solver_conflict(item, self.app.status().get("active_jobs", []))):
+                raise HarnessError("Wait for this entry's current work before retrying failed groups.")
+            run = self._run(item)
+            _check_solver_pipeline(record, run)
+            if (run["status"] == "running" or not item["exam_sha256"]
+                    or run.get("exam_sha256") != item["exam_sha256"]):
+                raise HarnessError("Diagnostic retries require a finished matching solver checkpoint.")
+            if "model_override" in selection:
+                validate_retry_model_override(run, selection["question_ids"][0], selection["model_override"])
+            from .solver_retry_policy import diagnostic_retry_candidates
+            candidates = {row["question_id"]: row for row in diagnostic_retry_candidates(run)}
+            selected = set(selection["question_ids"])
+            if not selected <= set(candidates) or any(item["solver_attempt_counts"].get(target, 0) < 1 for target in selected):
+                raise HarnessError("Select only groups with recorded failed solver attempts.")
+            questions = run["subquestion_plan"]["questions"]
+            roots = [question["id"] for question in questions if question["id"] in selected
+                     and not selected.intersection(question["depends_on"])]
+            closures = [set(candidates[root]["affected_question_ids"]) for root in roots]
+            if (not roots or any(not candidates[root]["eligible"] for root in roots)
+                    or set.union(*closures) != selected):
+                raise HarnessError("The diagnostic selection would repeat or depend on excluded work.")
+            if not item["assessment_id"] or record["reference_policy"] != "solution_pdf":
+                raise HarnessError("Diagnostic retries require the original saved official assessment.")
+            assessment = self.app.assessment_store.get(item["assessment_id"])
+            from .grading_pipeline import MAJORITY_PROMPT_VERSION
+            if (assessment["run_id"] != item["run_id"] or assessment["status"] == "running"
+                    or assessment.get("kind", "grading") != "grading"
+                    or assessment.get("prompt_version") != MAJORITY_PROMPT_VERSION
+                    or not isinstance(assessment.get("grading_context"), dict)
+                    or not isinstance(assessment["grading_context"].get("inventory"), list)
+                    or not assessment.get("cases")
+                    or any(not case.get("reference_images") or case.get("reference_solution") for case in assessment["cases"])
+                    or (record["grader_model"] and assessment["model"] != record["grader_model"])):
+                raise HarnessError("Wait for a valid finished assessment before retrying this solver.")
+            ceilings = {target: item["solver_attempt_counts"][target] + 1 for target in selected}
+            for target, ceiling in ceilings.items():
+                allowance = max(0, ceiling - MAX_QUESTION_ATTEMPTS)
+                if allowance:
+                    item["solver_retry_allowances"][target] = max(allowance, item["solver_retry_allowances"].get(target, 0))
+            item["_solver_retry"] = {"request_id": request_id, "remaining": roots,
+                                      "ceilings": ceilings, "assessment_id": item["assessment_id"],
+                                      "diagnostic_targets": selection["question_ids"]}
+            if "model_override" in selection:
+                item["_solver_retry"]["model_override"] = selection["model_override"]
+            item["_solver_recovery_targets"] = []
+            self._clear_retry(item)
+            if not self._queue_solver_retry(item, run):
+                raise HarnessError("The selected failed groups no longer have a safe diagnostic retry.")
+            item.update(error=None, finished_at=None)
+            record["solver_retry_requests"].append({"request_id": request_id, "created_at": _now(),
+                                                     "item_ids": [item["id"]], "diagnostic_selection": selection})
+            self._save(record)
+            self._records[identifier] = record
+            self._wake.set()
+            return self._public(record)
+
     def authorize_missing_solving(self, payload):
         """Authorize only selected, genuinely unattempted groups in one entry.
 
@@ -723,7 +1030,7 @@ class BatchManager:
             current = self._records[identifier]
             for receipt in current["solver_retry_requests"]:
                 if receipt["request_id"] == request_id:
-                    if receipt["item_ids"] != [payload["item_id"]]:
+                    if receipt["item_ids"] != [payload["item_id"]] or "diagnostic_selection" in receipt:
                         raise HarnessError("This retry request already belongs to another selection.")
                     return self._public(current)
             record = deepcopy(current)
@@ -846,6 +1153,8 @@ class BatchManager:
                         continue
                     if candidate.get("reasoning_effort") != record.get("reasoning_effort"):
                         continue
+                    if candidate.get("answer_selection") != record.get("answer_selection"):
+                        continue
                     if retry:
                         if (candidate.get("parent_id") != item["run_id"]
                                 or candidate.get("retried_part") != {"question_id": item["retry_question_id"]}):
@@ -881,6 +1190,7 @@ class BatchManager:
                 new_parts = set(parts) & scope
                 if retry:
                     parent = self._run(item)
+                    _check_retry_model_result(item, parent, run)
                     previous = {part["question_id"]: part for part in parent["markdown_results"]}
                     # A newly created child briefly contains copied parent results
                     # before its first execution checkpoint. Those are not new calls.
@@ -968,14 +1278,52 @@ class BatchManager:
             changed = False
             for value in payload["item_ids"]:
                 item = by_id[value]
+                initial_preparation = (
+                    item["run_id"] and item["assessment_id"] is None
+                    and item["retry_phase"] is None and item["retry_question_id"] is None
+                    and item["_solver_retry"] is None and not item["_retry_affected"]
+                    and not item["_known_assessments"] and not item["_grading_recovery_targets"]
+                    and not item["attempts"]["grading"] and not item["grading_attempt_counts"]
+                    and not item["grading_history"] and item["grading"] is None
+                    and item["score"] is None and item["human_score"] is None)
+                if (initial_preparation and item["_grading_preparation_recovered"]
+                        and item["status"] in {"queued_grading", "starting_grader", "grading"}):
+                    # A prior durable recovery receipt makes repeated requests
+                    # harmless, including while preparation is already active.
+                    continue
                 if item["_grading_recovery_targets"] and item["status"] != "interrupted":
                     continue  # Already accepted, including while a child is running.
                 if (item["status"] != "interrupted" or not item["run_id"]
                         or not item["_phase_started_at"] or item["retry_phase"] == "solver"):
                     raise HarnessError("Only interrupted grading entries can recover unfinished answers.")
-                if any(job.get("run_id") == item["run_id"] for job in active):
+                if any(item["run_id"] in {job.get("run_id"), job.get("source_run_id")} for job in active):
                     raise HarnessError("Stop the active grading job before recovering its unfinished answers.")
-                assessment = self._assessment(record, item, {})
+                history = None
+                if initial_preparation:
+                    run = self._run(item)
+                    _check_solver_pipeline(record, run)
+                    if (run["status"] not in {"ok", "failed", "truncated", "invalid_output"}
+                            or not run.get("answers")
+                            or (item["exam_sha256"] is not None and run.get("exam_sha256") != item["exam_sha256"])
+                            or item["grading_reference_policy"] != record["reference_policy"]):
+                        raise HarnessError("Initial grading recovery requires the unchanged finished solver run and reference policy.")
+                    saved = self.app.assessment_store.for_run(run)
+                    history_warnings = getattr(self.app.assessment_store, "history_warnings", [])
+                    if (not isinstance(saved, dict) or not isinstance(saved.get("assessments"), list)
+                            or not isinstance(saved.get("warnings", []), list) or saved.get("warnings")
+                            or not isinstance(history_warnings, list) or history_warnings):
+                        raise HarnessError("Assessment history could not be verified; initial grading preparation was not restarted.")
+                    history = saved["assessments"]
+                    if not history:
+                        # Solution/marking preparation precedes the first
+                        # assessment checkpoint. With no grade history at all,
+                        # requeue only that same saved run's initial preparation.
+                        item.update(status="queued_grading", job_id=None, error=None,
+                                    finished_at=None, retry_not_before=None,
+                                    _grading_preparation_recovered=True)
+                        changed = True
+                        continue
+                assessment = self._assessment(record, item, {}, history=history)
                 if assessment["status"] != "running":
                     raise HarnessError("The interrupted grading checkpoint is already finished.")
                 results = {result["question_id"]: result for result in assessment.get("results", [])}
@@ -1142,11 +1490,12 @@ class BatchManager:
             raise HarnessError("The saved run does not belong to this campaign operation.")
         return run
 
-    def _assessment(self, record, item, job):
+    def _assessment(self, record, item, job, *, history=None):
         if job.get("assessment_id") and job["assessment_id"] not in item["_known_assessments"]:
             assessment = self.app.assessment_store.get(job["assessment_id"])
         else:
-            history = self.app.assessment_store.for_run(self._run(item))["assessments"]
+            if history is None:
+                history = self.app.assessment_store.for_run(self._run(item))["assessments"]
             matches = [entry for entry in history if entry["id"] not in item["_known_assessments"]
                        and entry.get("kind", "grading") == "grading"
                        and entry["created_at"] >= item["_phase_started_at"]
@@ -1170,19 +1519,30 @@ class BatchManager:
     def _record_solver_attempt(self, item, run, *, new_part_ids=None, interrupted=False):
         parts = run.get("markdown_results", run.get("question_results", []))
         retry = item["retry_phase"] == "solver"
-        requested = [part for part in parts if part.get("api_calls", 0) > 0
+        selection = "answer_selection" in run
+        selection_requests = {}
+        if selection:
+            from .answer_selection import checkpoint_requests
+            selection_requests = {key: checkpoint_requests(value)
+                                  for key, value in run.get("answer_selection_results", {}).items()}
+        requested = [part for part in parts if (part.get("api_calls", 0) > 0
+                                               or (selection and selection_requests.get(part.get("question_id"))))
                      and (not retry or part["question_id"] in item["_retry_affected"])
                      and (new_part_ids is None or part["question_id"] in new_part_ids)]
-        python_counts = (_python_attempt_counts(run, requested, selected=retry or new_part_ids is not None)
-                         if run.get("solver_pipeline") == "qwen_python" else None)
-        new_requests = _new_solver_requests(requested)
-        previous_parts = {}
-        if retry and any(part.get("solver_reused") for part in requested):
+        previous_parts, parent = {}, None
+        if retry and (selection or any(part.get("solver_reused") for part in requested)):
             parent = self.app.exam_store.run(run["parent_id"])
             previous_parts = {part["question_id"]: part for part in parent.get("markdown_results", [])}
+        new_requests = (_selection_new_requests(run, requested, parent) if selection
+                        else _new_solver_requests(requested))
+        python_counts = ((_selection_python_counts(new_requests) if selection
+                          else _python_attempt_counts(run, requested, selected=retry or new_part_ids is not None))
+                         if run.get("solver_pipeline") in PYTHON_PIPELINES else None)
         for part in requested:
             identifier = part["question_id"]
             previous = previous_parts.get(identifier, {})
+            if selection and not _selection_new_requests(run, [part], parent):
+                continue
             if (part.get("solver_reused") and previous.get("solver_request")
                     and previous.get("formatting") is None):
                 # The solver result was already checkpointed/accounted for;
@@ -1202,7 +1562,7 @@ class BatchManager:
         item["solver"] = _solver_summary(run)
         item["solver"].update(usage=_usage(item["attempts"]["solver"]),
                                api_calls=sum(attempt["api_calls"] for attempt in item["attempts"]["solver"]))
-        if run.get("solver_pipeline") == "qwen_python":
+        if run.get("solver_pipeline") in PYTHON_PIPELINES:
             item["solver"]["python_counts"] = {
                 key: sum(attempt["python_counts"][key] for attempt in item["attempts"]["solver"])
                 for key in PYTHON_COUNTERS}
@@ -1212,13 +1572,42 @@ class BatchManager:
     def _queue_solver_retry(item, run):
         explicit = item.get("_solver_retry")
         if explicit is not None:
-            from .solver_retry_policy import retry_candidates, unattempted_retry_candidates
-            eligible = {row["question_id"]: row for row in retry_candidates(run) if row["eligible"]}
+            from .solver_retry_policy import diagnostic_retry_candidates, retry_candidates, unattempted_retry_candidates
+            diagnostic = "diagnostic_targets" in explicit
+            candidates = diagnostic_retry_candidates(run) if diagnostic else retry_candidates(run)
+            eligible = {row["question_id"]: row for row in candidates if row["eligible"]}
             # Existing non-504 requests cannot select absent groups. A separate
             # missing-group authorization freezes their zero-count ceiling at 1.
             statuses = {part["question_id"]: part["status"] for part in run.get("markdown_results", [])}
             questions = {question["id"]: question for question in (run.get("subquestion_plan") or {}).get("questions", [])}
-            for row in unattempted_retry_candidates(run):
+            if diagnostic and item.get("_solver_recovery_targets"):
+                from .markdown_subquestion_runs import retry_affected_ids
+                # A launched diagnostic root has already left `remaining`.
+                # Recover only its frozen, unresolved scope, including a call
+                # with no returned checkpoint; this grants no new allowance.
+                recovery = set(item["_solver_recovery_targets"]) & set(explicit["diagnostic_targets"])
+                parts = {part["question_id"]: part for part in run.get("markdown_results", [])}
+                for identifier in questions:
+                    if identifier not in recovery or statuses.get(identifier) == "ok":
+                        continue
+                    affected = retry_affected_ids(run, identifier)
+                    if (not affected <= recovery or any(statuses.get(target) == "ok" for target in affected)
+                            or any(dependency not in affected and statuses.get(dependency) != "ok"
+                                   for target in affected for dependency in questions[target]["depends_on"])):
+                        continue
+                    frozen = parts.get(identifier, {}).get("solver_request") or {}
+                    formatting_only = (run.get("answer_formatting_policy")
+                                       and parts.get(identifier, {}).get("formatting") is None
+                                       and frozen.get("status") == "ok" and frozen.get("finish_reason") == "stop"
+                                       and bool(frozen.get("raw_response", "").strip()))
+                    if any(target not in explicit["ceilings"] or item["solver_attempt_counts"].get(target, 0)
+                           >= explicit["ceilings"][target]
+                           for target in affected if not (formatting_only and target == identifier)):
+                        continue
+                    item.update(status="queued", job_id=None, retry_phase="solver", retry_question_id=identifier,
+                                _retry_affected=sorted(affected), retry_not_before=None)
+                    return True
+            for row in ([] if diagnostic else unattempted_retry_candidates(run)):
                 affected = row["affected_question_ids"]
                 if (all(explicit["ceilings"].get(target) == 1 and item["solver_attempt_counts"].get(target, 0) == 0
                         for target in affected)
@@ -1254,11 +1643,16 @@ class BatchManager:
             identifier = part.get("question_id")
             missing = identifier in recovery and part.get("status") == "pending"
             frozen = part.get("solver_request") or {}
+            selection_started = False
+            if "answer_selection" in run:
+                from .answer_selection import checkpoint_requests
+                checkpoint = run.get("answer_selection_results", {}).get(identifier)
+                selection_started = checkpoint is not None and bool(checkpoint_requests(checkpoint))
             formatting_only = (identifier in recovery and run.get("answer_formatting_policy")
                                and part.get("formatting") is None and frozen.get("status") == "ok"
                                and frozen.get("finish_reason") == "stop" and bool(frozen.get("raw_response", "").strip()))
             if (not identifier or (not missing and part.get("status") not in {"failed", "truncated", "invalid_output"})
-                    or part.get("blocked_by") or (not missing and part.get("api_calls", 0) == 0)
+                    or part.get("blocked_by") or (not missing and part.get("api_calls", 0) == 0 and not selection_started)
                     or (not formatting_only and item["solver_attempt_counts"].get(identifier, 0) >= MAX_QUESTION_ATTEMPTS)):
                 continue
             affected = {identifier}
@@ -1351,6 +1745,8 @@ class BatchManager:
             _check_solver_pipeline(record, run)
             if item["retry_phase"] == "solver" and run.get("parent_id") != parent_id:
                 raise HarnessError("The solver retry did not return a child of the expected run.")
+            if item["retry_phase"] == "solver":
+                _check_retry_model_result(item, self.app.exam_store.run(parent_id), run)
             item["exam_sha256"] = run.get("exam_sha256")
             self._record_solver_attempt(item, run)
             if run["status"] == "running":
@@ -1411,10 +1807,21 @@ class BatchManager:
             item["started_at"] = _now()
         self._save(record)  # The launch intent is durable before any live call.
         try:
+            saved_run = None
             if item["run_id"]:
-                _check_solver_pipeline(record, self._run(item))
+                saved_run = self._run(item)
+                _check_solver_pipeline(record, saved_run)
             if item["retry_phase"] == "solver":
-                result = self.app.retry_exam_run({"run_id": item["run_id"], "question_id": item["retry_question_id"]})
+                retry_payload = {"run_id": item["run_id"], "question_id": item["retry_question_id"]}
+                if item["_solver_retry"] is not None and "model_override" in item["_solver_retry"]:
+                    model = item["_solver_retry"]["model_override"]
+                    expected = {"solver_model": model, "formatter_model": model}
+                    # Recovery already inherits an adopted child's endpoints.
+                    # Its unreturned target may have no failed-result row yet;
+                    # retain that provenance without granting it another change.
+                    if saved_run.get("question_model_overrides", {}).get(item["retry_question_id"]) != expected:
+                        retry_payload["model_override"] = model
+                result = self.app.retry_exam_run(retry_payload)
             elif item["retry_phase"] == "grading":
                 result = self.app.retry_exam_assessment({"assessment_id": item["assessment_id"], "question_id": item["retry_question_id"]})
             elif grading and item["_solver_retry"] and item["_solver_retry"]["assessment_id"]:
@@ -1425,12 +1832,16 @@ class BatchManager:
                 if record["reference_policy"] == "solution_pdf":
                     assessment_payload["solution_pdf"] = True
                 solver_payload = {"exam_id": item["exam_id"], "model": item["model"]}
-                if record.get("solver_pipeline") == "qwen_python":
-                    solver_payload.update(solver_pipeline="qwen_python", python_settings=deepcopy(record["python_settings"]))
+                if record.get("solver_pipeline") in PYTHON_PIPELINES:
+                    solver_payload.update(solver_pipeline=record["solver_pipeline"], python_settings=deepcopy(record["python_settings"]))
+                if "answer_selection" in record:
+                    solver_payload["answer_selection"] = deepcopy(record["answer_selection"])
                 if record.get("reasoning_effort") is not None:
                     solver_payload["reasoning_effort"] = record["reasoning_effort"]
                 result = (self.app.start_exam_assessment(assessment_payload)
-                          if grading else self.app.start_exam_run(solver_payload))
+                          if grading else self.app.start_exam_run(solver_payload,
+                              **({"python_policy": _python_policy(record)}
+                                 if record.get("solver_pipeline") in PYTHON_PIPELINES else {})))
         except HarnessError:
             if (not self._capacity() or (item["retry_phase"] == "solver"
                     and self._solver_conflict(item, self.app.status().get("active_jobs", [])))):

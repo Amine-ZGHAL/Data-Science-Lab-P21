@@ -391,19 +391,148 @@ class GradingRecoveryTests(unittest.TestCase):
             self.manager.retry_unfinished_grading(self.payload)
         self.assertEqual(self.item()["grading_attempt_counts"], {})
 
-    def test_no_checkpoint_or_multiple_checkpoints_fail_without_state_changes(self):
+    def test_multiple_checkpoints_fail_without_state_changes(self):
         self.restart()
         original = self.item()
-        self.app.assessment_store.assessments.clear()
-        with self.assertRaises(HarnessError):
-            self.manager.retry_unfinished_grading(self.payload)
-        self.app.assessment_store.assessments[self.parent["id"]] = self.parent
         other = deepcopy(self.parent)
         other["id"] = "assessment_" + "f" * 32
         self.app.assessment_store.assessments[other["id"]] = other
         with self.assertRaises(HarnessError):
             self.manager.retry_unfinished_grading(self.payload)
         self.assertEqual(self.item(), original)
+
+    def preparation_interrupted(self):
+        self.app.assessment_store.assessments.clear()
+        record = self.manager._records[self.batch["id"]]
+        record.update(reference_policy="solution_pdf", grading_retry_policy="until_graded")
+        record["items"][0]["grading_reference_policy"] = "solution_pdf"
+        self.manager._save(record)
+        self.restart()
+
+    def test_initial_preparation_without_any_checkpoint_requeues_only_saved_run(self):
+        self.preparation_interrupted()
+        before, solver = deepcopy(self.item()), deepcopy(self.run)
+        history = self.app.assessment_store.for_run
+        with patch.object(self.app.assessment_store, "for_run", wraps=history) as lookup:
+            result = self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(lookup.call_count, 1)
+        item = result["items"][0]
+        self.assertEqual(item, {**before, "status": "queued_grading", "job_id": None,
+                                "error": None, "finished_at": None, "retry_not_before": None})
+        self.assertEqual(result["reference_policy"], "solution_pdf")
+        self.assertEqual(result["grading_retry_policy"], "until_graded")
+        self.assertNotIn(SECRET, json.dumps(result))
+        self.assertEqual(self.manager.retry_unfinished_grading(self.payload), result)
+        self.restart()  # The private recovery receipt survives a queued restart.
+        self.assertEqual(self.manager.retry_unfinished_grading(self.payload)["items"], result["items"])
+        self.manager.tick()
+        self.assertEqual(self.app.calls[-1], ("grader", {"run_id": self.run["id"],
+                          "model": "invented-grader", "solution_pdf": True}))
+        self.assertEqual(self.item()["status"], "grading")
+        calls, active = deepcopy(self.app.calls), deepcopy(self.item())
+        self.manager.retry_unfinished_grading(self.payload)
+        self.manager.tick()
+        self.assertEqual(self.app.calls, calls)
+        self.assertEqual(self.item(), active)
+        self.assertEqual(sum(kind == "solver" for kind, _ in self.app.calls), 1)
+        self.assertEqual(self.app.exam_store.run(self.run["id"]), solver)
+
+    def test_preparation_receipt_migrates_false_and_rejects_nonboolean(self):
+        legacy = deepcopy(self.manager._records[self.batch["id"]])
+        legacy["items"][0].pop("_grading_preparation_recovered")
+        self.manager._migrate(legacy)
+        self.assertIs(legacy["items"][0]["_grading_preparation_recovered"], False)
+        self.manager._validate(legacy, legacy["id"])
+        for value in (None, 1, "true", []):
+            changed = deepcopy(legacy)
+            changed["items"][0]["_grading_preparation_recovered"] = value
+            with self.subTest(value=value), self.assertRaises(HarnessError):
+                self.manager._validate(changed, changed["id"])
+
+    def test_initial_preparation_repeated_post_during_starting_is_a_noop(self):
+        self.preparation_interrupted()
+        self.manager.retry_unfinished_grading(self.payload)
+        stored = self.manager._records[self.batch["id"]]["items"][0]
+        stored["status"] = "starting_grader"
+        before = deepcopy(stored)
+        with patch.object(self.app.assessment_store, "for_run", side_effect=AssertionError("No duplicate lookup")):
+            self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(stored, before)
+        self.assertEqual(len(self.app.calls), 2)
+
+    def test_initial_preparation_rejects_warning_corrupt_or_unreadable_history(self):
+        self.preparation_interrupted()
+        before = deepcopy(self.item())
+        for response in ({"assessments": [], "warnings": ["unreadable"]},
+                         {"assessments": [], "warnings": "invalid"},
+                         {"assessments": None}, {}, None):
+            with self.subTest(response=response), patch.object(self.app.assessment_store, "for_run", return_value=response):
+                with self.assertRaises(HarnessError):
+                    self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item(), before)
+        self.app.assessment_store.history_warnings = ["unreadable"]
+        with self.assertRaises(HarnessError):
+            self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(self.item(), before)
+        self.app.assessment_store.history_warnings = []
+        with patch.object(self.app.assessment_store, "for_run", side_effect=HarnessError("Synthetic failure")):
+            with self.assertRaises(HarnessError):
+                self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(self.item(), before)
+
+    def test_initial_preparation_cannot_treat_filtered_assessments_as_absent(self):
+        self.preparation_interrupted()
+        before = deepcopy(self.item())
+        for update in ({"kind": "test"}, {"model": "different-grader"},
+                       {"created_at": "2000-01-01T00:00:00+00:00"}):
+            self.app.assessment_store.assessments = {self.parent["id"]: {**deepcopy(self.parent), **update}}
+            with self.subTest(update=update), self.assertRaises(HarnessError):
+                self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item(), before)
+
+    def test_initial_preparation_rejects_prior_grading_or_targeted_operation(self):
+        self.preparation_interrupted()
+        pristine = deepcopy(self.manager._records[self.batch["id"]])
+        for update in ({"assessment_id": self.parent["id"]}, {"retry_phase": "grading", "retry_question_id": "done"},
+                       {"_solver_retry": {"assessment_id": self.parent["id"]}},
+                       {"_known_assessments": [self.parent["id"]]},
+                       {"grading_attempt_counts": {"done": 1}}, {"attempts": {"solver": [], "grading": [{}]}},
+                       {"grading_history": [{}]}, {"grading": {"status": "complete"}},
+                       {"score": {"status": "complete"}}, {"human_score": {"finalized": True}}):
+            self.manager._records[self.batch["id"]] = deepcopy(pristine)
+            self.manager._records[self.batch["id"]]["items"][0].update(update)
+            before = deepcopy(self.item())
+            with self.subTest(update=update), self.assertRaises(HarnessError):
+                self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item(), before)
+
+    def test_initial_preparation_rejects_unfinished_empty_changed_or_active_run(self):
+        self.preparation_interrupted()
+        before, source = deepcopy(self.item()), deepcopy(self.run)
+        for update in ({"status": "running"}, {"answers": []}, {"exam_sha256": "b" * 64},
+                       {"model": "different-model"}, {"solver_pipeline": "qwen_python"}):
+            self.app.exam_store.runs[source["id"]] = {**deepcopy(source), **update}
+            with self.subTest(update=update), self.assertRaises(HarnessError):
+                self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item(), before)
+        self.app.exam_store.runs[source["id"]] = source
+        for field in ("run_id", "source_run_id"):
+            self.app.jobs["other"] = {"status": "running", field: source["id"]}
+            with self.subTest(field=field), self.assertRaises(HarnessError):
+                self.manager.retry_unfinished_grading(self.payload)
+            self.assertEqual(self.item(), before)
+        self.app.jobs.clear()
+        self.manager._records[self.batch["id"]]["items"][0]["grading_reference_policy"] = "available_materials"
+        with self.assertRaises(HarnessError):
+            self.manager.retry_unfinished_grading(self.payload)
+
+    def test_existing_initial_checkpoint_recovery_scans_history_once(self):
+        self.restart()
+        history = self.app.assessment_store.for_run
+        with patch.object(self.app.assessment_store, "for_run", wraps=history) as lookup:
+            result = self.manager.retry_unfinished_grading(self.payload)
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(result["items"][0]["assessment_id"], self.parent["id"])
 
     def test_checkpointed_failure_is_not_an_unfinished_target(self):
         self.parent["results"].extend([self.result("missing_a", "failed"), self.result("missing_b")])
