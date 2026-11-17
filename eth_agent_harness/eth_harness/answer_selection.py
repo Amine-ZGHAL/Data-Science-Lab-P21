@@ -7,11 +7,14 @@ the ID of the candidate to retain.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from copy import deepcopy
 import json
 import re
 
 from .question_solver import REQUEST_FIELDS, _request, validate_request_record
+from .question_controls import request_group_scope
 from .storage import HarnessError, digest, finite_number, strict_json
 
 
@@ -266,9 +269,10 @@ def select_answer(config, question_content, solve_candidate, judge_client, *, so
     """Run only unresolved candidates, then choose one unchanged saved response.
 
     Candidate callbacks receive IDs 1..3, never any peer's answer. A checkpoint
-    callback must durably save its copy before returning; failures propagate so
-    no later paid request can run ahead of persistence. Calls are sequential
-    within a group and retain the caller's existing shared admission gate.
+    callback must durably save its copy before returning. Unresolved candidates
+    run concurrently, retaining the caller's shared admission gate and question
+    controls. This coordinator alone updates checkpoints, saving each completion
+    before the judge can run. Candidate IDs never depend on completion order.
     """
     config = validate_selection_config(config)
     if (not isinstance(solver_model, str) or not solver_model.strip() or solver_model != solver_model.strip()
@@ -291,12 +295,37 @@ def select_answer(config, question_content, solve_candidate, judge_client, *, so
             on_checkpoint(deepcopy(state))
 
     save()
-    for slot in state["candidates"]:
-        if slot["attempts"] and _successful(slot["attempts"][-1]):
-            continue
-        request = _normalise_candidate(solve_candidate(slot["id"]))
-        slot["attempts"].append(request)
-        save()
+    unresolved = [slot for slot in state["candidates"]
+                  if not slot["attempts"] or not _successful(slot["attempts"][-1])]
+    if unresolved:
+        with request_group_scope() as group:
+            executor = ThreadPoolExecutor(max_workers=CANDIDATE_COUNT,
+                                          thread_name_prefix="solver-candidate")
+            worker_error = None
+            try:
+                pending = {executor.submit(copy_context().run, solve_candidate, slot["id"]): slot
+                           for slot in unresolved}
+                for future in as_completed(pending):
+                    try:
+                        request = _normalise_candidate(future.result())
+                    except Exception as exc:
+                        # A broken adapter is not an invented failed model request.
+                        # Preserve other completed answers before propagating it.
+                        if worker_error is None:
+                            worker_error = exc
+                        continue
+                    pending[future]["attempts"].append(request)
+                    save()
+                if worker_error is not None:
+                    raise worker_error
+            except BaseException:
+                # A persistence/coordination error makes further requests unsafe.
+                # Abort only this group's unfinished calls, including paused ones,
+                # before joining; never auto-resume them or lose the original error.
+                group.abort()
+                raise
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
     if not all(_successful(slot["attempts"][-1]) for slot in state["candidates"]):
         return outcome_request(state), state
     request = _request(judge_client, _judge_messages(question_content, state["candidates"]), None)

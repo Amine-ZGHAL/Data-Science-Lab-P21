@@ -1,5 +1,7 @@
 import copy
+from contextvars import ContextVar
 import json
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -10,6 +12,7 @@ from eth_harness.answer_selection import (
     validate_checkpoint, validate_checkpoint_ancestry,
 )
 from eth_harness.client import ClientError
+from eth_harness.question_controls import controlled_call, register_cancel, check_cancelled
 from eth_harness.storage import HarnessError
 
 
@@ -60,7 +63,7 @@ class SelectionTests(unittest.TestCase):
         judge = Judge()
         result, checkpoint = self.run_selection(judge)
         self.assertEqual(result, self.requests[1])
-        self.assertEqual(self.solver_calls, [1, 2, 3])
+        self.assertCountEqual(self.solver_calls, [1, 2, 3])
         self.assertEqual(checkpoint["selected_candidate"], 2)
         self.assertEqual(judge.calls[0][1], None)
         self.assertEqual(judge.calls[0][0][0], {"role": "system", "content": JUDGE_SYSTEM})
@@ -146,21 +149,161 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(judge.calls, [])
         self.assertEqual(new_checkpoint_requests(repeated, checkpoint), [])
 
-    def test_checkpoint_callback_runs_before_next_paid_request(self):
+    def test_initial_checkpoint_failure_prevents_all_requests(self):
+        judge = Judge([])
+        def fail_save(_):
+            raise RuntimeError("Synthetic initial persistence interruption")
+        with self.assertRaises(RuntimeError):
+            self.run_selection(judge, on_checkpoint=fail_save)
+        self.assertEqual(self.solver_calls, [])
+        self.assertEqual(judge.calls, [])
+
+    def test_checkpoint_failure_aborts_only_unfinished_group_calls_before_join(self):
+        started = threading.Barrier(3)
+        completed = []
         snapshots = []
+        judge = Judge([])
+        def solve(index):
+            def operation():
+                cancelled = threading.Event()
+                with register_cancel(cancelled.set):
+                    started.wait(timeout=3)
+                    if index != 1:
+                        self.assertTrue(cancelled.wait(3))
+                        check_cancelled()
+                        self.fail("An aborted peer request must not continue")
+                    return request("Synthetic candidate one")
+            try:
+                return controlled_call(operation)
+            finally:
+                completed.append(index)
+        def save(checkpoint):
+            snapshots.append(copy.deepcopy(checkpoint))
+            if checkpoint["candidates"][0]["attempts"]:
+                raise RuntimeError("Synthetic failed durable write")
+        with self.assertRaisesRegex(RuntimeError, "Synthetic failed durable write"):
+            select_answer(CONFIG, QUESTION, solve, judge, solver_model=MODEL, on_checkpoint=save)
+        self.assertCountEqual(completed, [1, 2, 3])
+        self.assertEqual(judge.calls, [])
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual([len(slot["attempts"]) for slot in snapshots[-1]["candidates"]], [1, 0, 0])
+
+    def test_checkpoint_failure_preserves_saved_candidate_and_never_judges(self):
+        snapshots = []
+        started = threading.Barrier(3)
+        release_peers = threading.Event()
+        judge = Judge([])
+        def solve(index):
+            started.wait(timeout=3)
+            if index != 1:
+                self.assertTrue(release_peers.wait(3))
+            return request(f"Synthetic candidate {index}")
         def save(checkpoint):
             snapshots.append(copy.deepcopy(checkpoint))
             if len(checkpoint["candidates"][0]["attempts"]) == 1:
+                # The already-running peers can finish, but no further state
+                # may be saved after persistence reports an error.
+                release_peers.set()
                 raise RuntimeError("Synthetic persistence interruption")
         with self.assertRaises(RuntimeError):
-            self.run_selection(on_checkpoint=save)
-        self.assertEqual(self.solver_calls, [1])
+            self.run_selection(judge, solve, on_checkpoint=save)
+        self.assertCountEqual(self.solver_calls, [1, 2, 3])
+        self.assertEqual(judge.calls, [])
         self.assertEqual(selection_summary(snapshots[-1])["successful_candidates"], 1)
         calls = []
         result, checkpoint = select_answer(CONFIG, QUESTION, lambda index: (calls.append(index), request(str(index)))[1],
                                           Judge(), solver_model=MODEL, checkpoint=snapshots[-1])
-        self.assertEqual(calls, [2, 3])
+        self.assertCountEqual(calls, [2, 3])
         self.assertEqual(checkpoint["candidates"][0], snapshots[-1]["candidates"][0])
+
+    def test_three_candidates_overlap_and_inherit_context_before_judging(self):
+        started = threading.Barrier(3)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        completed = []
+        saved = []
+        marker = ContextVar("synthetic-candidate-context", default=None)
+        marker.set("shared-question-context")
+        coordinator = threading.get_ident()
+        def solve(index):
+            nonlocal active, peak
+            self.assertEqual(marker.get(), "shared-question-context")
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            started.wait(timeout=3)
+            with lock:
+                completed.append(index)
+                active -= 1
+            return request(f"Synthetic candidate {index}")
+        def save(checkpoint):
+            self.assertEqual(threading.get_ident(), coordinator)
+            saved.append(copy.deepcopy(checkpoint))
+        class BarrierJudge(Judge):
+            def complete(inner, messages, max_tokens=None):
+                self.assertCountEqual(completed, [1, 2, 3])
+                self.assertEqual(active, 0)
+                self.assertEqual(selection_summary(saved[-1])["successful_candidates"], 3)
+                self.assertEqual(threading.get_ident(), coordinator)
+                return super().complete(messages, max_tokens)
+        result, checkpoint = select_answer(CONFIG, QUESTION, solve, BarrierJudge(),
+                                          solver_model=MODEL, on_checkpoint=save)
+        self.assertEqual(peak, 3)
+        self.assertEqual(result["raw_response"], "Synthetic candidate 2")
+        self.assertEqual(selection_summary(checkpoint)["candidate_attempts"], 3)
+        self.assertEqual([selection_summary(item)["successful_candidates"] for item in saved], [0, 1, 2, 3, 3])
+
+    def test_fast_candidates_checkpoint_before_slow_first_slot_and_keep_ids(self):
+        started = threading.Barrier(3)
+        releases = {1: threading.Event(), 2: threading.Event()}
+        saved_ids = []
+        snapshots = []
+        def solve(index):
+            started.wait(timeout=3)
+            if index in releases:
+                self.assertTrue(releases[index].wait(3))
+            return request(f"Synthetic candidate {index}")
+        def save(checkpoint):
+            validate_checkpoint(CONFIG, checkpoint, QUESTION, solver_model=MODEL)
+            snapshots.append(copy.deepcopy(checkpoint))
+            ids = [slot["id"] for slot in checkpoint["candidates"] if slot["attempts"]]
+            if ids and not checkpoint["judge_attempts"]:
+                saved_ids.append(ids)
+                if ids == [3]:
+                    releases[2].set()
+                if ids == [2, 3]:
+                    releases[1].set()
+        judge = Judge()
+        result, checkpoint = select_answer(CONFIG, QUESTION, solve, judge, solver_model=MODEL, on_checkpoint=save)
+        self.assertEqual(saved_ids, [[3], [2, 3], [1, 2, 3]])
+        self.assertEqual(result["raw_response"], "Synthetic candidate 2")
+        self.assertEqual([slot["id"] for slot in checkpoint["candidates"]], [1, 2, 3])
+        payload = json.loads(judge.calls[0][0][1]["content"][-1]["text"])
+        self.assertEqual(payload["candidates"], [{"id": index, "answer": f"Synthetic candidate {index}"}
+                                                 for index in (1, 2, 3)])
+
+    def test_unexpected_worker_error_keeps_peer_completions_without_judging(self):
+        started = threading.Barrier(3)
+        snapshots = []
+        judge = Judge([])
+        def solve(index):
+            started.wait(timeout=3)
+            if index == 2:
+                raise RuntimeError("Synthetic broken adapter")
+            return request(f"Synthetic candidate {index}")
+        with self.assertRaisesRegex(RuntimeError, "Synthetic broken adapter"):
+            select_answer(CONFIG, QUESTION, solve, judge, solver_model=MODEL,
+                          on_checkpoint=lambda state: snapshots.append(copy.deepcopy(state)))
+        self.assertEqual(judge.calls, [])
+        checkpoint = snapshots[-1]
+        self.assertEqual([len(slot["attempts"]) for slot in checkpoint["candidates"]], [1, 0, 1])
+        called = []
+        _, resumed = select_answer(CONFIG, QUESTION, lambda index: (called.append(index), request("Recovered"))[1],
+                                   Judge(), solver_model=MODEL, checkpoint=checkpoint)
+        self.assertEqual(called, [2])
+        validate_checkpoint_ancestry(checkpoint, resumed)
+        self.assertEqual(len(new_checkpoint_requests(resumed, checkpoint)), 2)
 
     def test_changed_question_or_judge_is_rejected_before_calls(self):
         _, checkpoint = self.run_selection(Judge(["invalid"]))

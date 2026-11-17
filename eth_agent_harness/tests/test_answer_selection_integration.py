@@ -1,5 +1,6 @@
 """Synthetic numbered-group integration for exact candidate selection."""
 from copy import deepcopy
+from contextlib import contextmanager
 import json
 import threading
 import unittest
@@ -37,11 +38,14 @@ class Solver:
     temperature = 0.7
     def __init__(self, fail_first=False):
         self.calls, self.fail_first = [], fail_first
+        self.lock = threading.Lock()
     def complete(self, messages, max_tokens=None):
-        self.calls.append(deepcopy(messages))
-        payload = data(messages)
-        if self.fail_first:
+        with self.lock:
+            self.calls.append(deepcopy(messages))
+            fail = self.fail_first
             self.fail_first = False
+        payload = data(messages)
+        if fail:
             raise ClientError('Synthetic unavailable')
         text = '\n'.join('FINAL_' + payload['question_id'] + '_' + label for label in payload['answer_labels'])
         return Completion(text, 8, 5, 'stop')
@@ -51,13 +55,13 @@ class SelectionIntegrationTests(unittest.TestCase):
     setUp = legacy.MarkdownSubquestionRunTests.setUp
     record = legacy.MarkdownSubquestionRunTests.record
 
-    def solve(self, *, solver=None, judge=None, formatter=None, python=False, concurrency=1):
+    def solve(self, *, solver=None, judge=None, formatter=None, python=False, concurrency=1, python_tool=None):
         markdown, whole, targets = numbered_exam(1)
         record = self.record(markdown)
         record.update(model=QWEN_SOLVER_MODEL, answer_selection=deepcopy(CONFIG), answer_selection_results={})
         transport = solver or (PythonSolver() if python else Solver())
         transport.temperature = 0.7
-        tool, events = Tool(), []
+        tool, events = python_tool or Tool(), []
         if python:
             record.update(solver_pipeline='qwen_python', python_settings=dict(DEFAULT_SETTINGS),
                           python_policy=PYTHON_SOLVER_POLICY, python_counts={k:0 for k in ('model_calls','http_attempts','python_calls','python_failures')})
@@ -106,13 +110,130 @@ class SelectionIntegrationTests(unittest.TestCase):
         parent, *_ = self.solve(solver=Solver(fail_first=True))
         qid = parent['subquestion_plan']['questions'][0]['id']
         previous = deepcopy(parent['answer_selection_results'][qid])
+        failed = next(slot['id'] for slot in previous['candidates'] if slot['attempts'][-1]['status'] != 'ok')
         solver = Solver()
         child = self.store.run(self.store.retry_run(parent['id'], solver, question_id=qid,
                               formatter_client=Formatter(), judge_client=Judge()))
         kept = child['answer_selection_results'][qid]
-        self.assertEqual([len(x['attempts']) for x in kept['candidates']], [2,1,1])
-        self.assertEqual(kept['candidates'][1:], previous['candidates'][1:])
+        self.assertEqual([len(x['attempts']) for x in kept['candidates']],
+                         [2 if slot['id'] == failed else 1 for slot in kept['candidates']])
+        for before, after in zip(previous['candidates'], kept['candidates']):
+            if before['id'] != failed:
+                self.assertEqual(before, after)
         self.assertEqual(len([x for x in solver.calls if data(x)['question_id'] == qid]), 1)
+
+    def test_parallel_python_candidates_keep_separate_live_sessions_and_counters(self):
+        class SessionTool:
+            def __init__(self):
+                self.sessions, self.codes = [], []
+                self.lock, self.first_group = threading.Lock(), threading.Barrier(3)
+                self.active = self.maximum = 0
+
+            def execute(self, code):
+                raise AssertionError('Each candidate must use its own persistent session')
+
+            @contextmanager
+            def session(self):
+                with self.lock:
+                    state = {'id': len(self.sessions) + 1, 'closed': False, 'codes': []}
+                    self.sessions.append(state)
+                    self.active += 1
+                    self.maximum = max(self.maximum, self.active)
+                owner = self
+                class Session:
+                    def execute(self, code):
+                        self_state = state
+                        with owner.lock:
+                            self_state['codes'].append(code)
+                            owner.codes.append((self_state['id'], code))
+                        if self_state['id'] <= 3:
+                            owner.first_group.wait(timeout=3)
+                        return {'status': 'ok', 'stdout': 'PYTHON_OUTPUT_ONLY: 7\n', 'stderr': '',
+                                'elapsed_seconds': .001, 'truncated': False}
+                try:
+                    yield Session()
+                finally:
+                    with self.lock:
+                        state['closed'] = True
+                        self.active -= 1
+
+        tool = SessionTool()
+        run, _, _, _, _, events = self.solve(python=True, python_tool=tool)
+        self.assertEqual(run['status'], 'ok')
+        self.assertEqual(tool.maximum, 3)
+        self.assertEqual(len(tool.sessions), 12)
+        self.assertTrue(all(state['closed'] and len(state['codes']) == 1 for state in tool.sessions))
+        finished = {event['question_id']: event for event in events if event['stage'] == 'finished'}
+        self.assertEqual(len(finished), 12)
+        self.assertTrue(all(event['model_calls'] == 2 and event['http_attempts'] == 2
+                            and event['python_calls'] == 1 for event in finished.values()))
+        self.assertEqual(run['python_counts'], {'model_calls': 24, 'http_attempts': 24,
+                                                'python_calls': 12, 'python_failures': 0})
+
+    def test_faster_candidates_checkpoint_before_slow_candidate_and_before_judge(self):
+        from eth_harness import markdown_subquestion_runs as runner
+        original_request, original_write = runner._solve_request, self.store._write
+        entered = {index: threading.Event() for index in (1, 2, 3)}
+        release = {index: threading.Event() for index in (1, 2, 3)}
+        saved = {index: threading.Event() for index in (1, 2, 3)}
+        snapshots, errors, finished = [], [], []
+        writer_threads = set()
+        judge, formatter = Judge(), Formatter()
+
+        def solve(client, record, question, context, *, observer_id=None):
+            if question['id'] == 'md_1_q_1':
+                index = int(observer_id.rsplit(':', 1)[1])
+                entered[index].set()
+                if not release[index].wait(5):
+                    raise AssertionError('Synthetic candidate was not released')
+            return original_request(client, record, question, context, observer_id=observer_id)
+
+        def write(record):
+            original_write(record)
+            writer_threads.add(threading.get_ident())
+            state = record.get('answer_selection_results', {}).get('md_1_q_1')
+            if state is not None:
+                snapshots.append(deepcopy(state))
+                for slot in state['candidates']:
+                    if slot['attempts']:
+                        saved[slot['id']].set()
+
+        def work():
+            try:
+                with patch.object(runner, '_solve_request', side_effect=solve), \
+                        patch.object(self.store, '_write', side_effect=write):
+                    finished.append(self.solve(judge=judge, formatter=formatter, concurrency=1)[0])
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        try:
+            for event in entered.values():
+                self.assertTrue(event.wait(3), 'All three candidates must overlap before any is released')
+            release[3].set()
+            self.assertTrue(saved[3].wait(3))
+            self.assertFalse(saved[1].is_set())
+            self.assertFalse(saved[2].is_set())
+            self.assertEqual(judge.calls, [])
+            self.assertEqual(formatter.calls, [])
+            release[2].set()
+            self.assertTrue(saved[2].wait(3))
+            self.assertFalse(saved[1].is_set())
+            self.assertEqual(judge.calls, [])
+            self.assertEqual(formatter.calls, [])
+        finally:
+            for event in release.values():
+                event.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(finished[0]['status'], 'ok')
+        self.assertEqual(len(writer_threads), 1, 'Only the run coordinator may persist checkpoints')
+        states = [[len(slot['attempts']) for slot in state['candidates']] for state in snapshots]
+        self.assertIn([0, 0, 1], states)
+        self.assertIn([0, 1, 1], states)
+        self.assertIn([1, 1, 1], states)
 
     def test_formatter_retry_does_not_repeat_judge_or_candidates(self):
         parent, *_ = self.solve(formatter=Formatter(failures={'md_1_q_1'}))

@@ -58,10 +58,13 @@ grading instead of silently changing pipelines.
 
 Choose **Three solvers + judge** under **Answer strategy** for a new Markdown
 run. This works with Standard solving and either Python mode. Each numbered
-subquestion group receives three independent attempts from the selected solver
-model, using the same question, diagrams and declared prerequisite answers.
+subquestion group launches three independent candidates concurrently on the
+selected solver model, using the same question, diagrams and declared prerequisite answers.
 Nested lettered parts stay together. Candidate sampling temperature is 0.7;
 each Python candidate has its own session and its own saved call limits.
+The shared request gate still spaces request starts by at least 6.5 seconds;
+concurrent candidates can overlap without sending a burst. Independent question
+groups retain their existing concurrency setting.
 
 The same solver model then acts as a selection judge, at temperature 0. It sees
 the question and the three candidate solutions, never official solutions,
@@ -72,11 +75,15 @@ groups. The harness validates that selection and copies the chosen solver text
 unchanged; it does not accept a rewritten answer from the judge. The usual
 verbatim formatter and separate grader run afterward.
 
-Completed candidates are saved before later requests. A retry reuses successful
-candidates; a failed judge can be retried without repeating them. All three
-candidates must be available before selection, and a formatting retry reuses
-the selected answer. Candidate and selection calls are reported separately and
-share the existing request pacing. Existing runs retain their original strategy.
+Each completed candidate is saved as it finishes, even if an earlier-numbered
+candidate is still running. Candidate IDs and the judge's input order remain
+stable. The judge waits until all three successful candidates are saved. A retry
+reuses successful candidates and launches only unresolved slots; a failed judge
+can be retried without repeating them. A formatting retry reuses the selected
+answer. Candidate and selection calls are reported separately and share the
+existing request pacing. Existing runs retain their original strategy and saved
+work. A running server keeps its loaded implementation until an idle restart;
+changing the code does not restart or change an active batch.
 
 ### Stop or restart one active question
 

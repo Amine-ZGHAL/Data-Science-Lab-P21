@@ -5,6 +5,7 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from eth_harness.answer_selection import validate_selection_config
 from eth_harness.client import Completion
@@ -172,21 +173,62 @@ class QuestionControlsSolverTests(unittest.TestCase):
         self.assertEqual(saved["api_calls"], 10)  # Two preparation, four solver and four formatter calls.
 
     def test_cancelled_candidate_restarts_only_that_call_and_keeps_checkpoint(self):
-        solver = Solver(block_at=2)
-        record, registry, thread, errors, _, judge = self.start(solver, selection=True)
-        self.assertTrue(solver.block.entered.wait(3))
-        prior = deepcopy(self.store.run(record["id"])["answer_selection_results"][TARGET]["candidates"][0])
-        self.assertEqual(len(prior["attempts"]), 1)
-        self.act(registry, "stop")
-        self.target(registry, state="stopped")
-        self.assertEqual(solver.physical[TARGET], 2)
-        self.assertTrue(solver.independent_finished.wait(3))
-        self.act(registry, "restart")
-        saved = self.finish(record, thread, errors)
-        checkpoint = saved["answer_selection_results"][TARGET]
-        self.assertEqual(checkpoint["candidates"][0], prior)
+        class ParallelSolver(Solver):
+            def __init__(self):
+                super().__init__()
+                self.blocks = [BlockingCall() for _ in range(3)]
+
+            def complete(self, messages, max_tokens=None):
+                payload = data(messages)
+                qid = payload['question_id']
+                with self.lock:
+                    self.physical[qid] += 1
+                    physical = self.physical[qid]
+                if qid == TARGET and physical <= 3:
+                    self.blocks[physical - 1].wait()
+                with self.lock:
+                    self.successes[qid] += 1
+                if qid == 'md_1_q_3':
+                    self.independent_finished.set()
+                text = '\n'.join(f'CANDIDATE_{physical}_{qid}_{label}' for label in payload['answer_labels'])
+                return Completion(text, 8, 5, 'stop')
+
+        solver = ParallelSolver()
+        first_saved = threading.Event()
+        original_write = self.store._write
+        retained = []
+
+        def write(record):
+            original_write(record)
+            checkpoint = record.get('answer_selection_results', {}).get(TARGET)
+            if checkpoint and not first_saved.is_set():
+                ready = [slot for slot in checkpoint['candidates'] if slot['attempts']]
+                if ready:
+                    retained.append(deepcopy(ready[0]))
+                    first_saved.set()
+
+        with patch.object(self.store, '_write', side_effect=write):
+            record, registry, thread, errors, _, judge = self.start(solver, selection=True)
+            self.addCleanup(lambda: [block.release.set() for block in solver.blocks])
+            for block in solver.blocks:
+                self.assertTrue(block.entered.wait(3), 'The three candidate requests must overlap')
+            solver.blocks[0].release.set()
+            self.assertTrue(first_saved.wait(3), 'The first completed candidate must be saved while its peers run')
+            prior = retained[0]
+            self.assertEqual(len(prior['attempts']), 1)
+            self.act(registry, 'stop')
+            stopped = self.target(registry, state='stopped')
+            self.assertEqual(stopped['interrupted_calls'], 2)
+            self.assertTrue(all(block.cancelled.is_set() for block in solver.blocks[1:]))
+            self.assertFalse(solver.blocks[0].cancelled.is_set())
+            self.assertEqual(solver.physical[TARGET], 3)
+            self.assertTrue(solver.independent_finished.wait(3))
+            self.act(registry, 'restart')
+            saved = self.finish(record, thread, errors)
+        checkpoint = saved['answer_selection_results'][TARGET]
+        self.assertEqual(checkpoint['candidates'][prior['id'] - 1], prior)
         self.assertEqual([len(slot["attempts"]) for slot in checkpoint["candidates"]], [1, 1, 1])
-        self.assertEqual(solver.physical[TARGET], 4)
+        self.assertEqual(solver.physical[TARGET], 5)
         self.assertEqual(solver.successes[TARGET], 3)
         self.assertEqual(len(judge.calls), 4)
         self.assertEqual(saved["api_calls"], 22)

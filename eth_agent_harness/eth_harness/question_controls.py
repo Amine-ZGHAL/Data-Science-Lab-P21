@@ -9,7 +9,7 @@ next pause boundary; it is never replayed by this module.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import secrets
 import threading
@@ -19,11 +19,59 @@ from .storage import HarnessError
 _JOB = ContextVar("question_control_job", default=None)
 _QUESTION = ContextVar("question_control_question", default=None)
 _ATTEMPT = ContextVar("question_control_attempt", default=None)
+_GROUP = ContextVar("question_control_request_group", default=None)
 _PHASES = frozenset({"solving", "formatting", "judging", "grading", "python"})
 
 
 class _CancelledRequest(BaseException):
     """Internal signal, caught before solver/grader error classification."""
+
+
+class _RequestGroup:
+    """Owned terminal cancellation, independent of a user's resumable Stop."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._aborted = False
+        self._callbacks = {}
+
+    def check(self):
+        with self._lock:
+            if self._aborted:
+                raise HarnessError("This request group was interrupted before it could finish.")
+
+    @contextmanager
+    def register(self, callback):
+        registration = object()
+        with self._lock:
+            aborted = self._aborted
+            if not aborted:
+                # Concurrent queue waiters can share the same bound wake method.
+                # Each registration must outlive only its own resource scope.
+                self._callbacks[registration] = callback
+        if aborted:
+            _invoke(callback)
+            self.check()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._callbacks.pop(registration, None)
+
+    def abort(self):
+        with self._lock:
+            if self._aborted:
+                return
+            self._aborted = True
+            callbacks = tuple(self._callbacks.values())
+        for callback in callbacks:
+            _invoke(callback)
+
+
+def _check_group():
+    group = _GROUP.get()
+    if group is not None:
+        group.check()
 
 
 class _Attempt:
@@ -57,9 +105,18 @@ class _Question:
 
     def _wait(self):
         self._open()
-        while self.paused or self._old_attempts():
-            self.condition.wait()
-            self._open()
+        group = _GROUP.get()
+        # Register before checking/waiting: a group abort cannot be lost between
+        # the flag check and Condition.wait, even while the user has paused us.
+        def wake():
+            with self.condition:
+                self.condition.notify_all()
+        with group.register(wake) if group is not None else nullcontext():
+            _check_group()
+            while self.paused or self._old_attempts():
+                self.condition.wait()
+                self._open()
+                _check_group()
 
     def boundary(self):
         with self.condition:
@@ -73,6 +130,7 @@ class _Question:
             return attempt
 
     def check(self, attempt):
+        _check_group()
         with self.condition:
             if self.closed or attempt.epoch != self.epoch:
                 raise _CancelledRequest()
@@ -204,12 +262,36 @@ def job_scope(registry, job_id):
     job_token = _JOB.set((registry, job_id))
     question_token = _QUESTION.set(None)
     attempt_token = _ATTEMPT.set(None)
+    group_token = _GROUP.set(None)
     try:
         yield
     finally:
+        _GROUP.reset(group_token)
         _ATTEMPT.reset(attempt_token)
         _QUESTION.reset(question_token)
         _JOB.reset(job_token)
+
+
+@contextmanager
+def request_group_scope():
+    """Own concurrent requests; abort only this group on coordination failure.
+
+    Copy this context into member workers. ``abort()`` is permanent, wakes parent
+    question pauses and request-gate waits, and closes registered transports.
+    It never resumes a stopped question or adds a UI control/timeout. The owner
+    must still join its workers before leaving this scope.
+    """
+    parent = _GROUP.get()
+    group = _RequestGroup()
+    with parent.register(group.abort) if parent is not None else nullcontext():
+        token = _GROUP.set(group)
+        try:
+            yield group
+        except BaseException:
+            group.abort()
+            raise
+        finally:
+            _GROUP.reset(token)
 
 
 @contextmanager
@@ -235,6 +317,7 @@ def question_scope(question_id, phase):
 
 def wait_if_paused():
     """Pause at a safe local boundary, preserving already completed work."""
+    _check_group()
     attempt = _ATTEMPT.get()
     if attempt is not None:
         attempt.question.check(attempt)
@@ -245,6 +328,7 @@ def wait_if_paused():
 
 
 def check_cancelled():
+    _check_group()
     attempt = _ATTEMPT.get()
     if attempt is not None:
         attempt.question.check(attempt)
@@ -257,6 +341,14 @@ def has_controlled_attempt():
 @contextmanager
 def register_cancel(callback):
     """Register a nonblocking resource abort for this physical request only."""
+    group = _GROUP.get()
+    with group.register(callback) if group is not None else nullcontext():
+        with _register_question_cancel(callback):
+            yield
+
+
+@contextmanager
+def _register_question_cancel(callback):
     attempt = _ATTEMPT.get()
     if attempt is None:
         yield
@@ -283,9 +375,16 @@ def controlled_call(operation):
     unwound before the epoch barrier admits replacements, including sibling
     grading votes. Ordinary failures retain the existing error/retry policy.
     """
+    _check_group()
     question = _QUESTION.get()
     if question is None or _ATTEMPT.get() is not None:
-        return operation()
+        try:
+            result = operation()
+        except BaseException:
+            _check_group()
+            raise
+        _check_group()
+        return result
     while True:
         attempt = question.begin()
         token = _ATTEMPT.set(attempt)
@@ -296,6 +395,7 @@ def controlled_call(operation):
             except BaseException:
                 question.check(attempt)
                 raise
+            _check_group()
             ended = True
             question.end(attempt, accept=True)
             return result
