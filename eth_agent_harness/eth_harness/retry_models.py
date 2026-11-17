@@ -86,6 +86,7 @@ def validate_override_ancestry(parent, child):
     new = child.get("question_model_overrides", {})
     target = (child.get("retried_part") or {}).get("question_id")
     frozen = ("model", "formatter_model", "solver_pipeline", "python_policy", "python_settings",
+              "solver_input_policy",
               "execution_mode", "answer_formatting_policy", "reasoning_effort", "exam_id", "exam_sha256",
               "exam_markdown", "markdown_split", "subquestion_plan", "markdown_question_images")
     if (child.get("parent_id") != parent.get("id") or not isinstance(target, str)

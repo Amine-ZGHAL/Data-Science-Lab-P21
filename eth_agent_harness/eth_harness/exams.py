@@ -21,6 +21,7 @@ import uuid
 
 from .storage import HarnessError, finite_number, strict_json
 from .python_exam import is_python_pipeline
+from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 from .client import ClientError, EmptyAnswerError
 from .structured_exams import render_questions, validate_documents, validate_questions
 from .question_solver import (PREPARATION_FIELDS, QUESTION_RESULT_FIELDS, prepare_questions,
@@ -329,6 +330,10 @@ def _validate_record(record, run_id: str) -> None:
                 "raw_response", "answers", "usage", "latency_seconds", "grading", "grade_history"}
     if not isinstance(record, dict) or not required <= set(record) or record["id"] != run_id:
         raise HarnessError("Invalid saved run fields.")
+    if "solver_input_policy" in record:
+        validate_solver_input_policy(record["solver_input_policy"])
+        if record.get("execution_mode") != "markdown_subquestions":
+            raise HarnessError("A saved solver input policy requires Markdown subquestion execution.")
     if any(key in record for key in ("solver_pipeline", "python_settings", "python_policy", "python_counts", "question_model_overrides")):
         from .python_exam import validate_python_configuration
         validate_python_configuration(record, allow_unprepared=True)
@@ -439,6 +444,8 @@ def _run_summary(record: dict) -> dict:
             "execution_mode": record.get("execution_mode", "whole_exam"),
             "source_mode": record.get("source_mode", "extracted"),
             "solver_concurrency": record.get("solver_concurrency", 1),
+            **({"solver_input_policy": record["solver_input_policy"]}
+               if "solver_input_policy" in record else {}),
             "question_count": (len((record.get("markdown_split") or {}).get("questions", []))
                                if record.get("execution_mode") == "markdown_questions" else
                                len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", []))) or None,
@@ -708,17 +715,25 @@ class ExamStore:
         try:
             record = strict_json(_read_text(path, MAX_RUN_BYTES))
             _validate_record(record, run_id)
-            if record.get("answer_selection") is not None and "parent_id" in record:
+            if record.get("execution_mode") == "markdown_subquestions" and "parent_id" in record:
                 from .markdown_subquestion_runs import validate_selection_ancestry
                 current, seen = record, {record["id"]}
                 while current.get("parent_id") is not None:
                     parent_id = current["parent_id"]
                     if parent_id in seen or len(seen) >= 1000:
-                        raise HarnessError("Invalid answer-selection ancestry.")
+                        raise HarnessError("Invalid Markdown solver ancestry.")
                     seen.add(parent_id)
-                    parent = strict_json(_read_text(self._record_path(parent_id), MAX_RUN_BYTES))
+                    parent_path = self._record_path(parent_id)
+                    if record.get("answer_selection") is None and not parent_path.exists():
+                        # Non-selection retries stand alone after parent
+                        # deletion. Compare frozen policies when available.
+                        break
+                    parent = strict_json(_read_text(parent_path, MAX_RUN_BYTES))
                     _validate_record(parent, parent_id)
-                    validate_selection_ancestry(parent, current)
+                    if parent.get("solver_input_policy") != current.get("solver_input_policy"):
+                        raise HarnessError("A retry cannot change its saved solver input policy.")
+                    if record.get("answer_selection") is not None:
+                        validate_selection_ancestry(parent, current)
                     current = parent
             if "question_model_overrides" in record:
                 from .retry_models import validate_override_ancestry
@@ -922,7 +937,9 @@ class ExamStore:
                  preparation_client=None, preparation_factory=None,
                  formatter_client=None, formatter_factory=None,
                  solver_pipeline: str = "baseline", python_settings=None, python_policy=None,
-                 answer_selection=None, judge_client=None, judge_factory=None) -> str:
+                 answer_selection=None, judge_client=None, judge_factory=None,
+                 solver_input_policy=COMPACT_SOLVER_INPUT_POLICY) -> str:
+        validate_solver_input_policy(solver_input_policy)
         if (type(per_question) is not bool or type(markdown_groups) is not bool
                 or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
                 or (markdown_groups and not per_question)
@@ -941,6 +958,8 @@ class ExamStore:
             python_policy = PYTHON_SOLVER_POLICY if python_policy is None else python_policy
             if not isinstance(python_policy, str) or python_policy not in PYTHON_SOLVER_POLICIES:
                 raise HarnessError("Invalid frozen Python execution policy.")
+            if solver_input_policy is not None and python_policy != PYTHON_SOLVER_POLICY:
+                raise HarnessError("Compact Python inputs require the current Python execution policy.")
             if (not markdown_numbered_groups or
                     (formatter_client is None and formatter_factory is None)):
                 raise HarnessError("Python solving requires the existing numbered Markdown and formatter pipeline.")
@@ -986,6 +1005,8 @@ class ExamStore:
             record["structured_bundle"] = exam["structured_bundle"]
         if markdown_groups and record.get("structured_questions") is None:
             if markdown_subquestions:
+                if solver_input_policy is not None:
+                    record["solver_input_policy"] = solver_input_policy
                 from .markdown_subquestion_runs import run_subquestions
                 return run_subquestions(self, record, client, preparation_client,
                                         numbered_groups=markdown_numbered_groups,

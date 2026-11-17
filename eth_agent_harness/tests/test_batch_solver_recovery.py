@@ -54,6 +54,8 @@ class SolverRecoveryTests(unittest.TestCase):
                 {"id": key, "depends_on": dependencies.get(key, []), "answer_labels": [""], "markdown": SECRET}
                 for key in "ABCD"]},
         }
+        if parent is None and "solver_input_policy" in self.manager._records[self.batch["id"]]:
+            run["solver_input_policy"] = self.manager._records[self.batch["id"]]["solver_input_policy"]
         run.update(id="run_" + format(identifier, "032x"), created_at=datetime.now(timezone.utc).isoformat(),
                    status=status, markdown_results=[self.part(key, value) for key, value in statuses.items()],
                    answers=[{"id": key, "answer": SECRET} for key, value in statuses.items() if value == "ok"],
@@ -275,14 +277,18 @@ class SolverRecoveryTests(unittest.TestCase):
                         {"execution_mode": "whole_exam"}):
             with self.subTest(changes=changes):
                 self.app.exam_store.runs[checkpoint["id"]] = {**deepcopy(original), **changes}
+                if changes.get("execution_mode") == "whole_exam":
+                    self.app.exam_store.runs[checkpoint["id"]].pop("solver_input_policy", None)
                 with self.assertRaisesRegex(HarnessError, "saved Markdown subquestion plan"):
                     self.manager.retry_unfinished_solving(self.payload)
         self.assertEqual(self.item()["solver_attempt_counts"], {})
 
     def test_migration_loads_legacy_records_without_recovery_metadata(self):
-        self.checkpoint()
+        checkpoint = self.checkpoint()
         path = self.manager.area / (self.batch["id"] + ".json")
         saved = json.loads(path.read_text())
+        saved.pop("solver_input_policy")
+        checkpoint.pop("solver_input_policy")
         for item in saved["items"]:
             item.pop("_solver_recovery_targets")
             item.pop("_solver_recovery_receipts")

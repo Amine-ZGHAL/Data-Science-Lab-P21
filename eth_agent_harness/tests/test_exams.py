@@ -17,6 +17,8 @@ from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
 from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM
 from eth_harness.markdown_subquestion_runs import (MARKDOWN_SUBQUESTION_SOLVER_SYSTEM,
     MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM)
+from eth_harness.solver_inputs import (COMPACT_SUBQUESTION_SOLVER_SYSTEM,
+    COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM)
 from eth_harness.storage import HarnessError
 
 
@@ -145,7 +147,8 @@ class FakeClient:
                                                        if starts[0][1] > parent["start_line"] else []),
                                     "depends_on": [], "answer_labels": children or [""]})
             return Completion(json.dumps({"questions": targets, "warnings": []}), 123, 45, "stop")
-        if system in (MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM):
+        if system in (MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                      COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM):
             content = messages[1]["content"]
             question = json.loads(content[0]["text"] if isinstance(content, list) else content)
             try:
@@ -153,7 +156,7 @@ class FakeClient:
             except (ValueError, KeyError, TypeError):
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
-            if system == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM:
+            if system in (MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM):
                 labels = [(question["subproblem"] + "".join("(" + part + ")" for part in label.split("/"))
                            if question["subproblem"] and label else question["subproblem"] or label)
                           for label in question["answer_labels"]]
@@ -206,7 +209,8 @@ class FakeClient:
             return Completion(json.dumps({"questions": targets, "warnings": []}), 123, 45, "stop")
         if system.startswith("Structure an exam transcription; do not solve or grade it."):
             return Completion(json.dumps(self.questions), 123, 45, "stop")
-        if system.startswith("Solve only the supplied question or subproblem.") or system == MARKDOWN_SUBQUESTION_SOLVER_SYSTEM:
+        if system.startswith("Solve only the supplied question or subproblem.") or system in (
+                MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, COMPACT_SUBQUESTION_SOLVER_SYSTEM):
             question = json.loads(messages[1]["content"])
             try:
                 answers = json.loads(self.content)["answers"]

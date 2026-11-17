@@ -16,6 +16,7 @@ from eth_harness.python_solver import (PYTHON_SOLVER_POLICY, PERSISTENT_PYTHON_S
 from eth_harness.request_limiter import RateLimitedClient
 from eth_harness.solver_mode_comparison import comparison_status, run_comparison
 from eth_harness.storage import HarnessError
+from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
 
 
 SECRET = "INVENTED-PRIVATE-CONTENT"
@@ -148,6 +149,20 @@ class ComparisonTests(unittest.TestCase):
         self.assertNotEqual(PYTHON_SOLVER_POLICY, PERSISTENT_PYTHON_SOLVER_POLICY)
         self.assertEqual(result["settings"]["python_policy"], PERSISTENT_PYTHON_SOLVER_POLICY)
         self.assertFalse(result["settings"]["stream"])
+        self.assertEqual(result, comparison_status(self.root, self.request_id))
+
+    def test_compact_comparison_preserves_frozen_policy_and_full_question(self):
+        self.record.update(python_policy=PYTHON_SOLVER_POLICY,
+                           solver_input_policy=COMPACT_SOLVER_INPUT_POLICY)
+        before = deepcopy(self.record)
+        result = self.run_pair()
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, result["settings"]["solver_input_policy"])
+        standard, python = [call[0] for call in self.sent]
+        self.assertEqual(standard[0], python[0])
+        self.assertEqual(COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM, standard[0]["content"])
+        self.assertEqual(SECRET, json.loads(standard[1]["content"])["subquestion_markdown"])
+        self.assertEqual(python[1]["content"][:-1], [{"type": "text", "text": standard[1]["content"]}])
+        self.assertEqual(before, self.record)
         self.assertEqual(result, comparison_status(self.root, self.request_id))
 
     def test_typed_transport_failure_is_retained_for_both_modes_without_provider_text(self):

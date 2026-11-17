@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from eth_harness.exam_batches import BatchManager, _new_solver_requests, _solver_summary, _usage
+from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY
 from eth_harness.storage import HarnessError
 
 
@@ -127,8 +128,11 @@ class App:
         self.jobs[identifier] = {"status": "running", "kind": kind, **deepcopy(payload)}
         return {"job_id": identifier}
 
-    def start_exam_run(self, payload, *, python_policy=None):
-        return self._start("solver", {**payload, **({"python_policy": python_policy} if python_policy is not None else {})})
+    def start_exam_run(self, payload, *, python_policy=None,
+                       solver_input_policy=COMPACT_SOLVER_INPUT_POLICY):
+        return self._start("solver", {**payload,
+            **({"python_policy": python_policy} if python_policy is not None else {}),
+            **({"solver_input_policy": solver_input_policy} if solver_input_policy is not None else {})})
 
     def start_exam_assessment(self, payload):
         return self._start("grader", payload)
@@ -141,7 +145,7 @@ class App:
         parent = self.assessment_store.get(payload["assessment_id"])
         return self._start("grader_retry", {**payload, "run_id": parent["run_id"], "model": parent["model"]})
 
-    def finish_solver(self, identifier, *, status="ok", answers=True):
+    def finish_solver(self, identifier, *, status="ok", answers=True, execution_mode=None):
         job = self.jobs[identifier]
         run_id = "run_" + format(int(identifier), "032x")
         run = {"id": run_id, "exam_id": job["exam_id"], "model": job["model"],
@@ -152,11 +156,17 @@ class App:
                "markdown_results": [{"status": "ok" if answers else "failed", "raw_response": SECRET}],
                "usage": {"input_tokens": 10, "output_tokens": 20}, "api_calls": 1, "latency_seconds": 2,
                "grading": {"finalized": False, "summary": {"points": 0, "max_points": 2, "percent": None}}}
+        if execution_mode is not None:
+            run["execution_mode"] = execution_mode
+            if execution_mode == "markdown_subquestions" and "solver_input_policy" in job:
+                run["solver_input_policy"] = job["solver_input_policy"]
         if job["kind"] == "solver_retry":
             parent = self.exam_store.run(job["run_id"])
             run.update(parent_id=parent["id"], execution_mode=parent.get("execution_mode"),
                        subquestion_plan=deepcopy(parent.get("subquestion_plan")),
                        latency_seconds=parent["latency_seconds"] + 2)
+            if "solver_input_policy" in parent:
+                run["solver_input_policy"] = parent["solver_input_policy"]
         self.exam_store.runs[run_id] = run
         job.update(status="done", run_id=run_id)
         return run
@@ -227,7 +237,8 @@ class BatchTests(unittest.TestCase):
         current = self.manager.get(batch["id"])
         self.assertEqual("queued_grading", current["items"][0]["status"])
         self.assertEqual("solving", current["items"][1]["status"])
-        self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "m2"}), self.app.calls[-1])
+        self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "m2",
+                                     "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY}), self.app.calls[-1])
 
     def test_continuous_grading_never_removes_solver_attempt_limit(self):
         batch = self.create(grading_retry_policy="until_graded")
@@ -247,7 +258,8 @@ class BatchTests(unittest.TestCase):
         self.assertEqual("solution_pdf", batch["items"][0]["grading_reference_policy"])
         self.assertEqual([], batch["items"][0]["grading_history"])
         self.manager.tick()
-        self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "invented-model"}), self.app.calls[-1])
+        self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "invented-model",
+                                     "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY}), self.app.calls[-1])
         self.app.finish_solver("1")
         self.manager.tick()
         self.assertEqual(("grader", {"run_id": "run_" + "0" * 31 + "1",
@@ -295,9 +307,12 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(["solver"], [kind for kind, _ in self.app.calls])
 
     @staticmethod
-    def solver_parts(run, statuses, *, dependencies=None):
+    def solver_parts(run, statuses, *, dependencies=None,
+                     solver_input_policy=COMPACT_SOLVER_INPUT_POLICY):
         dependencies = dependencies or {}
         run["execution_mode"] = "markdown_subquestions"
+        if solver_input_policy is not None:
+            run["solver_input_policy"] = solver_input_policy
         run["subquestion_plan"] = {"questions": [{"id": key, "depends_on": dependencies.get(key, [])}
                                                  for key in statuses]}
         run["markdown_results"] = []
@@ -458,9 +473,9 @@ class BatchTests(unittest.TestCase):
     def test_capacity_race_requeues_safely(self):
         batch = self.create()
         original = self.app.start_exam_run
-        def fill_then_start(payload):
+        def fill_then_start(payload, **options):
             self.app.external = 4
-            return original(payload)
+            return original(payload, **options)
         self.app.start_exam_run = fill_then_start
         self.manager.tick()
         self.assertEqual("queued", self.manager.get(batch["id"])["items"][0]["status"])
@@ -516,11 +531,11 @@ class BatchTests(unittest.TestCase):
     def test_durable_launch_intent_precedes_live_work(self):
         batch = self.create()
         original = self.app.start_exam_run
-        def inspect_intent(payload):
+        def inspect_intent(payload, **options):
             saved = json.loads((self.manager.area / (batch["id"] + ".json")).read_text())
             self.assertEqual("starting_solver", saved["items"][0]["status"])
             self.assertIsNone(saved["items"][0]["job_id"])
-            return original(payload)
+            return original(payload, **options)
         self.app.start_exam_run = inspect_intent
         self.manager.tick()
         self.assertEqual("solving", self.manager.get(batch["id"])["items"][0]["status"])
@@ -623,7 +638,8 @@ class BatchTests(unittest.TestCase):
         batch = self.create()
         self.manager.tick()
         run = self.app.finish_solver("1", status="failed", answers=False)
-        run.update(execution_mode="markdown_subquestions", subquestion_plan=None, markdown_results=[])
+        run.update(execution_mode="markdown_subquestions", subquestion_plan=None, markdown_results=[],
+                   solver_input_policy=COMPACT_SOLVER_INPUT_POLICY)
         self.manager.tick()
         self.assertEqual(1, len(self.app.calls))
         self.assertEqual("failed", self.manager.get(batch["id"])["items"][0]["status"])
@@ -799,6 +815,8 @@ class BatchTests(unittest.TestCase):
         path = self.manager.area / (batch["id"] + ".json")
         legacy = json.loads(path.read_text())
         fields = ("execution_mode", "answer_formatting_policy", "formatter_model", "subquestion_policy")
+        legacy.pop("solver_input_policy")
+        legacy["items"][0]["solver"].pop("solver_input_policy", None)
         for key in fields:
             legacy["items"][0]["solver"].pop(key)
         path.write_text(json.dumps(legacy))

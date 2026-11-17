@@ -12,6 +12,7 @@ from eth_harness.python_solver import (PYTHON_SOLVER_POLICY, LEGACY_PYTHON_SOLVE
 from eth_harness.solver_mode_comparison import (comparison_status, python_probe_status,
                                                run_comparison, run_python_probe)
 from eth_harness.storage import HarnessError
+from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
 import test_solver_mode_comparison as paired
 
 
@@ -63,6 +64,22 @@ class PythonProbeTests(unittest.TestCase):
             with self.subTest(part_status=part_status), self.assertRaises(HarnessError):
                 self.run_probe(DEEPSEEK_PROBE_MODEL)
         self.assertEqual([], self.factories)
+
+    def test_deepseek_probe_uses_saved_compact_python_inputs(self):
+        self.deepseek_failed_source()
+        self.record["solver_input_policy"] = COMPACT_SOLVER_INPUT_POLICY
+        self.responses[0] = [Completion("<python>print(7)</python>", 1, 2, "stop"),
+                             Completion("Worked answer: 7", 1, 2, "stop")]
+        original = deepcopy(self.record)
+        result = self.run_probe(DEEPSEEK_PROBE_MODEL)
+        self.assertEqual("ok", result["modes"]["python"]["status"])
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, result["settings"]["solver_input_policy"])
+        self.assertEqual(COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM, self.sent[0][0][0]["content"])
+        feedback = self.sent[1][0][-1]["content"]
+        self.assertIn(paired.SECRET, feedback)
+        self.assertNotIn("elapsed_seconds", feedback)
+        self.assertEqual(original, self.record)
+        self.assertEqual(result, python_probe_status(self.root, self.request_id))
 
     def test_python_source_mismatched_model_or_settings_rejected_before_dispatch(self):
         self.deepseek_failed_source()

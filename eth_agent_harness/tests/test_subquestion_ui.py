@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from eth_harness.client import Completion, ClientError
 from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
+from eth_harness.solver_inputs import COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
 from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
 from eth_harness.structured_exams import prepare_grading
 from eth_harness.ui_server import UIApp
@@ -94,7 +95,7 @@ class SubquestionUIWorkflowTests(fixtures.UITestCase):
         structurer.model = "invented-dependency-planner"
         identifier = self.app.exam_store.run_exam(
             self.exam_id, solver, per_question=True, markdown_groups=True,
-            markdown_subquestions=True, preparation_client=structurer)
+            markdown_subquestions=True, preparation_client=structurer, solver_input_policy=None)
         return self.app.exam_run_detail(identifier), solver, structurer
 
     def test_legacy_subquestion_run_retains_related_context_and_weighted_grading(self):
@@ -176,7 +177,8 @@ class NumberedClient(RecordingExamClient):
                     ("1.1", ["a", "b"], 4, 6, []),
                     ("1.2", ["c", "d"], 7, 9, ["1.1"]),
                     ("1.3", [""], 10, 11, []))], "warnings": []}), 20, 10, "stop")
-        if (self.fail_first and messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
+        if (self.fail_first and messages[0]["content"] in
+                (MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM)
                 and data(messages)["subproblem"] == "1.1"):
             self.calls.append((deepcopy(messages), max_tokens))
             raise ClientError("Invented HTTP 502 from the solver")
@@ -210,17 +212,22 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         requests = {data(messages)["subproblem"]: data(messages) for messages, _ in solver.calls}
         self.assertEqual(set(requests), {"1.1", "1.2", "1.3"})
         self.assertTrue(all("expected_answers" not in request for request in requests.values()))
-        self.assertTrue(all(messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
+        self.assertTrue(all(messages[0]["content"] == COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
                             for messages, _ in solver.calls))
         self.assertIn("(a) Calculate", requests["1.1"]["subquestion_markdown"])
         self.assertIn("(b) Calculate", requests["1.1"]["subquestion_markdown"])
         self.assertNotIn("### 1.2", requests["1.1"]["subquestion_markdown"])
         self.assertEqual(requests["1.1"]["answer_labels"], ["a", "b"])
-        self.assertEqual(requests["1.1"]["previous_answers"], [])
-        self.assertEqual(requests["1.3"]["previous_answers"], [])
+        self.assertNotIn("previous_answers", requests["1.1"])
+        self.assertNotIn("previous_answers", requests["1.3"])
         previous = requests["1.2"]["previous_answers"]
         self.assertEqual(len(previous), 1)
-        self.assertEqual(previous[0]["answers"], run["markdown_results"][0]["answers"])
+        self.assertEqual([(answer["subproblem"], answer["answer"], answer.get("selected_option"))
+                          for answer in previous[0]["answers"]],
+                         [(answer["subproblem"], answer["answer"], answer["selected_option"])
+                          for answer in run["markdown_results"][0]["answers"]])
+        self.assertEqual(run["markdown_results"][1]["dependency_context"][0]["answers"],
+                         run["markdown_results"][0]["answers"])
         self.assertEqual([answer["subproblem"] for answer in previous[0]["answers"]], ["1.1(a)", "1.1(b)"])
         self.assertIn("Given x = 2", requests["1.2"]["context"])
         self.assertEqual(len(run["answers"]), 5)
@@ -256,7 +263,12 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         child = self.app.exam_run_detail(job["run_id"])
         self.assertEqual([data(messages)["subproblem"] for messages, _ in retry.calls], ["1.1", "1.2"])
         self.assertEqual(data(retry.calls[0][0])["answer_labels"], ["a", "b"])
-        self.assertEqual(data(retry.calls[1][0])["previous_answers"][0]["answers"], child["markdown_results"][0]["answers"])
+        self.assertEqual([(answer["subproblem"], answer["answer"], answer.get("selected_option"))
+                          for answer in data(retry.calls[1][0])["previous_answers"][0]["answers"]],
+                         [(answer["subproblem"], answer["answer"], answer["selected_option"])
+                          for answer in child["markdown_results"][0]["answers"]])
+        self.assertEqual(child["markdown_results"][1]["dependency_context"][0]["answers"],
+                         child["markdown_results"][0]["answers"])
         self.assertEqual(child["markdown_results"][2], parent["markdown_results"][2])
         self.assertEqual((child["status"], len(child["answers"])), ("ok", 5))
         self.assertEqual(child["subquestion_plan"], parent["subquestion_plan"])

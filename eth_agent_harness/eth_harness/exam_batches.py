@@ -23,6 +23,7 @@ from .python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICIES,
 from .retry_models import (BASE_QWEN_MODEL, QWEN_FP8_MODEL, validate_override_ancestry,
                            validate_question_model_overrides, validate_retry_model_override)
 from .storage import HarnessError, strict_json
+from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 
 
 BATCH_ID = re.compile(r"batch_[0-9a-f]{32}\Z")
@@ -49,6 +50,7 @@ GRADING_RETRY_POLICIES = {"bounded", "until_graded"}
 CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
 REASONING_CONFIG_FIELDS = {"reasoning_effort"}
 SELECTION_CONFIG_FIELDS = {"answer_selection"}
+INPUT_CONFIG_FIELDS = {"solver_input_policy"}
 SELECTION_SUMMARY_FIELDS = {"answer_selection", "answer_selection_counts"}
 SELECTION_COUNT_FIELDS = {"groups", "selected_groups", "successful_candidates", "candidate_attempts",
                           "judge_calls", "solver_api_calls", "judge_api_calls"}
@@ -163,7 +165,9 @@ def _python_settings(payload):
 def _validate_python_campaign(payload):
     settings = _python_settings(payload)
     if settings is not None:
-        _python_policy(payload)
+        policy = _python_policy(payload)
+        if payload.get("solver_input_policy") is not None and policy != PYTHON_SOLVER_POLICY:
+            raise HarnessError("Compact Python inputs require the current Python execution policy.")
     elif "python_policy" in payload:
         raise HarnessError("Python execution policy requires a Python solver pipeline.")
     if settings is not None and (payload.get("models") != [python_solver_model(payload["solver_pipeline"])]
@@ -258,6 +262,9 @@ def _solver_summary(run):
         _validate_python_summary(summary, _python_settings(run), pipeline=run["solver_pipeline"])
     if run.get("reasoning_effort") is not None:
         summary["reasoning_effort"] = run["reasoning_effort"]
+    if "solver_input_policy" in run:
+        validate_solver_input_policy(run["solver_input_policy"])
+        summary["solver_input_policy"] = run["solver_input_policy"]
     if "answer_selection" in run:
         from .answer_selection import run_selection_summary
         summary.update(answer_selection=_answer_selection(run),
@@ -311,7 +318,18 @@ def _python_attempt_counts(run, parts, *, selected=False):
     return counts
 
 
+def _check_solver_input_policy(record, run):
+    """Keep queued legacy work and saved retries on their original inputs."""
+    policy = record.get("solver_input_policy")
+    validate_solver_input_policy(policy)
+    validate_solver_input_policy(run.get("solver_input_policy"))
+    expected = policy if run.get("execution_mode") == "markdown_subquestions" else None
+    if run.get("solver_input_policy") != expected:
+        raise HarnessError("The saved solver input policy does not match this campaign.")
+
+
 def _check_solver_pipeline(record, run):
+    _check_solver_input_policy(record, run)
     if _answer_selection(run) != _answer_selection(record):
         raise HarnessError("The saved answer-selection policy does not match this campaign.")
     settings = _python_settings(record)
@@ -505,7 +523,7 @@ class BatchManager:
     @staticmethod
     def _validate(record, identifier):
         if (not isinstance(record, dict) or not RECORD_FIELDS <= set(record)
-                or set(record) - RECORD_FIELDS - REASONING_CONFIG_FIELDS - SELECTION_CONFIG_FIELDS not in
+                or set(record) - RECORD_FIELDS - REASONING_CONFIG_FIELDS - SELECTION_CONFIG_FIELDS - INPUT_CONFIG_FIELDS not in
                     (set(), PYTHON_CONFIG_FIELDS, PYTHON_CONFIG_FIELDS | {"python_policy"})
                 or record.get("id") != identifier
                 or record.get("schema_version") != 1 or not _text(record.get("name"))
@@ -515,6 +533,7 @@ class BatchManager:
                 or record.get("grading_retry_policy") not in GRADING_RETRY_POLICIES):
             raise HarnessError("Invalid campaign record.")
         python_settings = _validate_python_campaign(record)
+        validate_solver_input_policy(record.get("solver_input_policy"))
         reasoning_effort = _reasoning_effort(record)
         answer_selection_config = _answer_selection(record)
         if answer_selection_config is not None and record["answer_selection"] != answer_selection_config:
@@ -685,6 +704,8 @@ class BatchManager:
                     fields |= REASONING_CONFIG_FIELDS
                 if key == "solver" and isinstance(item[key], dict) and "question_model_overrides" in item[key]:
                     fields |= QUESTION_MODEL_FIELDS
+                if key == "solver" and isinstance(item[key], dict) and "solver_input_policy" in item[key]:
+                    fields |= INPUT_CONFIG_FIELDS
                 if item[key] is not None and (not isinstance(item[key], dict) or set(item[key]) != fields):
                     raise HarnessError("Campaign reports may contain aggregate metadata only.")
             if item["solver"] is not None and any(
@@ -697,6 +718,7 @@ class BatchManager:
                 _validate_python_summary(item["solver"], python_settings, policy=_python_policy(record),
                                          pipeline=record["solver_pipeline"])
             if item["solver"] is not None:
+                _check_solver_input_policy(record, item["solver"])
                 _validate_selection_summary(item["solver"], answer_selection_config)
                 _validate_summary_model_overrides(record, item, item["solver"])
         if pairs != {(exam, model) for exam in exam_ids for model in record["models"]}:
@@ -770,6 +792,7 @@ class BatchManager:
                   "name": payload["name"].strip(), "created_at": created, "updated_at": created,
                   "status": "running", "models": list(payload["models"]), "grader_model": payload["grader_model"],
                   "reference_policy": reference_policy,
+                  "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY,
                   "grading_retry_policy": payload.get("grading_retry_policy", "until_graded"), "solver_retry_requests": [],
                   "exams": [{"exam_id": identifier, "label": catalog[identifier].get("title") or identifier}
                             for identifier in payload["exam_ids"]], "items": [], "summary": {}}
@@ -1154,6 +1177,10 @@ class BatchManager:
                     if candidate.get("reasoning_effort") != record.get("reasoning_effort"):
                         continue
                     if candidate.get("answer_selection") != record.get("answer_selection"):
+                        continue
+                    try:
+                        _check_solver_input_policy(record, candidate)
+                    except HarnessError:
                         continue
                     if retry:
                         if (candidate.get("parent_id") != item["run_id"]
@@ -1840,6 +1867,7 @@ class BatchManager:
                     solver_payload["reasoning_effort"] = record["reasoning_effort"]
                 result = (self.app.start_exam_assessment(assessment_payload)
                           if grading else self.app.start_exam_run(solver_payload,
+                              solver_input_policy=record.get("solver_input_policy"),
                               **({"python_policy": _python_policy(record)}
                                  if record.get("solver_pipeline") in PYTHON_PIPELINES else {})))
         except HarnessError:

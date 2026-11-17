@@ -132,7 +132,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
         self.assertEqual(question["question_id"], "md_1_q_1")
         self.assertEqual(question["subquestion_markdown"], "## Problem 1\nWhat is two plus two?")
         self.assertEqual(question["answer_labels"], [""])
-        self.assertEqual(question["previous_answers"], [])
+        self.assertNotIn("previous_answers", question)
         self.assertEqual(question["shared_context"], "# Invented arithmetic exam\n")
         self.assertTrue(all(payload["stream"] is False for payload in payloads))
         self.assertIsNone(run["budget"])

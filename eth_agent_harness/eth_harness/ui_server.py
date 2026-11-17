@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from .answer_formatter import DEFAULT_FORMATTER_MODEL, POLICY as ANSWER_FORMATTING_POLICY
 from .python_exam import PIPELINES as PYTHON_PIPELINES, expected_model
 from .python_solver import PYTHON_SOLVER_POLICY
+from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 from .retry_models import BASE_QWEN_MODEL, QWEN_FP8_MODEL, effective_question_models, validate_override_ancestry
 from .client import ClientError, Completion
 from .question_controls import QuestionControls, job_scope
@@ -595,7 +596,7 @@ class UIApp:
         frozen = ("exam_id", "exam_sha256", "exam_filename", "exam_markdown", "model", "reasoning_effort",
                   "source_mode", "execution_mode", "markdown_split", "subquestion_plan", "markdown_question_images",
                   "solver_questions", "question_images", "answer_formatting_policy", "formatter_model",
-                  "solver_pipeline", "python_settings", "python_policy", "answer_selection")
+                  "solver_pipeline", "python_settings", "python_policy", "answer_selection", "solver_input_policy")
         current, seen = run, set()
         while current["id"] != source["id"]:
             if (current["id"] in seen or len(seen) >= 10000 or not current.get("parent_id")
@@ -736,9 +737,11 @@ class UIApp:
                            run_id=parent["id"], model=solver_model, source_run_id=parent["id"],
                            retry_part=part, source_running=parent["status"] == "running")
 
-    def start_exam_run(self, payload, *, python_policy=None):
+    def start_exam_run(self, payload, *, python_policy=None,
+                       solver_input_policy=COMPACT_SOLVER_INPUT_POLICY):
         if self.demo_only:
             raise HarnessError("Live runs are disabled in the synthetic demo. Use Run demo.")
+        validate_solver_input_policy(solver_input_policy)
         required = {"exam_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
                 or set(payload) - required - {"reasoning_effort", "budget", "solver_pipeline", "python_settings", "answer_selection"}):
@@ -767,6 +770,8 @@ class UIApp:
             python_policy = PYTHON_SOLVER_POLICY if python_policy is None else python_policy
             if not isinstance(python_policy, str) or python_policy not in PYTHON_SOLVER_POLICIES:
                 raise HarnessError("Invalid frozen Python execution policy.")
+            if solver_input_policy is not None and python_policy != PYTHON_SOLVER_POLICY:
+                raise HarnessError("Compact Python inputs require the current Python execution policy.")
             selected_model = expected_model(solver_pipeline)
             if model.strip() not in {"", selected_model} or effort is not None:
                 raise HarnessError("Use the selected Python pipeline model with provider-default reasoning.")
@@ -814,6 +819,7 @@ class UIApp:
                                            progress=lambda stage: self._stage(job_id, stage),
                                            per_question=True, markdown_groups=True, markdown_subquestions=True,
                                            markdown_numbered_groups=True,
+                                           solver_input_policy=solver_input_policy,
                                            preparation_factory=preparation_factory,
                                            formatter_factory=formatter_factory, **python_options, **selection_options)
 

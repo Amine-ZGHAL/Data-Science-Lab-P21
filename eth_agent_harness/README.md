@@ -46,6 +46,18 @@ use its output before giving its free-form answer. The existing formatter then
 selects verbatim answer spans without rewriting them. Only the grader receives
 official solutions. Python is available only to the solver.
 
+New Markdown runs use `solver_input_policy: compact-v1`: shorter instructions,
+compact JSON, no empty optional context fields, and no repeated internal answer
+metadata. Full question text, shared givens, prerequisite questions and answers,
+answer labels and diagrams are preserved. Python feedback keeps outputs, errors,
+status and truncation flags while omitting elapsed time and repeated instructions;
+the full code/result history and persistent session remain available. This does
+not add truncation, summarization, output-token limits or extra model calls.
+The policy is frozen when a batch is created and inherited by retries. Existing
+runs and queued entries in older batches retain their original prompt format.
+A running server loads this change only after its next restart; do not interrupt
+active work to apply it.
+
 The solver is either `SwissAI-Research/Qwen/Qwen3.8-27B` or
 `RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`. The formatter uses Qwen3.8-27B, with an explicit per-question FP8 endpoint override available for failed v3 retries as described below. The grader stays
 `RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`, with the existing three-vote grading

@@ -114,7 +114,8 @@ class PythonUIBackendTests(fixtures.UITestCase):
     def test_internal_campaign_dispatch_preserves_legacy_policies(self):
         for policy in (LEGACY_PYTHON_SOLVER_POLICY, "qwen-python-persistent-v2"):
             with self.subTest(policy=policy), patch.object(self.app, "_python_solver_client", return_value=Mock()):
-                self.finish(self.app, self.app.start_exam_run(self.request, python_policy=policy))
+                self.finish(self.app, self.app.start_exam_run(self.request, python_policy=policy,
+                                                             solver_input_policy=None))
             self.assertEqual(self.app.exam_store.run_exam.call_args.kwargs["python_policy"], policy)
 
     def test_invalid_internal_policy_rejected_before_start(self):

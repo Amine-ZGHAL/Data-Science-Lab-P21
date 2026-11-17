@@ -175,6 +175,7 @@ class SelectionAccountingTests(unittest.TestCase):
         item = self.manager._records[batch["id"]]["items"][0]
         run = {"id": "run_" + "1" * 32, "exam_id": EXAM_A, "model": "synthetic-solver",
                "status": "truncated", "answer_selection": config,
+               "solver_input_policy": batch["solver_input_policy"],
                "answer_selection_results": {"q1": checkpoint},
                "execution_mode": "markdown_subquestions", "answer_formatting_policy": "verbatim-answer-format-v1",
                "formatter_model": QWEN_SOLVER_MODEL, "subquestion_plan": {
@@ -238,6 +239,7 @@ class SelectionAccountingTests(unittest.TestCase):
         batch = self.create()
         item = self.manager._records[batch["id"]]["items"][0]
         run = {"id": "run_" + "5" * 32, "status": "truncated", "answer_selection": CONFIG,
+               "solver_input_policy": batch["solver_input_policy"],
                "answer_selection_results": {"q1": latest},
                "execution_mode": "markdown_subquestions", "answer_formatting_policy": "verbatim-answer-format-v1",
                "formatter_model": QWEN_SOLVER_MODEL, "subquestion_plan": {

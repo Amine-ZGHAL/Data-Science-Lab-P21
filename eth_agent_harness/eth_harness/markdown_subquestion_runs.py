@@ -26,6 +26,10 @@ from .storage import HarnessError
 from .python_exam import is_python_pipeline
 from .question_controls import question_scope
 from .retry_models import effective_question_model, QWEN_FP8_MODEL
+from .solver_inputs import (COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                            COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM,
+                            COMPACT_SUBQUESTION_SOLVER_SYSTEM,
+                            validate_solver_input_policy)
 from .structured_exams import validate_questions
 
 
@@ -358,8 +362,28 @@ def _solver_prompt(record, question, context):
         else:
             data["expected_answers"] = _answer_targets(question)
             system = MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
+    compact = validate_solver_input_policy(record.get("solver_input_policy")) is not None
+    if compact:
+        # Only project the wire payload. Saved source plans and dependency
+        # histories remain exact and are validated independently of this format.
+        for key in ("shared_context", "context", "previous_answers"):
+            if data[key] in ("", []):
+                del data[key]
+        for previous in data.get("previous_answers", []):
+            for answer in previous.get("answers", []):
+                answer.pop("id", None)
+                if answer.get("problem") == previous["problem"]:
+                    answer.pop("problem")
+                if answer.get("selected_option") is None:
+                    answer.pop("selected_option", None)
+            if "answer" in previous and previous["answer"].get("selected_option") is None:
+                previous["answer"].pop("selected_option", None)
+        system = (COMPACT_SUBQUESTION_SOLVER_SYSTEM if "answer_labels" not in question else
+                  COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM if record.get("answer_formatting_policy") else
+                  COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM)
     images = _target_images(record, question)
-    content = multimodal_content(json.dumps(data, ensure_ascii=False, allow_nan=False), images)
+    content = multimodal_content(json.dumps(data, ensure_ascii=False, allow_nan=False,
+                                           **({"separators": (",", ":")} if compact else {})), images)
     return system, content
 
 
@@ -371,7 +395,9 @@ def _solve_request(client, record, question, context, *, observer_id=None):
         require_python_client(client, pipeline=record["solver_pipeline"],
                               model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
         request = solve_python_request(client, observer_id or question["id"], content, record["python_settings"],
-                                       budget=record.get("budget"), python_policy=record["python_policy"])
+                                       budget=record.get("budget"), python_policy=record["python_policy"],
+                                       **({"solver_input_policy": record["solver_input_policy"]}
+                                          if record.get("solver_input_policy") is not None else {}))
         if question["id"] in record.get("question_model_overrides", {}):
             request["python_metrics"]["solver_model"] = model
     else:
@@ -791,6 +817,7 @@ def validate_subquestion_run(record):
     from .markdown_subquestions import materialize_metadata, validate_plan
     from .python_exam import python_counts, validate_python_configuration
     python_mode = validate_python_configuration(record, allow_unprepared=True)
+    validate_solver_input_policy(record.get("solver_input_policy"))
     if (record.get("source_mode") != "extracted" or record.get("execution_mode") != "markdown_subquestions"
             or record.get("structured_questions") is not None or record.get("raw_response") != ""):
         raise HarnessError("Invalid Markdown subquestion execution mode.")
@@ -946,7 +973,7 @@ def validate_selection_ancestry(parent, child):
     """Keep a retry's candidate policy and unaffected checkpoints immutable."""
     if parent.get("answer_selection") != child.get("answer_selection") or child.get("answer_selection") is None:
         raise HarnessError("A retry cannot change its saved answer-selection policy.")
-    frozen = ("model", "formatter_model", "solver_pipeline", "python_policy", "python_settings",
+    frozen = ("model", "formatter_model", "solver_pipeline", "python_policy", "python_settings", "solver_input_policy",
               "execution_mode", "answer_formatting_policy", "reasoning_effort", "exam_id", "exam_sha256",
               "exam_markdown", "markdown_split", "subquestion_plan", "markdown_question_images", "budget")
     target = (child.get("retried_part") or {}).get("question_id")

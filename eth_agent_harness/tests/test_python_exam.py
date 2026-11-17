@@ -18,6 +18,7 @@ from eth_harness.python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVE
 from eth_harness.question_solver import REQUEST_FIELDS, validate_request_record
 from eth_harness.request_limiter import RateLimitedClient
 from eth_harness.solver_retry_policy import failure_diagnostic, retry_candidates
+from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY
 from eth_harness.storage import HarnessError
 from eth_harness.structured_exams import prepare_grading
 from test_markdown_numbered_group_runs import NumberedStructurer, numbered_exam
@@ -191,6 +192,7 @@ class PythonExamTests(unittest.TestCase):
                          ("ok", DEEPSEEK_PROBE_MODEL, "deepseek_python"))
         self.assertEqual(run["python_settings"], DEFAULT_SETTINGS)
         self.assertEqual(run["python_policy"], PYTHON_SOLVER_POLICY)
+        self.assertEqual(run["solver_input_policy"], COMPACT_SOLVER_INPUT_POLICY)
 
     def test_python_is_between_identical_numbered_input_and_verbatim_formatter(self):
         run, solver, formatter, tool, events, _ = self.solve(diagrams=True)
@@ -384,10 +386,12 @@ class PythonExamTests(unittest.TestCase):
             identifier = self.store.run_exam(source["exam_id"], make_python_exam_client(solver, tool),
                 per_question=True, markdown_groups=True, markdown_subquestions=True, markdown_numbered_groups=True,
                 formatter_client=Formatter(), preparation_client=NumberedStructurer(whole, targets),
-                solver_pipeline="qwen_python", python_policy=LEGACY_PYTHON_SOLVER_POLICY)
+                solver_pipeline="qwen_python", python_policy=LEGACY_PYTHON_SOLVER_POLICY,
+                solver_input_policy=None)
         run = self.store.run(identifier)
         self.assertEqual(run["status"], "ok")
         self.assertEqual(run["python_policy"], LEGACY_PYTHON_SOLVER_POLICY)
+        self.assertNotIn("solver_input_policy", run)
         self.assertTrue(tool.codes)
         self.assertEqual(tool.sessions, [])
         self.assertTrue(all("Each Python call starts fresh" in call[0]["content"] for call in solver.calls))
