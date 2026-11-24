@@ -114,6 +114,107 @@ class LLMExtractorTests(unittest.TestCase):
         self.assertEqual(self.output.read_text(), "<!-- PDF page 1 -->\nSynthetic page.\n")
         self.assertLessEqual(self.client.complete.call_count, 5)
 
+    def test_cli_resumes_after_api_failure_with_four_parallel_requests(self):
+        images = [Image.new("RGB", (8, 8), (number * 20, 0, 0)) for number in range(1, 9)]
+        images[0].save(self.pdf, "PDF", save_all=True, append_images=images[1:])
+        texts = [f"<!-- PDF page {number} -->\nSynthetic page {number}." for number in range(1, 9)]
+        initial_workers = threading.Barrier(4)
+        later_response = threading.Event()
+        resumed_workers = threading.Barrier(4)
+
+        def complete(messages, **kwargs):
+            number = int(messages[1]["content"][1]["text"].split()[-1])
+            if number <= 4:
+                initial_workers.wait(timeout=5)
+            if number == 3:
+                self.assertTrue(later_response.wait(timeout=5))
+                raise RuntimeError("Synthetic API failure")
+            if number == 4:
+                later_response.set()
+            return completion(texts[number - 1])
+
+        def resume_complete(messages, **kwargs):
+            number = int(messages[1]["content"][1]["text"].split()[-1])
+            if 3 <= number <= 6:
+                resumed_workers.wait(timeout=5)
+            return completion(texts[number - 1])
+
+        with patch.object(extractor, "DEFAULT_EXAMS_DIR", self.exams), \
+                patch.object(extractor, "DEFAULT_OUTPUT_DIR", self.cli_output_dir), \
+                patch.object(extractor, "_default_client", self.factory), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+            self.client.complete.side_effect = complete
+            self.assertEqual(extractor.main([self.exam_id]), 1)
+            self.assertIn("PDF page 3:", stderr.getvalue())
+            self.assertIn("Re-run with --resume", stderr.getvalue())
+            self.assertEqual(self.cli_output.read_text(), "\n\n".join(texts[:2]) + "\n")
+
+            self.client.complete.reset_mock()
+            self.client.complete.side_effect = resume_complete
+            self.assertEqual(extractor.main([self.exam_id, "--resume"]), 0)
+
+        requested = [int(call.args[0][1]["content"][1]["text"].split()[-1])
+                     for call in self.client.complete.call_args_list]
+        self.assertEqual(sorted(requested), list(range(3, 9)))
+        self.assertEqual(self.cli_output.read_text(), "\n\n".join(texts) + "\n")
+        self.assertIn("Resuming at PDF page 3/8", stderr.getvalue())
+
+    def test_resume_rejects_invalid_saved_markdown_without_client(self):
+        for saved in (b"", b"<!-- PDF page 1 -->\n", b"<!-- PDF page 1 -->\nUnterminated.",
+                      b"<!-- PDF page 1 -->\nOne.\n\n<!-- PDF page 3 -->\nThree.\n",
+                      b"<!-- PDF page 1 -->\nOne.\n\n<!-- PDF page 1 -->\nDuplicate.\n",
+                      b"<!-- PDF page 1 -->\nOne.\n\n<!-- PDF page 2 -->\nTwo.\n\n<!-- PDF page 3 -->\nExtra.\n",
+                      b"<!-- PDF page 1 -->\n\xff\n"):
+            with self.subTest(saved=saved):
+                self.output.write_bytes(saved)
+                with self.assertRaisesRegex(extractor.ExtractionError, "Cannot resume"):
+                    extractor.run_extraction([self.first, self.second], self.output,
+                                             client_factory=self.factory, resume=True)
+                self.assertEqual(self.output.read_bytes(), saved)
+        self.factory.assert_not_called()
+
+    def test_resume_starts_from_one_if_no_file_and_skips_complete_file(self):
+        expected = completion().content + "\n"
+        self.assertEqual(extractor.run_extraction([self.first], self.output,
+                                                  client_factory=self.factory, resume=True), expected)
+        self.assertEqual(extractor.run_extraction([self.first], self.output,
+                                                  client_factory=self.factory, resume=True), expected)
+        self.factory.assert_called_once()
+        self.client.complete.assert_called_once()
+        self.assertEqual(self.output.read_text(), expected)
+
+    def test_resume_cannot_append_while_another_extraction_is_writing(self):
+        resume_factory = Mock()
+
+        def complete(messages, **kwargs):
+            number = int(messages[1]["content"][1]["text"].split()[-1])
+            if number == 1:
+                return completion()
+            with self.assertRaisesRegex(extractor.ExtractionError, "Another extraction"):
+                extractor.run_extraction([self.first, self.second], self.output,
+                                         client_factory=resume_factory, resume=True)
+            return completion("<!-- PDF page 2 -->\nSecond page.")
+
+        self.client.complete.side_effect = complete
+        self.run_extract([self.first, self.second])
+        resume_factory.assert_not_called()
+
+    def test_resume_leaves_existing_pages_intact_if_append_fails(self):
+        saved = completion().content + "\n"
+        self.output.write_text(saved)
+        self.client.complete.return_value = completion("<!-- PDF page 2 -->\nSecond page.")
+        real_write = extractor.os.write
+
+        def fail_write(fd, raw):
+            real_write(fd, raw[:10])
+            raise OSError("Synthetic partial write")
+
+        with patch.object(extractor.os, "write", side_effect=fail_write):
+            with self.assertRaisesRegex(extractor.ExtractionError, "PDF page 2:.*1 completed page"):
+                extractor.run_extraction([self.first, self.second], self.output,
+                                         client_factory=self.factory, resume=True)
+        self.assertEqual(self.output.read_text(), saved)
+
     def test_default_factory_selects_extractor_role_without_loading_credentials(self):
         with patch("eth_harness.__main__.make_client", return_value=self.client) as make_client:
             self.assertIs(extractor._default_client(), self.client)

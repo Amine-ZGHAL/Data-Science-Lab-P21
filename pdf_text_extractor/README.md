@@ -58,9 +58,27 @@ Up to four page requests run concurrently, with the same per-page validation.
 Markdown is appended in source order; early responses wait for preceding pages.
 If a page fails, only the completed contiguous prefix remains saved. Queued
 requests are cancelled; already running requests finish without being saved.
-Failed requests are not retried automatically.
+Failed requests are not retried automatically. To continue after a failure,
+rerun with the same exam ID and the same PDF:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/llm_extractor.py Exam_123 --resume
+```
+
+Resume checks that the saved Markdown contains consecutive, nonempty page
+sections starting at page 1. It renders the PDF locally again, sends only
+unsaved pages to the API, and appends them to the same Markdown file in order.
+Up to four page requests can be in flight.
+
+For example, if pages 1 through 12 were saved and page 13 failed, resume starts at
+page 13. If page 14 returned before page 13 failed, page 14 is requested again
+because its response never reached the Markdown file.
+
+If no output was created, resume starts at page 1. A complete export makes
+no model requests. Without `--resume`, the Markdown destination must be new.
+
 No output-token cap, response-size cap or socket timeout is added; truncated
-responses are rejected. The Markdown destination must be new.
+responses are rejected.
 
 This is a live API operation that sends full page images, including anything
 printed on them. Imports and `--help` do not read credentials or make requests.

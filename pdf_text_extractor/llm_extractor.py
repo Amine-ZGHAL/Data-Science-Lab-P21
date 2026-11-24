@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -113,13 +114,13 @@ def render_pdf(source: Path, directory: Path) -> list[Path]:
         raise ExtractionError("Cannot read the PDF or write temporary page images.") from None
 
 
-def _destination(output: Path) -> Path:
+def _destination(output: Path, *, resume: bool = False) -> Path:
     output = _path(output)
     no_symlinks(output)
     if output.suffix.lower() != ".md":
         raise ExtractionError("Choose a Markdown output with a .md extension.")
-    if output.exists():
-        raise ExtractionError("Output already exists. Rename or move it before running again; existing files are never overwritten.")
+    if not resume and output.exists():
+        raise ExtractionError("Output already exists. Use --resume to continue this extraction, or move the existing file to start over.")
     parent = output.parent
     while not parent.exists():
         parent = parent.parent
@@ -237,33 +238,92 @@ def _append_page(fd: int, raw: bytes) -> None:
         raise
 
 
-def run_extraction(pages: list[Path], output: Path, *, client_factory=None, progress=None, workers=4) -> str:
-    """Run up to four requests concurrently; save validated pages in source order."""
+def _lock_output(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ExtractionError("Another extraction is using this output. Wait for it to finish before resuming.") from None
+
+
+def _file_state(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _check_output(output: Path, expected: tuple[int, int, int, int, int]) -> None:
+    no_symlinks(output)
+    if _file_state(output.stat(follow_symlinks=False)) != expected:
+        raise ExtractionError("The output changed during extraction; no further pages were written.")
+
+
+def _read_saved_pages(fd: int, page_count: int) -> tuple[str, int]:
+    invalid = "Cannot resume: saved Markdown must contain consecutive, nonempty PDF pages starting at page 1."
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            markdown = stream.read().decode("utf-8")
+    except UnicodeError:
+        raise ExtractionError("Cannot resume: saved Markdown is not valid UTF-8.") from None
+    markers = list(PAGE_MARKER.finditer(markdown))
+    if (not markers or markers[0].start() != 0 or len(markers) > page_count
+            or not markdown.endswith("\n") or "\x00" in markdown):
+        raise ExtractionError(invalid)
+    for number, marker in enumerate(markers, 1):
+        end = markers[number].start() if number < len(markers) else len(markdown)
+        if marker[1] != str(number) or not markdown[marker.end():end].strip():
+            raise ExtractionError(invalid)
+    return markdown, len(markers)
+
+
+def run_extraction(pages: list[Path], output: Path, *, client_factory=None, progress=None, workers=4,
+                   resume: bool = False) -> str:
+    """Save validated pages in source order, optionally continuing an existing export."""
     fd = None
     completed = 0
-    identity = None
+    created = False
+    state = None
     current_page = 0
-    output_size = 0
     executor = None
     pending = {}
     try:
-        output = _destination(output)
+        output = _destination(output, resume=resume)
         if not pages:
             raise ExtractionError("Select at least one PNG page.")
         paths = [_path(path) for path in pages]
         if len(set(paths)) != len(paths):
             raise ExtractionError("Select each PNG page only once.")
-        hashes = []
-        for path in paths:
-            raw = _read_page(path)
-            hashes.append(hashlib.sha256(raw).digest())
-        client = (client_factory or _default_client)()
         if type(workers) is not int or not 1 <= workers <= 4:
             raise ExtractionError("Use between one and four page workers.")
+        parts = []
+        if resume:
+            try:
+                fd = os.open(output, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ExtractionError("Resume requires a regular Markdown output file.")
+                _lock_output(fd)
+                state = _file_state(os.fstat(fd))
+                saved_markdown, completed = _read_saved_pages(fd, len(paths))
+                _check_output(output, state)
+                if completed == len(paths):
+                    if progress:
+                        progress(f"All {completed} PDF page(s) are already saved.")
+                    return saved_markdown
+                os.lseek(fd, 0, os.SEEK_END)
+                parts.append(saved_markdown)
+                if progress:
+                    progress(f"Resuming at PDF page {completed + 1}/{len(paths)}.")
+
+        first_page = completed + 1
+        hashes = {}
+        for number in range(first_page, len(paths) + 1):
+            raw = _read_page(paths[number - 1])
+            hashes[number] = hashlib.sha256(raw).digest()
+        client = (client_factory or _default_client)()
 
         def extract_page(number):
             raw = _read_page(paths[number - 1])
-            if hashlib.sha256(raw).digest() != hashes[number - 1]:
+            if hashlib.sha256(raw).digest() != hashes[number]:
                 raise ExtractionError("A selected PNG changed after validation.")
             try:
                 completion = client.complete(_messages(raw, number), max_tokens=None)
@@ -278,10 +338,9 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
                 progress(f"Extracting PDF page {number}/{len(paths)}.")
             pending[number] = executor.submit(extract_page, number)
 
-        for number in range(1, min(workers, len(paths)) + 1):
+        for number in range(first_page, min(first_page + workers, len(paths) + 1)):
             submit(number)
-        parts = []
-        for number in range(1, len(paths) + 1):
+        for number in range(first_page, len(paths) + 1):
             current_page = number
             markdown = pending.pop(number).result()
             chunk = (("\n" if completed else "") + markdown).encode("utf-8")
@@ -290,15 +349,16 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
                 output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 no_symlinks(output)
                 fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                info = os.fstat(fd)
-                identity = (info.st_dev, info.st_ino)
-            no_symlinks(output)
-            info = output.stat(follow_symlinks=False)
-            if (info.st_dev, info.st_ino) != identity or info.st_size != output_size:
-                raise ExtractionError("The output changed during extraction; no further pages were written.")
+                created = True
+                state = _file_state(os.fstat(fd))
+                _lock_output(fd)
+            _check_output(output, state)
+            expected_size = state[2] + len(chunk)
             _append_page(fd, chunk)
             completed += 1
-            output_size += len(chunk)
+            state = _file_state(os.fstat(fd))
+            if state[2] != expected_size:
+                raise ExtractionError("The output changed during extraction; no further pages were written.")
             parts.append(markdown)
             if progress:
                 progress(f"Saved PDF page {number}/{len(paths)}.")
@@ -310,17 +370,17 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
         if current_page:
             message = f"PDF page {current_page}: " + message
         if completed:
-            message += f" {completed} completed page(s) remain saved in {output}."
+            message += f" {completed} completed page(s) remain saved in {output}. Re-run with --resume."
         raise ExtractionError(message) from None
     finally:
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         if fd is not None:
-            if not completed:
+            if created and not completed and state is not None:
                 try:
                     no_symlinks(output)
                     info = output.stat(follow_symlinks=False)
-                    if (info.st_dev, info.st_ino) == identity:
+                    if (info.st_dev, info.st_ino, info.st_size) == (*state[:2], 0):
                         output.unlink()
                 except (OSError, DiagramError):
                     pass
@@ -330,20 +390,25 @@ def run_extraction(pages: list[Path], output: Path, *, client_factory=None, prog
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exam_id", help="Exam ID, e.g. Exam_246; reads exams/<ID>.pdf and writes output/<ID>.llm.md")
+    parser.add_argument("--resume", action="store_true", help="Continue the existing Markdown from its first unsaved PDF page")
     args = parser.parse_args(argv)
     try:
         source, output = exam_inputs(args.exam_id)
-        _destination(output)
+        _destination(output, resume=args.resume)
         with TemporaryDirectory(prefix="exam-pages-") as temporary:
             pages = render_pdf(source, Path(temporary).resolve())
-            run_extraction(pages, output, progress=lambda message: print(message, file=sys.stderr, flush=True))
+            run_extraction(pages, output, resume=args.resume,
+                           progress=lambda message: print(message, file=sys.stderr, flush=True))
     except ExtractionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except Exception:
         print("Error: Extraction could not finish; source and provider details were suppressed.", file=sys.stderr)
         return 1
-    print(f"Wrote Markdown for {len(pages)} pages to {output}. Review text and figure descriptions against the source.")
+    if args.resume:
+        print(f"Markdown for {len(pages)} pages is at {output}. Review text and figure descriptions against the source.")
+    else:
+        print(f"Wrote Markdown for {len(pages)} pages to {output}. Review text and figure descriptions against the source.")
     return 0
 
 
