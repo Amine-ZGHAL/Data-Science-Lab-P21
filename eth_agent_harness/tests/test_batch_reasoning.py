@@ -51,7 +51,7 @@ class BatchReasoningTests(unittest.TestCase):
         self.manager.tick()
         self.assertEqual([
             ("solver", {"exam_id": exam, "model": FLASH, "reasoning_effort": "low",
-                        "solver_input_policy": fixtures.COMPACT_SOLVER_INPUT_POLICY})
+                        "solver_input_policy": fixtures.DEFAULT_SOLVER_INPUT_POLICY})
             for exam in (fixtures.EXAM_A, fixtures.EXAM_B)], self.app.calls)
         run = self.app.finish_solver("1")
         run["reasoning_effort"] = "low"
@@ -67,7 +67,7 @@ class BatchReasoningTests(unittest.TestCase):
                 self.assertNotIn("reasoning_effort", batch)
                 self.manager.tick()
                 self.assertEqual(("solver", {"exam_id": fixtures.EXAM_A, "model": "invented-model",
-                                             "solver_input_policy": fixtures.COMPACT_SOLVER_INPUT_POLICY}),
+                                             "solver_input_policy": fixtures.DEFAULT_SOLVER_INPUT_POLICY}),
                                  self.app.calls[-1])
                 run = self.app.finish_solver(str(len(self.app.calls)))
                 self.manager.tick()

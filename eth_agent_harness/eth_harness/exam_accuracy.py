@@ -45,6 +45,8 @@ def aggregate_exam_accuracy(score: object) -> dict:
 
     if not isinstance(score, dict) or not isinstance(score.get("items"), list) or not score["items"]:
         return unavailable("invalid_score")
+    if score.get("scoring_basis") == "grader_estimated":
+        return unavailable("estimated_point_allocations")
     items = score["items"]
     if (score.get("status") not in {"complete", "incomplete", "unavailable"}
             or score.get("policy") not in {"provided_points", "equal_weight"}

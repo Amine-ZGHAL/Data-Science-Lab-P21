@@ -10,8 +10,10 @@ import unittest
 from unittest.mock import patch
 
 from eth_harness.client import BASE_URL, SwissClient
-from eth_harness.question_controls import (QuestionControls, check_cancelled, controlled_call,
-                                          job_scope, question_scope, register_cancel, wait_if_paused)
+from eth_harness.question_controls import (QuestionControls, RequestGroupRestarted,
+                                          check_cancelled, controlled_call, job_scope,
+                                          question_scope, register_cancel, request_group_scope,
+                                          wait_if_paused)
 from eth_harness.request_limiter import RateLimitedClient, RequestLimiter
 from eth_harness.storage import HarnessError
 
@@ -209,9 +211,70 @@ class QuestionControlTests(unittest.TestCase):
         worker = self.launch(lambda: entered.set() or release.wait(3))
         self.assertTrue(entered.wait(3))
         self.assertEqual(set(self.target()), {"control_id", "question_id", "phase", "state", "revision",
-                                             "manual_restarts", "interrupted_calls", "active_calls"})
+                                             "manual_restarts", "interrupted_calls", "active_calls",
+                                             "network_requests"})
         release.set()
         self.finish(*worker)
+
+    def test_explicit_restart_releases_recoverable_group_without_resending(self):
+        for stop_first in (False, True):
+            with self.subTest(stop_first=stop_first):
+                entered, release = threading.Event(), threading.Event()
+                calls, cancellations = [], []
+
+                def request():
+                    calls.append("unfinished")
+                    with register_cancel(release.set):
+                        entered.set()
+                        self.assertTrue(release.wait(3))
+                        check_cancelled()
+                    return "must-not-replace-saved-candidate"
+
+                def operation():
+                    with request_group_scope() as group:
+                        # The selection owner invokes this only after a
+                        # successful answer has been saved durably.
+                        group.allow_restart_recovery()
+                        group.allow_restart_recovery()
+                        try:
+                            controlled_call(request)
+                        except RequestGroupRestarted:
+                            cancellations.append("manual-recovery")
+                        group.allow_restart_recovery()
+                    # Leaving the group restores the ordinary controls for the
+                    # judge/formatter, rather than poisoning later work.
+                    return controlled_call(lambda: "saved-candidate")
+
+                worker = self.launch(operation)
+                self.assertTrue(entered.wait(3))
+                if stop_first:
+                    self.action("stop")
+                    eventually(lambda: self.target()["state"] == "stopped")
+                    self.assertTrue(worker[0].is_alive())
+                self.action("restart")
+                self.assertEqual(self.finish(*worker), "saved-candidate")
+                self.assertEqual(calls, ["unfinished"])
+                self.assertEqual(cancellations, ["manual-recovery"])
+
+    def test_unarmed_group_restarts_request_normally(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def request():
+            calls.append("attempt")
+            if len(calls) == 1:
+                with register_cancel(release.set):
+                    entered.set()
+                    self.assertTrue(release.wait(3))
+                    check_cancelled()
+            return "fresh-answer"
+        def operation():
+            with request_group_scope():
+                return controlled_call(request)
+        worker = self.launch(operation)
+        self.assertTrue(entered.wait(3))
+        self.action("restart")
+        self.assertEqual(self.finish(*worker), "fresh-answer")
+        self.assertEqual(calls, ["attempt", "attempt"])
 
     def test_stop_shutdown_wakes_headers_body_and_stream_without_deadline(self):
         for mode in ("headers", "body", "stream", "json_stream"):
@@ -264,8 +327,10 @@ class QuestionControlTests(unittest.TestCase):
                          patch('eth_harness.client.verified_ssl_context', return_value=object()):
                         worker = self.launch(invoke)
                         self.assertTrue(entered.wait(3))
+                        self.assertEqual(len(self.target()["network_requests"]), 1)
                         self.action("stop")
                         eventually(lambda: self.target()["state"] == "stopped")
+                        self.assertEqual(self.target()["network_requests"], [])
                         self.assertEqual(len(connections), 1)
                         self.assertEqual(self.target()["interrupted_calls"], 1)
                         self.action("restart")

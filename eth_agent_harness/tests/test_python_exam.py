@@ -18,7 +18,7 @@ from eth_harness.python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVE
 from eth_harness.question_solver import REQUEST_FIELDS, validate_request_record
 from eth_harness.request_limiter import RateLimitedClient
 from eth_harness.solver_retry_policy import failure_diagnostic, retry_candidates
-from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY
+from eth_harness.solver_inputs import DEFAULT_SOLVER_INPUT_POLICY
 from eth_harness.storage import HarnessError
 from eth_harness.structured_exams import prepare_grading
 from test_markdown_numbered_group_runs import NumberedStructurer, numbered_exam
@@ -192,7 +192,7 @@ class PythonExamTests(unittest.TestCase):
                          ("ok", DEEPSEEK_PROBE_MODEL, "deepseek_python"))
         self.assertEqual(run["python_settings"], DEFAULT_SETTINGS)
         self.assertEqual(run["python_policy"], PYTHON_SOLVER_POLICY)
-        self.assertEqual(run["solver_input_policy"], COMPACT_SOLVER_INPUT_POLICY)
+        self.assertEqual(run["solver_input_policy"], DEFAULT_SOLVER_INPUT_POLICY)
 
     def test_python_is_between_identical_numbered_input_and_verbatim_formatter(self):
         run, solver, formatter, tool, events, _ = self.solve(diagrams=True)

@@ -94,3 +94,29 @@ test("older servers expose no actionable controls", () => {
   const b = browser();
   assert.equal(b.controls.render({id: "old-job"}, () => { throw new Error("No action"); }), null);
 });
+
+test("active calls show separate elapsed/activity clocks without declaring a stall", () => {
+  const b = browser(), current = job();
+  current.question_controls[0].network_requests = [
+    {request_id: "private-opaque-id", elapsed_seconds: 3661.8, idle_seconds: 630.1, transport_phase: "receive_headers", received_bytes: 0},
+    {request_id: "another-id", elapsed_seconds: 96.3, idle_seconds: 0.4, transport_phase: "read_body", received_bytes: 512},
+  ];
+  const panel = b.controls.render(current, () => { throw new Error("No automatic action"); });
+  assert.match(panel.textContent, /Call 1 · Waiting for response · 1h 1m elapsed · Last activity 10m 30s ago/);
+  assert.match(panel.textContent, /Call 2 · Reading response · 1m 36s elapsed · Last activity 0s ago/);
+  assert.match(panel.textContent, /Restart uses saved candidate answers when available/);
+  assert.match(panel.textContent, /Long waits do not trigger an automatic restart/);
+  assert.doesNotMatch(panel.textContent, /private-opaque-id|another-id|stalled|timed out/i);
+  assert.match(buttons(panel)[1].title, /Recover from saved answers/);
+});
+
+test("activity display ignores absent or malformed metadata and arbitrary phases", () => {
+  assert.deepEqual(helpers.activityLines({}), []);
+  assert.deepEqual(helpers.activityLines({network_requests: []}), []);
+  assert.deepEqual(helpers.activityLines({network_requests: [null,
+    {elapsed_seconds: 3, idle_seconds: 2, transport_phase: "private provider detail"},
+    {elapsed_seconds: Infinity, idle_seconds: 2, transport_phase: "connect"},
+    {elapsed_seconds: 3, idle_seconds: -1, transport_phase: "connect"},
+    {elapsed_seconds: "3", idle_seconds: 2, transport_phase: "connect"},
+  ]}), []);
+});

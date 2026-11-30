@@ -1,21 +1,27 @@
 """Synthetic numbered-group integration for exact candidate selection."""
 from copy import deepcopy
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import threading
 import unittest
 from unittest.mock import patch
 
-from eth_harness.answer_selection import validate_selection_config
+from eth_harness.answer_selection import (new_checkpoint_requests, outcome_request,
+                                         run_selection_summary, select_answer, validate_selection_config)
+from eth_harness.answer_formatter import DEFAULT_FORMATTER_MODEL
 from eth_harness.client import ClientError, Completion
 from eth_harness.markdown_subquestion_runs import run_subquestions, validate_subquestion_run
-from eth_harness.python_exam import DEFAULT_SETTINGS, make_python_exam_client, python_run_status
+from eth_harness.python_exam import DEFAULT_SETTINGS, make_python_exam_client, python_run_status, solve_python_request
+from eth_harness.question_controls import (QuestionControls, check_cancelled, job_scope, question_scope,
+                                          register_cancel, request_group_scope)
+from eth_harness.request_limiter import RateLimitedClient
 from eth_harness.python_solver import PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
 from eth_harness.storage import HarnessError
 from test_markdown_numbered_group_runs import NumberedStructurer, numbered_exam
 import test_markdown_subquestion_runs as legacy
 from test_markdown_subquestion_runs import data
-from test_python_exam import Solver as PythonSolver, Formatter, Tool
+from test_python_exam import Solver as PythonSolver, Formatter, Tool, Limiter
 
 
 CONFIG = validate_selection_config({"policy": "three-solver-judge-v1", "candidate_count": 3})
@@ -30,6 +36,10 @@ class Judge:
         self.calls.append(deepcopy(messages))
         if self.fail:
             return Completion('{"agreement_groups":[[1,2],[3]],"selected_candidate":3}', 6, 4, 'stop')
+        ids = [candidate['id'] for candidate in json.loads(messages[1]['content'][-1]['text'])['candidates']]
+        if len(ids) == 2:
+            return Completion(json.dumps({'agreement_groups': [ids],
+                                          'selected_candidate': 2 if 2 in ids else ids[0]}), 6, 4, 'stop')
         return Completion('{"agreement_groups":[[1,2],[3]],"selected_candidate":2}', 6, 4, 'stop')
 
 
@@ -94,6 +104,88 @@ class SelectionIntegrationTests(unittest.TestCase):
         self.assertEqual(diagnostic["counts"], run["python_counts"])
         self.assertEqual(diagnostic["answer_selection_counts"]["candidate_attempts"], 12)
 
+    def test_python_restart_reuses_finished_candidate_and_closes_unfinished_sessions(self):
+        candidate = ContextVar("synthetic-python-candidate")
+        entered = threading.Barrier(3)
+        armed = threading.Event()
+        releases = {index: threading.Event() for index in (1, 2)}
+        calls, output, saved = {index: 0 for index in (1, 2, 3)}, {}, []
+        controls, tool, judge = QuestionControls(), Tool(), Judge()
+
+        class Transport:
+            model, temperature = QWEN_SOLVER_MODEL, 0.7
+            def complete(self, messages, max_tokens=None):
+                index = candidate.get()
+                calls[index] += 1
+                if len(messages) == 2:
+                    return Completion("<python>print(3 + 4)</python>", 3, 4, "stop")
+                entered.wait(timeout=3)
+                if index != 3:
+                    with register_cancel(releases[index].set):
+                        if not releases[index].wait(3):
+                            raise AssertionError("Synthetic Python peer did not receive cancellation")
+                        check_cancelled()
+                        raise AssertionError("Canceled Python peer must not complete or resend")
+                return Completion("Unchanged Python result: 7.", 5, 6, "stop")
+            complete_stream = complete
+
+        client = make_python_exam_client(RateLimitedClient(Transport(), Limiter()), tool)
+
+        @contextmanager
+        def observed_group():
+            with request_group_scope() as group:
+                allow = group.allow_restart_recovery
+                def allow_after_saved():
+                    self.assertEqual(saved[-1]["candidates"][2]["attempts"][-1]["status"], "ok")
+                    allow()
+                    armed.set()
+                group.allow_restart_recovery = allow_after_saved
+                yield group
+
+        def solve(index):
+            token = candidate.set(index)
+            try:
+                return solve_python_request(client, f"q:candidate:{index}", "Invented question", DEFAULT_SETTINGS)
+            finally:
+                candidate.reset(token)
+
+        def work():
+            try:
+                with job_scope(controls, "job"), question_scope("q", "solving"):
+                    output["result"] = select_answer(CONFIG, "Invented question", solve, judge,
+                        solver_model=QWEN_SOLVER_MODEL, on_checkpoint=lambda state: saved.append(deepcopy(state)))
+            except BaseException as exc:
+                output["error"] = exc
+
+        with patch("eth_harness.answer_selection.request_group_scope", side_effect=observed_group):
+            thread = threading.Thread(target=work, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(armed.wait(3))
+                self.assertTrue(thread.is_alive())
+                self.assertEqual(judge.calls, [])
+                row = controls.snapshot("job")[0]
+                controls.action("job", row["control_id"], "restart", row["revision"])
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+            finally:
+                controls.close_job("job")
+                for release in releases.values():
+                    release.set()
+                thread.join(3)
+        self.assertNotIn("error", output)
+        result, checkpoint = output["result"]
+        self.assertEqual(calls, {1: 2, 2: 2, 3: 2})
+        self.assertEqual(result["raw_response"], "Unchanged Python result: 7.")
+        self.assertEqual(result["python_metrics"]["counts"],
+                         {"model_calls": 2, "http_attempts": 2, "python_calls": 1, "python_failures": 0})
+        self.assertEqual([len(slot["attempts"]) for slot in checkpoint["candidates"]], [0, 0, 1])
+        self.assertEqual(checkpoint["selection_method"], "sole_candidate")
+        self.assertEqual(judge.calls, [])
+        self.assertEqual(len(tool.sessions), 3)
+        self.assertTrue(all(session["closed"] for session in tool.sessions))
+        self.assertEqual(saved[-1], checkpoint)
+
     def test_judge_failure_retry_reuses_all_three_candidates(self):
         parent, *_ = self.solve(judge=Judge(fail=True))
         qid = parent['subquestion_plan']['questions'][0]['id']
@@ -106,21 +198,97 @@ class SelectionIntegrationTests(unittest.TestCase):
         self.assertEqual(len([x for x in solver.calls if data(x)['question_id'] == qid]), 0)
         self.assertEqual(kept['selected_candidate'], 2)
 
-    def test_failed_candidate_retry_preserves_other_candidates(self):
-        parent, *_ = self.solve(solver=Solver(fail_first=True))
-        qid = parent['subquestion_plan']['questions'][0]['id']
-        previous = deepcopy(parent['answer_selection_results'][qid])
-        failed = next(slot['id'] for slot in previous['candidates'] if slot['attempts'][-1]['status'] != 'ok')
-        solver = Solver()
-        child = self.store.run(self.store.retry_run(parent['id'], solver, question_id=qid,
-                              formatter_client=Formatter(), judge_client=Judge()))
-        kept = child['answer_selection_results'][qid]
-        self.assertEqual([len(x['attempts']) for x in kept['candidates']],
-                         [2 if slot['id'] == failed else 1 for slot in kept['candidates']])
-        for before, after in zip(previous['candidates'], kept['candidates']):
-            if before['id'] != failed:
-                self.assertEqual(before, after)
-        self.assertEqual(len([x for x in solver.calls if data(x)['question_id'] == qid]), 1)
+    def test_failed_candidate_uses_two_valid_candidates_without_another_solver_attempt(self):
+        run, solver, judge, formatter, *_ = self.solve(solver=Solver(fail_first=True))
+        checkpoint = run['answer_selection_results']['md_1_q_1']
+        valid = [slot['id'] for slot in checkpoint['candidates'] if slot['attempts'][-1]['status'] == 'ok']
+        self.assertEqual(run['status'], 'ok')
+        self.assertEqual(len(valid), 2)
+        self.assertEqual([len(slot['attempts']) for slot in checkpoint['candidates']], [1, 1, 1])
+        self.assertEqual(checkpoint['judge_attempts'][0]['candidate_ids'], valid)
+        self.assertIn(checkpoint['selected_candidate'], valid)
+        self.assertEqual((len(solver.calls), len(judge.calls), len(formatter.calls)), (12, 4, 4))
+
+    def legacy_incomplete_parent(self, successful_ids, *, python=False):
+        """Build a valid pre-fallback snapshot entirely from invented requests."""
+        from eth_harness.markdown_subquestion_runs import _pending_format, _refresh
+        qid = 'md_1_q_3'  # Independent leaf: recovery must not solve any descendants.
+
+        class FailingGroupSolver(Solver):
+            def complete(self, messages, max_tokens=None):
+                if data(messages)['question_id'] == qid:
+                    with self.lock:
+                        self.calls.append(deepcopy(messages))
+                    raise ClientError('Synthetic unavailable')
+                return super().complete(messages, max_tokens=max_tokens)
+
+        failed_client = PythonSolver(failures={qid}) if python else FailingGroupSolver()
+        parent, *_ = self.solve(solver=failed_client, python=python)
+        successful, *_ = self.solve(python=python)
+        checkpoint = parent['answer_selection_results'][qid]
+        complete = successful['answer_selection_results'][qid]
+        self.assertEqual(checkpoint['input_sha256'], complete['input_sha256'])
+        for candidate_id in successful_ids:
+            checkpoint['candidates'][candidate_id - 1] = deepcopy(complete['candidates'][candidate_id - 1])
+        self.assertEqual(checkpoint['judge_attempts'], [])
+        self.assertIsNone(checkpoint['selected_candidate'])
+        self.assertNotIn('selection_method', checkpoint)
+        question = next(question for question in parent['subquestion_plan']['questions'] if question['id'] == qid)
+        results = {result['question_id']: result for result in parent['markdown_results']}
+        results[qid] = _pending_format(question, outcome_request(checkpoint), [])
+        _refresh(parent, results, self.store)
+        validate_subquestion_run(parent)
+        self.store._write(parent)
+        return self.store.run(parent['id']), qid
+
+    def test_legacy_incomplete_selection_reuses_one_or_two_valid_candidates_after_reload(self):
+        for python in (False, True):
+            for successful_ids in ([3], [1, 3]):
+                with self.subTest(python=python, successful_ids=successful_ids):
+                    parent, qid = self.legacy_incomplete_parent(successful_ids, python=python)
+                    previous = deepcopy(parent['answer_selection_results'][qid])
+                    transport = PythonSolver() if python else Solver()
+                    transport.temperature = 0.7
+                    tool, events = Tool(), []
+                    client = make_python_exam_client(transport, tool, events.append) if python else transport
+                    judge, formatter = Judge(), Formatter()
+                    child = self.store.run(self.store.retry_run(parent['id'], client, question_id=qid,
+                        formatter_client=formatter, judge_client=judge))
+                    checkpoint = child['answer_selection_results'][qid]
+                    result = next(result for result in child['markdown_results'] if result['question_id'] == qid)
+                    selected = previous['candidates'][checkpoint['selected_candidate'] - 1]['attempts'][-1]
+                    expected_judge_calls = int(len(successful_ids) == 2)
+                    self.assertEqual(child['status'], 'ok')
+                    self.assertEqual(transport.calls, [])
+                    self.assertEqual(tool.sessions, [])
+                    self.assertEqual(events, [])
+                    self.assertEqual(len(judge.calls), expected_judge_calls)
+                    self.assertEqual(len(formatter.calls), 1)
+                    self.assertEqual(child['formatter_model'], DEFAULT_FORMATTER_MODEL)
+                    self.assertEqual(child['answer_formatting_policy'], parent['answer_formatting_policy'])
+                    self.assertEqual(checkpoint['candidates'], previous['candidates'])
+                    self.assertEqual(result['solver_request'], selected)
+                    self.assertEqual(result['answers'][0]['answer'], selected['raw_response'])
+                    self.assertEqual(len(new_checkpoint_requests(checkpoint, previous)), expected_judge_calls)
+                    self.assertEqual(child['api_calls'] - parent['api_calls'], expected_judge_calls + 1)
+                    if expected_judge_calls:
+                        self.assertEqual(checkpoint['judge_attempts'][0]['candidate_ids'], successful_ids)
+                        payload = json.loads(judge.calls[0][1]['content'][-1]['text'])
+                        self.assertEqual([candidate['id'] for candidate in payload['candidates']], successful_ids)
+                    else:
+                        self.assertEqual(checkpoint['selection_method'], 'sole_candidate')
+                        self.assertEqual(checkpoint['judge_attempts'], [])
+                    if python:
+                        self.assertEqual(child['python_counts'], parent['python_counts'])
+                    counts = run_selection_summary(child)
+                    self.assertEqual(counts['candidate_attempts'], 12)
+                    self.assertEqual(counts['successful_candidates'], 9 + len(successful_ids))
+                    self.assertEqual(counts['selected_groups'], 4)
+                    self.assertEqual([result for result in child['markdown_results'] if result['question_id'] != qid],
+                                     [result for result in parent['markdown_results'] if result['question_id'] != qid])
+                    validate_subquestion_run(child)
+                    self.assertEqual(self.store.run(child['id']), child)
+                    self.assertEqual(self.store.run(parent['id']), parent)
 
     def test_parallel_python_candidates_keep_separate_live_sessions_and_counters(self):
         class SessionTool:
@@ -244,6 +412,35 @@ class SelectionIntegrationTests(unittest.TestCase):
         self.assertEqual(len([x for x in solver.calls if data(x)['question_id'] == 'md_1_q_1']), 0)
         self.assertTrue(next(x for x in child['markdown_results'] if x['question_id']=='md_1_q_1')['solver_reused'])
 
+    def test_unstarted_formatter_resumes_selected_python_text_without_solver_or_judge_calls(self):
+        from eth_harness.markdown_subquestion_runs import _pending_format, _refresh
+        from eth_harness.solver_retry_policy import continuous_retry_candidates
+        parent, *_ = self.solve(python=True)
+        qid = 'md_1_q_3'  # An independent leaf; unrelated saved answers stay exact.
+        question = next(question for question in parent['subquestion_plan']['questions'] if question['id'] == qid)
+        results = {result['question_id']: result for result in parent['markdown_results']}
+        results[qid] = _pending_format(question, outcome_request(parent['answer_selection_results'][qid]), [])
+        parent.update(status='truncated', error='Synthetic unfinished formatter')
+        _refresh(parent, results, self.store)
+        self.store._write(parent)
+        parent = self.store.run(parent['id'])
+        candidate = next(row for row in continuous_retry_candidates(parent) if row['question_id'] == qid)
+        self.assertEqual((candidate['eligible'], candidate['code']), (True, 'saved_formatter'))
+        solver, judge, formatter = PythonSolver(), Judge(), Formatter()
+        solver.temperature = .7
+        client = make_python_exam_client(solver, Tool())
+        child = self.store.run(self.store.retry_run(parent['id'], client, question_id=qid,
+                              formatter_client=formatter, judge_client=judge))
+        self.assertEqual(solver.calls, [])
+        self.assertEqual(judge.calls, [])
+        self.assertEqual(len(formatter.calls), 1)
+        self.assertEqual(child['answer_selection_results'], parent['answer_selection_results'])
+        self.assertEqual(child['python_counts'], parent['python_counts'])
+        self.assertEqual(child['status'], 'ok')
+        self.assertEqual([row for row in child['markdown_results'] if row['question_id'] != qid],
+                         [row for row in parent['markdown_results'] if row['question_id'] != qid])
+        self.assertEqual(self.store.run(parent['id']), parent)
+
     def test_checkpoint_failure_releases_other_workers_and_keeps_completed_candidate(self):
         original = self.store._write
         fired, errors = [], []
@@ -277,8 +474,7 @@ class SelectionIntegrationTests(unittest.TestCase):
         for prior, now in zip(retained, current):
             if prior['attempts']:
                 self.assertEqual(prior, now)
-        missing = sum(not slot['attempts'] for slot in retained)
-        self.assertEqual(len([call for call in solver.calls if data(call)['question_id']==qid]), missing)
+        self.assertEqual(len([call for call in solver.calls if data(call)['question_id']==qid]), 0)
 
     def test_public_run_entrypoint_freezes_config_and_factory_model(self):
         markdown, whole, targets = numbered_exam(1)

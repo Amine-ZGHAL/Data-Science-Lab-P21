@@ -16,6 +16,7 @@ _BASE_MODELS = {"solver_model": BASE_QWEN_MODEL, "formatter_model": BASE_QWEN_MO
 
 
 def _supported_source(record):
+    from .markdown_subquestions import NUMBERED_POLICIES
     plan = record.get("subquestion_plan")
     return (record.get("model") == BASE_QWEN_MODEL
             and record.get("formatter_model") == BASE_QWEN_MODEL
@@ -23,7 +24,7 @@ def _supported_source(record):
             and record.get("python_policy") == "qwen-python-persistent-v3"
             and record.get("execution_mode") == "markdown_subquestions"
             and record.get("answer_formatting_policy") == "verbatim-answer-format-v1"
-            and isinstance(plan, dict) and plan.get("policy") == "markdown-numbered-groups-v1")
+            and isinstance(plan, dict) and plan.get("policy") in NUMBERED_POLICIES)
 
 
 def validate_question_model_overrides(record):

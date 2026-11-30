@@ -248,6 +248,55 @@ class BatchMissingAuthorizationTests(unittest.TestCase):
         self.assertEqual(["A", "B", "C"], [row["question_id"] for row in rows])
         self.assertNotIn(SECRET, json.dumps(rows))
 
+    def empty_candidate_placeholders(self):
+        from eth_harness.answer_selection import outcome_request
+        from eth_harness.markdown_subquestion_runs import _pending_format
+        from test_unattempted_solver_structure import empty_selection_run
+        template = empty_selection_run()
+        self.run.update(answer_selection=deepcopy(template["answer_selection"]), answer_selection_results={})
+        self.record["answer_selection"] = deepcopy(template["answer_selection"])
+        for question in self.run["subquestion_plan"]["questions"][1:]:
+            question.update(parent_id="md_2", problem="2", subproblem="2.1")
+            checkpoint = deepcopy(template["answer_selection_results"]["md_2_q_1"])
+            checkpoint["judge_model"] = self.run["model"]
+            self.run["answer_selection_results"][question["id"]] = checkpoint
+            self.run["markdown_results"].append(_pending_format(question, outcome_request(checkpoint), []))
+        self.item["solver"] = _solver_summary(self.run)
+        self.manager._save(self.record)
+
+    def test_empty_candidate_placeholders_run_once_and_keep_saved_answers_grades(self):
+        from test_answer_selection import request
+        self.empty_candidate_placeholders()
+        original = deepcopy(self.run)
+        old_grades = deepcopy(self.previous)
+        self.authorize()
+        accepted = self.current()
+        self.assertEqual(accepted, self.authorize()["items"][0])
+        self.manager.tick()
+        for job_id, target in (("2", "A"), ("3", "B"), ("4", "C")):
+            child = self.finish_target(job_id)
+            child["markdown_results"] = [part for part in child["markdown_results"]
+                if part["question_id"] != target or part["api_calls"] > 0]
+            checkpoint = child["answer_selection_results"][target]
+            checkpoint["candidates"][0]["attempts"].append(request())
+            checkpoint.update(selected_candidate=1, selection_method="sole_candidate")
+            self.manager.tick()
+        self.assertEqual({"saved": 1, "A": 1, "B": 1, "C": 1}, self.current()["solver_attempt_counts"])
+        self.assertEqual({"saved": 1}, self.current()["grading_attempt_counts"])
+        self.assertEqual(self.run, original)
+        self.assertEqual(self.previous, old_grades)
+        self.assertEqual(("continuation", {"run_id": child["id"], "assessment_id": self.previous["id"]}), self.app.calls[-1])
+        self.authorize()
+        self.assertEqual(["A", "B", "C"], [payload["question_id"] for kind, payload in self.app.calls if kind == "solver_retry"])
+
+    def test_empty_candidate_placeholder_still_requires_zero_counts_and_idle_scope(self):
+        self.empty_candidate_placeholders()
+        self.item["solver_attempt_counts"]["A"] = 1
+        self.assert_rejected_unchanged()
+        self.item["solver_attempt_counts"].pop("A")
+        self.app.jobs["foreign"] = {"status": "running", "source_run_id": self.run["id"]}
+        self.assert_rejected_unchanged()
+
 
 if __name__ == "__main__":
     unittest.main()

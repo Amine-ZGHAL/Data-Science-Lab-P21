@@ -7,6 +7,48 @@ from test_ui import UIHTTPTests
 
 
 class BatchHTTPTests(UIHTTPTests):
+    def test_parent_point_diagnostics_require_authentication(self):
+        diagnostic = {"eligible": False, "reasons": ["inventory_answer_mismatch"], "group_counts": {}}
+        self.app.point_resolution_diagnostics = Mock(return_value=diagnostic)
+        path = "/api/assessment-point-resolution-candidates/assessment_fixture"
+        for authenticated, headers in ((False, {}), (True, {"Origin": "https://example.invalid"})):
+            status, _, body = self.request(path, authenticated=authenticated, headers=headers)
+            self.assertEqual(status, 400)
+            self.assertNotIn(self.app.token.encode(), body)
+        self.app.point_resolution_diagnostics.assert_not_called()
+        status, _, body = self.request(path)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), diagnostic)
+        self.app.point_resolution_diagnostics.assert_called_once_with("assessment_fixture")
+
+    def test_parent_point_resolution_is_authenticated_and_content_free(self):
+        payload = {"batch_id": "batch_fixture", "item_ids": ["entry"]}
+        path = "/api/exam-batches-point-resolution"
+        self.manager.resolve_points.return_value = {"id": "batch_fixture", "status": "running"}
+        for authenticated, headers, data in (
+            (False, {}, payload), (True, {"Origin": "https://example.invalid"}, payload),
+            (True, {}, {**payload, "answer": "SYNTHETIC_PRIVATE_ANSWER"}),
+        ):
+            status, _, body = self.request(path, "POST", data, authenticated=authenticated, headers=headers)
+            self.assertEqual(status, 400)
+            self.assertNotIn(b"SYNTHETIC_PRIVATE_ANSWER", body)
+        self.manager.resolve_points.assert_not_called()
+        status, _, body = self.request(path, "POST", payload)
+        self.assertEqual(status, 200)
+        self.manager.resolve_points.assert_called_once_with(payload)
+        self.assertEqual(json.loads(body), self.manager.resolve_points.return_value)
+
+    def test_manual_parent_point_resolution_uses_authenticated_job_route(self):
+        self.app.resolve_exam_points = Mock(return_value={"job_id": "point_job"})
+        payload = {"assessment_id": "assessment_fixture"}
+        path = "/api/assessment-point-resolution"
+        status, _, _ = self.request(path, "POST", payload, authenticated=False)
+        self.assertEqual(status, 400)
+        self.app.resolve_exam_points.assert_not_called()
+        status, _, body = self.request(path, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"job_id": "point_job"})
+
     def setUp(self):
         super().setUp()
         self.manager = Mock()
@@ -20,6 +62,9 @@ class BatchHTTPTests(UIHTTPTests):
         self.manager.retry_unfinished_solving.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.retry_failed_grading.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.enable_continuous_grading.return_value = {"id": "batch_fixture", "grading_retry_policy": "until_graded"}
+        self.manager.enable_continuous_solving.return_value = {
+            "id": "batch_fixture", "solver_retry_policy": "until_solved_except_504",
+        }
         self.manager.solver_retry_candidates.return_value = {
             "batch_id": "batch_fixture", "eligible_count": 1, "excluded_504_count": 1,
         }
@@ -29,6 +74,38 @@ class BatchHTTPTests(UIHTTPTests):
         }
         self.manager.authorize_missing_solving.return_value = {"id": "batch_fixture", "status": "running"}
         self.manager.authorize_diagnostic_solving.return_value = {"id": "batch_fixture", "status": "running"}
+
+    def test_continuous_solver_policy_requires_local_session_and_exact_opt_in(self):
+        path = "/api/exam-batches-solver-retry-policy"
+        payload = {"batch_id": "batch_fixture", "solver_retry_policy": "until_solved_except_504"}
+        for authenticated, headers, data in (
+            (False, {}, payload),
+            (True, {"Origin": "https://example.invalid"}, payload),
+            (True, {"Sec-Fetch-Site": "cross-site"}, payload),
+            (True, {"Host": "localhost:8765"}, payload),
+            (True, {}, {"batch_id": "batch_fixture"}),
+            (True, {}, {**payload, "solver_retry_policy": "bounded"}),
+            (True, {}, {**payload, "reset_attempts": True}),
+            (True, {}, {**payload, "answer": "SYNTHETIC-PRIVATE-ANSWER"}),
+        ):
+            status, _, body = self.request(path, "POST", data, authenticated=authenticated, headers=headers)
+            self.assertEqual(status, 400)
+            self.assertNotIn(self.app.token.encode(), body)
+            self.assertNotIn(b"SYNTHETIC-PRIVATE-ANSWER", body)
+        self.manager.enable_continuous_solving.assert_not_called()
+        for _ in range(2):
+            status, headers, body = self.request(path, "POST", payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertEqual(json.loads(body), self.manager.enable_continuous_solving.return_value)
+        self.assertEqual(self.manager.enable_continuous_solving.call_args_list, [call(payload), call(payload)])
+
+    def test_continuous_solver_policy_does_not_expose_private_errors(self):
+        self.manager.enable_continuous_solving.side_effect = RuntimeError("SYNTHETIC-PRIVATE-ERROR")
+        payload = {"batch_id": "batch_fixture", "solver_retry_policy": "until_solved_except_504"}
+        status, _, body = self.request("/api/exam-batches-solver-retry-policy", "POST", payload)
+        self.assertEqual(status, 400)
+        self.assertNotIn(b"SYNTHETIC-PRIVATE-ERROR", body)
 
     def test_diagnostic_solver_retry_requires_local_session_and_exact_selection(self):
         path = "/api/exam-batches-solver-diagnostics"

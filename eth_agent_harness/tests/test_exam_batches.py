@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from eth_harness.exam_batches import BatchManager, _new_solver_requests, _solver_summary, _usage
-from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY
+from eth_harness.solver_inputs import DEFAULT_SOLVER_INPUT_POLICY
 from eth_harness.storage import HarnessError
 
 
@@ -129,7 +129,7 @@ class App:
         return {"job_id": identifier}
 
     def start_exam_run(self, payload, *, python_policy=None,
-                       solver_input_policy=COMPACT_SOLVER_INPUT_POLICY):
+                       solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY):
         return self._start("solver", {**payload,
             **({"python_policy": python_policy} if python_policy is not None else {}),
             **({"solver_input_policy": solver_input_policy} if solver_input_policy is not None else {})})
@@ -238,7 +238,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual("queued_grading", current["items"][0]["status"])
         self.assertEqual("solving", current["items"][1]["status"])
         self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "m2",
-                                     "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY}), self.app.calls[-1])
+                                     "solver_input_policy": DEFAULT_SOLVER_INPUT_POLICY}), self.app.calls[-1])
 
     def test_continuous_grading_never_removes_solver_attempt_limit(self):
         batch = self.create(grading_retry_policy="until_graded")
@@ -259,7 +259,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([], batch["items"][0]["grading_history"])
         self.manager.tick()
         self.assertEqual(("solver", {"exam_id": EXAM_A, "model": "invented-model",
-                                     "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY}), self.app.calls[-1])
+                                     "solver_input_policy": DEFAULT_SOLVER_INPUT_POLICY}), self.app.calls[-1])
         self.app.finish_solver("1")
         self.manager.tick()
         self.assertEqual(("grader", {"run_id": "run_" + "0" * 31 + "1",
@@ -308,7 +308,7 @@ class BatchTests(unittest.TestCase):
 
     @staticmethod
     def solver_parts(run, statuses, *, dependencies=None,
-                     solver_input_policy=COMPACT_SOLVER_INPUT_POLICY):
+                     solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY):
         dependencies = dependencies or {}
         run["execution_mode"] = "markdown_subquestions"
         if solver_input_policy is not None:
@@ -639,7 +639,7 @@ class BatchTests(unittest.TestCase):
         self.manager.tick()
         run = self.app.finish_solver("1", status="failed", answers=False)
         run.update(execution_mode="markdown_subquestions", subquestion_plan=None, markdown_results=[],
-                   solver_input_policy=COMPACT_SOLVER_INPUT_POLICY)
+                   solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY)
         self.manager.tick()
         self.assertEqual(1, len(self.app.calls))
         self.assertEqual("failed", self.manager.get(batch["id"])["items"][0]["status"])

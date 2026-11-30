@@ -7,6 +7,16 @@
   const number = (value, digits = 1) => finite(value) ? value.toLocaleString(undefined, {maximumFractionDigits: digits}) : "—";
   const label = (value) => labels[value] || "Waiting";
   const shortModel = (model) => String(model || "Unknown model").split("/").at(-1);
+  const groupedScore = (score) => Number.isInteger(score?.grouped_parent_count) && score.grouped_parent_count > 0;
+  const estimatedScore = (score) => score?.scoring_basis === "grader_estimated";
+  const gradingUnits = (score, fallback = "parts") => groupedScore(score) ? "grading units" : fallback;
+  function scoringNotes(score) {
+    const notes = [];
+    if (groupedScore(score)) notes.push(`${score.grouped_parent_count} parent ${score.grouped_parent_count === 1 ? "question is" : "questions are"} graded as whole groups${Number.isInteger(score.original_question_count) ? ` across ${score.original_question_count} original answer parts` : ""}. Grading-unit counts do not mean every answer part was individually scored.`);
+    if (estimatedScore(score)) notes.push(`Provisional score · estimated point allocation. ${Number.isInteger(score.estimated_group_count) ? `${score.estimated_group_count} grading ${score.estimated_group_count === 1 ? "group uses" : "groups use"}` : "This score uses"} grader-estimated point allocations. Known printed totals and weights are preserved; estimates are not official marks.`);
+    if (Number.isInteger(score?.estimated_total_count) && score.estimated_total_count > 0) notes.push(`${score.estimated_total_count} parent ${score.estimated_total_count === 1 ? "maximum is" : "maxima are"} also estimated; this percentage does not use entirely official weights.`);
+    return notes;
+  }
   function runURL(item) {
     return item.run_id && item.exam_id ? `/#${new URLSearchParams({exam: item.exam_id, run: item.run_id})}` : null;
   }
@@ -20,6 +30,15 @@
       .map(([question_id, attempts]) => ({question_id, attempts, retries: attempts - 1}));
     const solver = counts("solver"), grading = counts("grading");
     return {solver, grading, solverTotal: solver.reduce((sum, item) => sum + item.retries, 0), gradingTotal: grading.reduce((sum, item) => sum + item.retries, 0)};
+  }
+  function retryPolicyText(batch, compact = false) {
+    const solver = batch.solver_retry_policy === "until_solved_except_504"
+      ? "Failed solver answers retry without an attempt cap, except confirmed HTTP 504 failures."
+      : "Failed solver questions get up to two retries, plus any explicitly authorized extra attempts.";
+    const grading = batch.grading_retry_policy === "until_graded"
+      ? "Failed, unfinished or unassessable grades retry without an attempt cap until a grade is obtained."
+      : "Failed grading answers get up to two retries after the initial attempt.";
+    return `${solver} ${grading}${compact ? "" : " Valid incorrect answers are kept. Successful answers, candidates and substantive grades are preserved. Retries share the request limit and preserve prior attempts. Missing answers or unknown point allocations can still leave the exam score incomplete."}`;
   }
   function itemLabel(item) {
     if (item?.retry_phase && !TERMINAL.has(item.status)) {
@@ -61,8 +80,9 @@
     const count = grading.reference_count, total = grading.total;
     if (!finite(count)) return {policy, status: "unknown", short: "Reference coverage unknown", text: "Solution PDF reference coverage is not recorded."};
     if (count <= 0) return {policy, status: "missing", short: "Solution references missing", text: "No official solution PDF references were supplied; this is not a solution-referenced score."};
-    if (finite(total) && total > 0 && count === total) return {policy, status: "ready", short: "Official solution PDF references", text: `Official solution PDF references supplied for all ${number(total, 0)} grading answers.`};
-    return {policy, status: "partial", short: "Partial solution references", text: `Official solution PDF references supplied for ${number(count, 0)}${finite(total) ? ` of ${number(total, 0)}` : ""} grading answers; full coverage is not confirmed.`};
+    const units = gradingUnits(item.score, "grading answers");
+    if (finite(total) && total > 0 && count === total) return {policy, status: "ready", short: "Official solution PDF references", text: `Official solution PDF references supplied for all ${number(total, 0)} ${units}.`};
+    return {policy, status: "partial", short: "Partial solution references", text: `Official solution PDF references supplied for ${number(count, 0)}${finite(total) ? ` of ${number(total, 0)}` : ""} ${units}; full coverage is not confirmed.`};
   }
   function sumKnown(values) {
     const known = values.filter(finite);
@@ -77,6 +97,8 @@
     const maximum = complete.reduce((total, item) => total + item.score.max_points, 0);
     return {
       total: (batch.exams || []).length, completed: complete.length,
+      estimatedRuns: complete.filter((item) => estimatedScore(item.score)).length,
+      groupedRuns: items.filter((item) => groupedScore(item.score)).length,
       mixedRuns: items.filter((item) => mixedEndpointText(item)).length,
       mean: complete.length ? complete.reduce((total, item) => total + item.score.percent, 0) / complete.length : null,
       weighted: complete.length && samePolicy && complete[0].score.policy === "provided_points" ? points / maximum * 100 : null,
@@ -96,10 +118,11 @@
   }
   function scoreText(item) {
     const score = item?.score;
-    if (completeScore(item || {})) return {main: `${number(score.percent)}%`, detail: `${number(score.points)} / ${number(score.max_points)} · provisional`, complete: true};
-    if (score?.points_are_subtotal && finite(score.points)) return {main: "Incomplete", detail: `${number(score.points)} / ${number(score.max_points)} subtotal`, complete: false};
+    const estimate = estimatedScore(score) ? " · estimated point allocation" : "";
+    if (completeScore(item || {})) return {main: `${number(score.percent)}%`, detail: `${number(score.points)} / ${number(score.max_points)} · provisional${estimate}`, complete: true};
+    if (score?.points_are_subtotal && finite(score.points)) return {main: "Incomplete", detail: `${number(score.points)} / ${number(score.max_points)} subtotal${estimate}`, complete: false};
     if (score?.status === "unavailable") return {main: "Score unavailable", detail: "Point allocations conflict", complete: false};
-    return {main: itemLabel(item), detail: score ? `${score.graded_count || 0} / ${score.total || 0} parts scored` : "No exam score yet", complete: false};
+    return {main: itemLabel(item), detail: score ? `${score.graded_count || 0} / ${score.total || 0} ${gradingUnits(score)} scored${estimate}` : "No exam score yet", complete: false};
   }
   function duration(seconds) {
     if (!finite(seconds)) return "—";
@@ -124,13 +147,13 @@
       const referencePolicies = new Set(runs.filter((item) => item.score).map((item) => item.grading_reference_policy || "available_materials"));
       if (referencePolicies.size > 1) warnings.push(`${exam.label || exam.exam_id}: current grades use different reference policies, so their scores are not directly comparable.`);
       const first = scores[0];
-      const differs = scores.some((score) => score.policy !== first.policy || score.total !== first.total ||
+      const differs = scores.some((score) => score.policy !== first.policy || score.scoring_basis !== first.scoring_basis || score.total !== first.total ||
         (finite(score.max_points) && finite(first.max_points) && Math.abs(score.max_points - first.max_points) > Math.max(1, score.max_points, first.max_points) * 1e-9));
       if (differs) warnings.push(`${exam.label || exam.exam_id}: models have different point allocations or question inventories, so their scores are not directly comparable.`);
     });
     return warnings;
   }
-  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, itemLabel, gradingReferences, mixedEndpointText, endpointRetryText};
+  const helpers = {runURL, completeScore, modelSummary, scoreText, duration, sumKnown, comparisonWarnings, retrySummary, retryPolicyText, itemLabel, gradingReferences, mixedEndpointText, endpointRetryText, scoringNotes};
   if (typeof module !== "undefined" && module.exports) { module.exports = helpers; return; }
 
   const $ = (id) => document.getElementById(id);
@@ -198,7 +221,8 @@
         appendText(cell, "strong", display.main, display.complete ? "" : "batch-pending");
         appendText(cell, "small", display.detail);
         if (item?.score?.policy === "equal_weight") appendText(cell, "small", "Equal weight per question");
-        if (item?.score && item.score.status !== "complete") appendText(cell, "small", `${item.score.graded_count || 0} / ${item.score.total || 0} parts scored`);
+        if (item?.score && item.score.status !== "complete") appendText(cell, "small", `${item.score.graded_count || 0} / ${item.score.total || 0} ${gradingUnits(item.score)} scored`);
+        if (groupedScore(item?.score)) appendText(cell, "small", `${item.score.grouped_parent_count} whole-parent grading ${item.score.grouped_parent_count === 1 ? "group" : "groups"}`);
         if (item?.grading_reference_policy === "solution_pdf") appendText(cell, "small", gradingReferences(item).short);
         if (item) {
           const endpoints = endpointRetryText(item); if (endpoints) appendText(cell, "small", endpoints);
@@ -216,7 +240,9 @@
     (batch.models || []).forEach((model) => {
       const summary = modelSummary(batch, model), cell = node("td");
       appendText(cell, "strong", finite(summary.mean) ? `${number(summary.mean)}%` : "—");
-      appendText(cell, "small", `${summary.completed} / ${summary.total} complete scores`); row.append(cell);
+      appendText(cell, "small", `${summary.completed} / ${summary.total} complete scores`);
+      if (summary.estimatedRuns) appendText(cell, "small", `Includes ${summary.estimatedRuns} ${summary.estimatedRuns === 1 ? "score" : "scores"} with estimated point allocations`);
+      row.append(cell);
     });
     foot.append(row); table.append(foot);
   }
@@ -232,7 +258,9 @@
       const coverage = appendText(row, "td", `${summary.completed} / ${summary.total} complete`);
       if (finite(summary.weighted)) appendText(coverage, "small", `${number(summary.weighted)}% pooled points (${number(summary.points)} / ${number(summary.maximum)})`);
       if (summary.failedRuns) appendText(coverage, "small", `${summary.failedRuns} failed or interrupted runs`);
+      if (summary.estimatedRuns) appendText(coverage, "small", `${summary.estimatedRuns} complete scores use estimated point allocations`);
       const failed = appendText(row, "td", `${summary.solverFailed} solver · ${summary.graderFailed} grading`);
+      if (summary.groupedRuns) appendText(failed, "small", "Grouped assessments count grading units, including whole parent questions");
       if (summary.blocked) appendText(failed, "small", `${summary.blocked} blocked by earlier failures`);
       appendText(row, "td", `${summary.solverRetries} solver · ${summary.gradingRetries} grading`);
       appendText(row, "td", `${knownText(summary.input, (value) => number(value, 0))} / ${knownText(summary.output, (value) => number(value, 0))}`);
@@ -260,11 +288,11 @@
       }
       const endpoints = endpointRetryText(item); if (endpoints) appendText(card, "p", endpoints, "field-hint");
       appendText(card, "p", gradingReferences(item).text, "field-hint");
+      scoringNotes(item.score).forEach((text) => appendText(card, "p", text, "field-hint"));
       if (item.retry_phase && item.retry_question_id && !TERMINAL.has(item.status)) appendText(card, "p", `Retry target: ${item.retry_question_id}`, "field-hint");
       const retries = retrySummary(item);
       if (retries.solverTotal || retries.gradingTotal) {
-        const retryPolicy = batch.grading_retry_policy === "until_graded" ? "Solver failures get up to two retries; unresolved grades retry until a grade is obtained." : "At most two retries after the initial attempt for each failed part.";
-        appendText(card, "p", `Question retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading. ${retryPolicy}`, "field-hint");
+        appendText(card, "p", `Question retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading. ${retryPolicyText(batch, true)}`, "field-hint");
         const history = node("details", undefined, "batch-attempts"); appendText(history, "summary", "Attempt history");
         ["solver", "grading"].forEach((phase) => {
           retries[phase].forEach((retry) => appendText(history, "p", `${phase === "solver" ? "Solver" : "Grading"} ${retry.question_id}: ${retry.retries} ${retry.retries === 1 ? "retry" : "retries"} (${retry.attempts} attempts)`, "field-hint"));
@@ -281,9 +309,9 @@
         });
         card.append(history);
       }
-      if (grading) appendText(card, "p", `Grading: ${grading.completed_count || 0} / ${grading.total || 0} parts completed · ${grading.failed_count || 0} failed · ${grading.model || batch.grader_model}`, "field-hint");
+      if (grading) appendText(card, "p", `Grading: ${grading.completed_count || 0} / ${grading.total || 0} ${gradingUnits(item.score)} completed · ${grading.failed_count || 0} failed · ${grading.model || batch.grader_model}`, "field-hint");
       if (grading && finite(grading.reference_count)) {
-        appendText(card, "p", `${grading.reference_count} answers with supplied reference solutions · ${grading.rubric_count || 0} with grading criteria (may be generated from printed points).`, "field-hint");
+        appendText(card, "p", `${grading.reference_count} ${gradingUnits(item.score, "answers")} with supplied reference solutions · ${grading.rubric_count || 0} with grading criteria (may be generated from printed points).`, "field-hint");
         if (grading.reference_count === 0) appendText(card, "p", "No official reference solutions were used; automatic judgement is provisional.", "field-hint");
       }
       const modes = grading?.modes;
@@ -298,7 +326,8 @@
           const display = scoreText(prior);
           appendText(history, "p", `${index + 1}. ${previous.reference_policy === "solution_pdf" ? "Solution PDF policy" : "Available materials policy"} · ${display.main} · ${display.detail}`, "field-hint");
           appendText(history, "p", gradingReferences(prior).text, "field-hint");
-          if (previous.grading && finite(previous.grading.reference_count)) appendText(history, "p", `${previous.grading.reference_count} answers had supplied reference solutions.`, "field-hint");
+          scoringNotes(previous.score).forEach((text) => appendText(history, "p", text, "field-hint"));
+          if (previous.grading && finite(previous.grading.reference_count)) appendText(history, "p", `${previous.grading.reference_count} ${gradingUnits(previous.score, "answers")} had supplied reference solutions.`, "field-hint");
           if (previous.assessment_id) appendText(history, "p", `Saved assessment: ${previous.assessment_id}`, "field-hint");
           const grade = previous.grading;
           if (grade) appendText(history, "p", `Earlier grading usage: ${number(grade.usage?.input_tokens, 0)} input / ${number(grade.usage?.output_tokens, 0)} output tokens · ${number(grade.api_calls, 0)} calls · ${duration(grade.latency_seconds)} summed request time.`, "field-hint");
@@ -328,9 +357,7 @@
       referencePolicy.textContent = `Requested references: matching solution PDF pages for each problem, sent only to the grader. Full reference coverage recorded for ${ready} / ${batch.items?.length || 0} runs; other references are pending, incomplete or unavailable. Each assessment grades its run's saved solver answers. Any earlier grades are archived separately and excluded from the current scores.`;
     } else referencePolicy.textContent = "Reference policy: available grading materials. Official solution coverage is shown per run; answers without official references receive provisional automatic judgement.";
     $("batch-retry-policy").textContent = (batch.items || []).some((item) => item.solver_attempt_counts || item.grading_attempt_counts)
-      ? (batch.grading_retry_policy === "until_graded"
-        ? "Failed solver questions get up to two retries. Failed, unfinished or unassessable grading answers retry without an attempt cap until a grade is obtained. Valid incorrect answers are kept. Retries share the request limit and preserve prior attempts. Missing solver answers or unknown point allocations can still leave the exam score incomplete."
-        : "Failed solver questions and grading answers get up to two retries after the initial attempt. Valid incorrect answers are kept. Scores use the latest saved attempt; prior attempts stay in history.")
+      ? retryPolicyText(batch)
       : "No automatic retry metadata was saved for this experiment.";
     const summary = batch.summary || {}, progress = $("batch-progress"); progress.replaceChildren();
     [[summary.completed || 0, "complete"], [summary.active || 0, "active"], [summary.pending || 0, "queued"], [summary.partial || 0, "incomplete"], [(summary.failed || 0) + (summary.interrupted || 0), "failed / interrupted"]].forEach(([count, text]) => appendText(progress, "span", `${count} ${text}`));

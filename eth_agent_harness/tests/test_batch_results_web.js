@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const sourcePath = path.join(__dirname, "../eth_harness/web/batch-results.js");
-const {modelSummary, scoreText, runURL, sumKnown, comparisonWarnings, retrySummary, itemLabel, gradingReferences} = require(sourcePath);
+const {modelSummary, scoreText, runURL, sumKnown, comparisonWarnings, retrySummary, retryPolicyText, itemLabel, gradingReferences} = require(sourcePath);
 
 function score(points, max_points, extra = {}) {
   return {status: "complete", policy: "provided_points", points, max_points, percent: points / max_points * 100, ...extra};
@@ -17,6 +17,16 @@ function fixture(items, extra = {}) {
     items: items.map((item, index) => ({id: String(index), exam_id: index ? "two" : "one", model: "Invented/Model", status: "complete", ...item})),
     summary: {total: 2, completed: 2}, updated_at: "2026-01-01T00:00:00Z", ...extra};
 }
+
+test("solver and grading retry policies are displayed independently", () => {
+  const legacy = retryPolicyText({grading_retry_policy: "until_graded"});
+  assert.match(legacy, /solver questions get up to two retries/);
+  assert.doesNotMatch(legacy, /solver answers retry without an attempt cap/);
+  const continuous = retryPolicyText({solver_retry_policy: "until_solved_except_504", grading_retry_policy: "bounded"});
+  assert.match(continuous, /solver answers retry without an attempt cap, except confirmed HTTP 504/);
+  assert.match(continuous, /grading answers get up to two retries/);
+  assert.doesNotMatch(continuous, /solver questions get up to two retries/);
+});
 
 test("mean exam percentage differs from explicitly pooled official points", () => {
   const result = modelSummary(fixture([{score: score(10, 10)}, {score: score(0, 90)}]), "Invented/Model");
@@ -38,6 +48,33 @@ test("zero marks remain valid and mixed policies never pool incompatible units",
   assert.equal(scoreText(batch.items[0]).main, "0%");
   assert.equal(modelSummary(batch, "Invented/Model").mean, 50);
   assert.equal(modelSummary(batch, "Invented/Model").weighted, null);
+});
+
+test("estimated parent scores retain their warning in means and comparisons", () => {
+  const estimated = score(8, 10, {total: 2, grouped_parent_count: 1, original_question_count: 5,
+    scoring_basis: "grader_estimated", estimated_group_count: 1});
+  const batch = fixture([{exam_id: "one", score: estimated}, {exam_id: "one", score: score(7, 10, {total: 2})}]);
+  assert.match(scoreText(batch.items[0]).detail, /provisional · estimated point allocation/);
+  assert.equal(modelSummary(batch, "Invented/Model").estimatedRuns, 1);
+  assert.equal(modelSummary(batch, "Invented/Model").mean, 75);
+  assert.match(comparisonWarnings(batch)[0], /not directly comparable/);
+});
+
+test("grouped grading coverage is labelled as units, not separately scored answer parts", async () => {
+  const batch = fixture([{grading_reference_policy: "solution_pdf",
+    score: score(8, 10, {total: 2, grouped_parent_count: 1, original_question_count: 5,
+      scoring_basis: "grader_estimated", estimated_group_count: 1}),
+    grading: {completed_count: 2, total: 2, reference_count: 2, rubric_count: 2}}]);
+  const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  const runs = view.elements.get("batch-runs").textContent;
+  assert.match(runs, /Provisional score · estimated point allocation/);
+  assert.match(runs, /Grading: 2 \/ 2 grading units completed/);
+  assert.match(runs, /all 2 grading units/);
+  assert.match(runs, /1 parent question is graded as whole groups across 5 original answer parts/);
+  assert.match(runs, /estimates are not official marks/);
+  assert.doesNotMatch(runs, /2 answers with supplied reference solutions/);
+  assert.match(view.elements.get("batch-matrix").textContent, /Includes 1 score with estimated point allocations/);
 });
 
 test("unknown usage stays unknown; observed partial usage is marked partial", () => {
@@ -211,8 +248,8 @@ test("continuous grading policy shows uncapped unresolved retries while preservi
   assert.match(view.elements.get("batch-retry-policy").textContent, /without an attempt cap/);
   assert.match(view.elements.get("batch-retry-policy").textContent, /Valid incorrect answers are kept/);
   assert.match(view.elements.get("batch-retry-policy").textContent, /unknown point allocations/);
-  assert.match(view.elements.get("batch-runs").textContent, /Solver failures get up to two retries/);
-  assert.match(view.elements.get("batch-runs").textContent, /unresolved grades retry until a grade is obtained/);
+  assert.match(view.elements.get("batch-runs").textContent, /Failed solver questions get up to two retries/);
+  assert.match(view.elements.get("batch-runs").textContent, /unassessable grades retry without an attempt cap until a grade is obtained/);
 });
 
 test("official reference coverage is displayed per run and never inferred from policy alone", async () => {
@@ -275,8 +312,8 @@ function questionView() {
     assert.ok(declaration, `Missing app constant ${name}`);
     vm.runInContext(declaration[0], context);
   }
-  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "formattingRetry", "executionLabel", "markdownRunPreparation",
-    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderMarkdownSubquestionResults", "refreshState"]) {
+  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "sharedDiagramPlan", "formattingRetry", "executionLabel", "markdownRunPreparation",
+    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "diagramDescriptionDetails", "diagramContextOverview", "attachedDiagramContext", "renderMarkdownSubquestionResults", "refreshState"]) {
     const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
     assert.ok(start >= 0, `Missing app function ${name}`);
     const rest = source.slice(start + 1);

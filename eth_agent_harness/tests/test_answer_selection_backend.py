@@ -163,6 +163,41 @@ class SelectionAccountingTests(unittest.TestCase):
                 "usage": {"input_tokens": 10, "output_tokens": 4}, "latency_seconds": 0.2,
                 "api_calls": 1, "finish_reason": "stop", "response_diagnostics": None}
 
+    def test_sole_candidate_summary_saves_and_reloads_without_inventing_judge_calls(self):
+        from eth_harness.answer_selection import select_answer
+        from test_answer_selection import request
+
+        batch = self.create()
+        self.manager.tick()
+        run = self.app.finish_solver("1", execution_mode="markdown_subquestions")
+        judge = Mock(model="synthetic-solver")
+        chosen, checkpoint = select_answer(CONFIG, "Invented question", lambda index:
+            self.request("Unchanged saved answer") if index == 2 else request(status="failed"),
+            judge, solver_model="synthetic-solver")
+        judge.complete.assert_not_called()
+        run.update(answer_selection=deepcopy(CONFIG), answer_selection_results={"q1": checkpoint},
+                   answer_formatting_policy="verbatim-answer-format-v1", formatter_model=QWEN_SOLVER_MODEL,
+                   subquestion_plan={"policy": "markdown-numbered-groups-v1", "questions": [
+                       {"id": "q1", "answer_labels": ["a"], "depends_on": []}]},
+                   markdown_question_statuses={"1a": "ok"}, api_calls=4,
+                   markdown_results=[{"question_id": "q1", "status": "ok", "api_calls": 4,
+                                      "solver_request": chosen, "formatting": self.request("Invented formatting")}])
+        self.manager.tick()
+        self.assertEqual("grader", self.app.calls[-1][0])
+        current = self.manager.get(batch["id"])
+        counts = current["items"][0]["solver"]["answer_selection_counts"]
+        self.assertEqual(counts, {"groups": 1, "selected_groups": 1, "successful_candidates": 1,
+                                  "candidate_attempts": 3, "judge_calls": 0,
+                                  "solver_api_calls": 3, "judge_api_calls": 0})
+        self.assertEqual(current["items"][0]["attempts"]["solver"][-1]["api_calls"], 4)
+        restored = BatchManager(self.app, autostart=False)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.get(batch["id"])["items"][0]["solver"]["answer_selection_counts"], counts)
+        invalid = deepcopy(self.manager._records[batch["id"]])
+        invalid["items"][0]["solver"]["answer_selection_counts"]["successful_candidates"] = 0
+        with self.assertRaises(HarnessError):
+            BatchManager._validate(invalid, batch["id"])
+
     def test_judge_and_format_retries_count_new_calls_only_and_keep_safe_summary(self):
         from eth_harness.answer_selection import select_answer
         from eth_harness.client import Completion

@@ -7,7 +7,7 @@ import unittest
 
 from eth_harness.exam_batches import BatchManager, PYTHON_GRADER_MODEL, _solver_summary, _check_solver_pipeline
 from eth_harness.python_solver import LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
-from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY
+from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY, DEFAULT_SOLVER_INPUT_POLICY
 from eth_harness.storage import HarnessError
 from test_exam_batches import App, EXAM_A, SECRET
 
@@ -49,7 +49,7 @@ class PythonBatchTests(unittest.TestCase):
         self.assertEqual(("solver", {"exam_id": EXAM_A, "model": QWEN_SOLVER_MODEL,
                                      "solver_pipeline": "qwen_python",
                                      "python_policy": PYTHON_SOLVER_POLICY,
-                                     "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY,
+                                     "solver_input_policy": DEFAULT_SOLVER_INPUT_POLICY,
                                      "python_settings": {"max_model_calls": 4, "max_python_calls": 2}}), self.app.calls[0])
         run = self.finish_python_solver("1")
         self.manager.tick()
@@ -77,7 +77,7 @@ class PythonBatchTests(unittest.TestCase):
         restarted.tick()
         self.assertEqual(("solver", {"exam_id": EXAM_A, "model": PYTHON_GRADER_MODEL,
                                      "solver_pipeline": "deepseek_python", "python_policy": PYTHON_SOLVER_POLICY,
-                                     "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY,
+                                     "solver_input_policy": DEFAULT_SOLVER_INPUT_POLICY,
                                      "python_settings": {"max_model_calls": 8, "max_python_calls": 6}}), self.app.calls[0])
         run = self.finish_python_solver("1")
         restarted.tick()
@@ -135,17 +135,36 @@ class PythonBatchTests(unittest.TestCase):
         expected = {"max_model_calls": 8, "max_python_calls": 6}
         self.assertEqual(expected, batch["python_settings"])
         self.assertEqual(PYTHON_SOLVER_POLICY, batch["python_policy"])
-        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, batch["solver_input_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, batch["solver_input_policy"])
         restarted = BatchManager(self.app, autostart=False)
         self.addCleanup(restarted.close)
         restored = restarted.get(batch["id"])
         self.assertEqual("qwen_python", restored["solver_pipeline"])
         self.assertEqual(expected, restored["python_settings"])
-        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, restored["solver_input_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, restored["solver_input_policy"])
         restarted.tick()
         self.assertEqual(expected, self.app.calls[0][1]["python_settings"])
         self.assertEqual(PYTHON_SOLVER_POLICY, self.app.calls[0][1]["python_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, self.app.calls[0][1]["solver_input_policy"])
+
+    def test_saved_compact_v1_campaign_keeps_original_inputs_after_default_upgrade(self):
+        batch = self.create()
+        self.assertEqual("compact-v2", batch["solver_input_policy"])
+        frozen = self.manager._records[batch["id"]]
+        frozen["solver_input_policy"] = COMPACT_SOLVER_INPUT_POLICY
+        self.manager._save(frozen)
+        restarted = BatchManager(self.app, autostart=False)
+        self.addCleanup(restarted.close)
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY,
+                         restarted.get(batch["id"])["solver_input_policy"])
+        restarted.tick()
         self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, self.app.calls[0][1]["solver_input_policy"])
+        run = self.finish_python_solver("1")
+        restarted.tick()
+        current = restarted.get(batch["id"])
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, current["items"][0]["solver"]["solver_input_policy"])
+        self.assertEqual("grading", current["items"][0]["status"])
+        self.assertEqual(run["id"], current["items"][0]["run_id"])
 
     def test_saved_persistent_v2_dispatch_and_summary_remain_frozen_after_default_upgrade(self):
         batch = self.create()
@@ -225,11 +244,11 @@ class PythonBatchTests(unittest.TestCase):
                                          "models": ["ordinary-model"], "grader_model": "ordinary-grader", **extra})
             self.assertNotIn("solver_pipeline", batch)
             self.assertNotIn("python_settings", batch)
-            self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, batch["solver_input_policy"])
+            self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, batch["solver_input_policy"])
             self.assertEqual("available_materials", batch["reference_policy"])
         self.manager.tick()
         self.assertEqual([("solver", {"exam_id": EXAM_A, "model": "ordinary-model",
-                                      "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY})] * 2, self.app.calls)
+                                      "solver_input_policy": DEFAULT_SOLVER_INPUT_POLICY})] * 2, self.app.calls)
         with self.assertRaises(HarnessError):
             self.manager.create({"name": "Bad baseline", "exam_ids": [EXAM_A], "models": ["ordinary-model"],
                                  "grader_model": "ordinary-grader", "python_settings": {"max_model_calls": 8, "max_python_calls": 6}})

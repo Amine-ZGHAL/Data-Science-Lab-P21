@@ -132,7 +132,7 @@ def _weights(inventory, maxima):
     return policy, weights, maximum, incomplete, conflicts, warnings
 
 
-def build_exam_score(inventory: list, results: list) -> dict:
+def build_exam_score(inventory: list, results: list, *, grouped_scoring=None) -> dict:
     """Score automatically; review flags remain informational, never an approval gate.
 
     New point groups retain parent totals and incomplete allocations. Equal
@@ -205,8 +205,22 @@ def build_exam_score(inventory: list, results: list) -> dict:
         warnings.append("Printed points and rubric totals conflict; an exam score cannot be calculated.")
     elif status == "incomplete":
         warnings.append("Some answers remain unscored. Any points shown are a subtotal; the exam percentage is unavailable.")
-    return {"status": status, "label": "Provisional exam score", "policy": policy,
+    score = {"status": status, "label": "Provisional exam score", "policy": policy,
             "points": points, "max_points": maximum,
             "percent": (points / maximum) * 100 if status == "complete" else None,
             "total": len(items), **counts, "points_are_subtotal": status == "incomplete" and points is not None,
             "review_required": True, "warnings": warnings, "items": items}
+    if grouped_scoring is not None:
+        from .estimated_points import validate_grouped_scoring
+        grouped = validate_grouped_scoring(grouped_scoring)
+        score.update(label="Provisional score · estimated point allocation",
+                     scoring_basis="grader_estimated",
+                     estimated_group_count=len(grouped["groups"]),
+                     grouped_parent_count=len(grouped["groups"]),
+                     original_question_count=len(grouped["original_inventory"]),
+                     estimated_total_count=sum(group["total_basis"] == "estimated"
+                                               for group in grouped["groups"]))
+        score["warnings"].append("Some parent questions use grader-estimated point allocations, not an official subpart rubric.")
+        if score["estimated_total_count"]:
+            score["warnings"].append("Some whole-question maxima are also grader estimates; the resulting exam percentage is not an official weighted score.")
+    return score

@@ -29,6 +29,8 @@ from .retry_models import effective_question_model, QWEN_FP8_MODEL
 from .solver_inputs import (COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
                             COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM,
                             COMPACT_SUBQUESTION_SOLVER_SYSTEM,
+                            CONCISE_SOLVER_INPUT_POLICY, CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                            CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM, CONCISE_SUBQUESTION_SOLVER_SYSTEM,
                             validate_solver_input_policy)
 from .structured_exams import validate_questions
 
@@ -105,6 +107,16 @@ def _questions(record):
     return (record.get("subquestion_plan") or {}).get("questions", [])
 
 
+def _diagram_inputs(record, question):
+    """Project only the new plan's frozen diagram context onto model inputs."""
+    from .markdown_subquestions import DIAGRAM_POLICY
+    from .diagram_descriptions import attached_diagrams, strip_diagram_descriptions
+    plan = record.get("subquestion_plan") or {}
+    if plan.get("policy") != DIAGRAM_POLICY:
+        return lambda text: text, []
+    return (lambda text: strip_diagram_descriptions(text, plan)), attached_diagrams(plan, question)
+
+
 def _answer_targets(question):
     """Keep stable grading identities independent of request grouping and order."""
     if "answer_labels" not in question:
@@ -124,6 +136,8 @@ def _target_images(record, question):
     related = [question, *_ancestors(_questions(record), question["id"])]
     source = record["markdown_split"]["context"] + "\n" + "\n".join(
         item["context"] + "\n" + item["markdown"] for item in related)
+    clean, descriptions = _diagram_inputs(record, question)
+    source = clean(source) + "\n" + "\n".join(item["text"] for item in descriptions)
     return [image for image in snapshots if "](" + image["path"] + ")" in source]
 
 
@@ -185,12 +199,16 @@ def _inventory(record):
     for target in plan["questions"]:
         identifier, parent = target["id"], target["parent_id"]
         snapshots = _target_images(record, target)
-        prior = [question["markdown"] for question in _ancestors(plan["questions"], identifier)]
+        clean, descriptions = _diagram_inputs(record, target)
+        prior = [clean(question["markdown"]) for question in _ancestors(plan["questions"], identifier)]
+        diagram_context = ("Shared diagram descriptions (verbatim source):\n\n" +
+                           "\n\n".join(item["text"] for item in descriptions)) if descriptions else ""
         context = "\n\n".join(part for part in (
-            target["context"], "Related prerequisite statements:\n" + "\n\n".join(prior) if prior else "") if part.strip())
+            clean(target["context"]), "Related prerequisite statements:\n" + "\n\n".join(prior) if prior else "",
+            diagram_context) if part.strip())
         for answer in _answer_targets(target):
             child_id = answer["id"]
-            statement = target["markdown"]
+            statement = clean(target["markdown"])
             if "answer_labels" in target:
                 focus = "problem " + answer["problem"]
                 if answer["subproblem"]:
@@ -208,7 +226,7 @@ def _inventory(record):
                 and result.get("error") == FORMATTING_PENDING) else result["status"])
     warnings = [*record["markdown_split"]["warnings"], *plan["warnings"]]
     document = validate_questions({"schema_version": 1, "exam_id": record["exam_id"],
-                                   "review_required": True, "context": record["markdown_split"]["context"],
+                                   "review_required": True, "context": clean(record["markdown_split"]["context"]),
                                    "warnings": [*warnings[:199], PLAN_WARNING],
                                    "questions": questions})
     return document, images, groups, statuses
@@ -354,6 +372,15 @@ def _solver_prompt(record, question, context):
     data = {"question_id": question["id"], "problem": question["problem"], "subproblem": question["subproblem"],
             "shared_context": record["markdown_split"]["context"], "context": question["context"],
             "subquestion_markdown": question["markdown"], "previous_answers": deepcopy(context)}
+    clean, descriptions = _diagram_inputs(record, question)
+    for field in ("shared_context", "context", "subquestion_markdown"):
+        data[field] = clean(data[field])
+    for previous in data["previous_answers"]:
+        previous["question"] = clean(previous["question"])
+    if descriptions:
+        data["diagram_descriptions"] = [{key: item[key] for key in
+                                        ("id", "text", "start_line", "end_line", "source_pages")}
+                                       for item in descriptions]
     system = MARKDOWN_SUBQUESTION_SOLVER_SYSTEM
     if "answer_labels" in question:
         data["answer_labels"] = list(question["answer_labels"])
@@ -362,7 +389,8 @@ def _solver_prompt(record, question, context):
         else:
             data["expected_answers"] = _answer_targets(question)
             system = MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM
-    compact = validate_solver_input_policy(record.get("solver_input_policy")) is not None
+    input_policy = validate_solver_input_policy(record.get("solver_input_policy"))
+    compact = input_policy is not None
     if compact:
         # Only project the wire payload. Saved source plans and dependency
         # histories remain exact and are validated independently of this format.
@@ -381,6 +409,10 @@ def _solver_prompt(record, question, context):
         system = (COMPACT_SUBQUESTION_SOLVER_SYSTEM if "answer_labels" not in question else
                   COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM if record.get("answer_formatting_policy") else
                   COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM)
+        if input_policy == CONCISE_SOLVER_INPUT_POLICY:
+            system = (CONCISE_SUBQUESTION_SOLVER_SYSTEM if "answer_labels" not in question else
+                      CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM if record.get("answer_formatting_policy") else
+                      CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM)
     images = _target_images(record, question)
     content = multimodal_content(json.dumps(data, ensure_ascii=False, allow_nan=False,
                                            **({"separators": (",", ":")} if compact else {})), images)
@@ -597,13 +629,18 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
 def run_subquestions(store, record, solver_client, splitter_client=None, *, preparation_factory=None,
                      saved_preparation_factory=None, image_inventory=None, progress=None,
                      concurrency=MAX_SOLVER_CONCURRENCY, numbered_groups=False,
-                     formatter_client=None, formatter_factory=None, judge_client=None, judge_factory=None):
+                     formatter_client=None, formatter_factory=None, judge_client=None, judge_factory=None,
+                     frozen_coarse=None):
     """Reuse source plans, then solve each target with only related prior work."""
     from .markdown_split_store import MarkdownSplitStore
     from .markdown_splitter import split_markdown
-    from .markdown_subquestions import NUMBERED_POLICY, POLICY, prepare_subquestions
+    from .markdown_subquestions import NUMBERED_POLICY, NUMBERED_POLICIES, POLICY, prepare_subquestions
     if type(numbered_groups) is not bool:
         raise HarnessError("Choose a valid numbered-subquestion execution mode.")
+    planning_policy = record.get("requested_subquestion_policy", NUMBERED_POLICY if numbered_groups else POLICY)
+    if ((numbered_groups and planning_policy not in NUMBERED_POLICIES)
+            or (not numbered_groups and planning_policy != POLICY)):
+        raise HarnessError("Use the saved subquestion preparation policy.")
     if type(concurrency) is not int or not 1 <= concurrency <= MAX_SOLVER_CONCURRENCY:
         raise HarnessError("Choose one to four simultaneous solver requests.")
     if formatter_client is not None or formatter_factory is not None:
@@ -648,7 +685,12 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
 
     if progress:
         progress("Checking reusable whole-problem and subquestion source plans")
-    entry, cache_hit = MarkdownSplitStore(store.root).resolve(record["exam_markdown"], coarse_preparation)
+    if frozen_coarse is not None:
+        from .markdown_splitter import validate_split
+        validate_split(record["exam_markdown"], frozen_coarse["split"])
+        entry, cache_hit = deepcopy(frozen_coarse), True
+    else:
+        entry, cache_hit = MarkdownSplitStore(store.root).resolve(record["exam_markdown"], coarse_preparation)
     split, preparation = deepcopy(entry["split"]), deepcopy(entry["preparation"])
     reused = split is not None and (cache_hit or entry["origin_run_id"] != record["id"])
     record.pop("split_reused_from", None)
@@ -669,7 +711,7 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         return record["id"]
     planned = prepare_subquestions(store.root, record["exam_markdown"], split, client_factory=structuring_client,
                                    origin_run_id=record["id"], progress=progress,
-                                   policy=NUMBERED_POLICY if numbered_groups else POLICY)
+                                   policy=planning_policy)
     record.update(subquestion_plan=planned["plan"], subquestion_preparation=planned["preparation"],
                   subquestion_structuring_model=planned["structuring_model"])
     if planned["preparation"]["source"] == "cached":
@@ -681,6 +723,14 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         store._write(record)
         return record["id"]
     record["solver_concurrency"] = min(concurrency, len(_questions(record)))
+    if (planned["plan"].get("diagram_coverage") or {}).get("status") == "blocked":
+        error = "Figure descriptions have missing or ambiguous question mappings. Review the saved diagram coverage and prepare a new run; no solver requests were sent."
+        record.update(markdown_question_images={group["id"]: [] for group in split["questions"]},
+                      markdown_preflight_error=error, status="failed", error=error,
+                      latency_seconds=round(time.monotonic() - started, 4))
+        refresh_inventory(record)
+        store._write(record)
+        return record["id"]
     try:
         record["markdown_question_images"] = _linked_images(split, available)
     except HarnessError:
@@ -828,9 +878,9 @@ def validate_subquestion_run(record):
     formatting_policy = record.get("answer_formatting_policy")
     if formatting_policy is not None:
         from .answer_formatter import POLICY as FORMAT_POLICY
-        from .markdown_subquestions import NUMBERED_POLICY
+        from .markdown_subquestions import NUMBERED_POLICIES
         if (formatting_policy != FORMAT_POLICY or not _model(record.get("formatter_model"))
-                or (plan is not None and plan["policy"] != NUMBERED_POLICY)):
+                or (plan is not None and plan["policy"] not in NUMBERED_POLICIES)):
             raise HarnessError("Invalid saved answer-formatting policy or model.")
     elif "formatter_model" in record:
         raise HarnessError("A saved formatter model requires its formatting policy.")
@@ -861,6 +911,11 @@ def validate_subquestion_run(record):
     elif plan is not None or record.get("subquestion_preparation") is not None:
         raise HarnessError("Subquestions require a saved whole-problem split.")
     preflight = record.get("markdown_preflight_error")
+    requested = record.get("requested_subquestion_policy")
+    if requested is not None:
+        from .markdown_subquestions import NUMBERED_POLICIES
+        if requested not in NUMBERED_POLICIES or (plan is not None and plan["policy"] != requested):
+            raise HarnessError("The saved plan differs from its requested preparation policy.")
     if plan is None:
         if (results or selection_checkpoints or record["answers"] or record.get("markdown_question_images") != {}
                 or record.get("question_images") not in (None, {}) or preflight is not None
@@ -870,6 +925,8 @@ def validate_subquestion_run(record):
             raise HarnessError("Invalid failed subquestion preparation status.")
     else:
         validate_plan(record["exam_markdown"], split, plan)
+        if (plan.get("diagram_coverage") or {}).get("status") == "blocked" and preflight is None:
+            raise HarnessError("Unresolved diagram coverage cannot be used for solving.")
         if materialize_metadata(record["exam_markdown"], split,
                                 _object(record["subquestion_preparation"]["raw_response"]), policy=plan["policy"]) != plan:
             raise HarnessError("The subquestion plan differs from its saved model response.")
@@ -975,7 +1032,8 @@ def validate_selection_ancestry(parent, child):
         raise HarnessError("A retry cannot change its saved answer-selection policy.")
     frozen = ("model", "formatter_model", "solver_pipeline", "python_policy", "python_settings", "solver_input_policy",
               "execution_mode", "answer_formatting_policy", "reasoning_effort", "exam_id", "exam_sha256",
-              "exam_markdown", "markdown_split", "subquestion_plan", "markdown_question_images", "budget")
+              "exam_markdown", "markdown_split", "subquestion_plan", "markdown_question_images", "budget",
+              "requested_subquestion_policy")
     target = (child.get("retried_part") or {}).get("question_id")
     if child.get("parent_id") != parent.get("id") or any(child.get(key) != parent.get(key) for key in frozen):
         raise HarnessError("The selection retry changed its frozen inputs.")

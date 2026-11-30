@@ -21,7 +21,7 @@ import uuid
 
 from .storage import HarnessError, finite_number, strict_json
 from .python_exam import is_python_pipeline
-from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
+from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 from .client import ClientError, EmptyAnswerError
 from .structured_exams import render_questions, validate_documents, validate_questions
 from .question_solver import (PREPARATION_FIELDS, QUESTION_RESULT_FIELDS, prepare_questions,
@@ -334,6 +334,11 @@ def _validate_record(record, run_id: str) -> None:
         validate_solver_input_policy(record["solver_input_policy"])
         if record.get("execution_mode") != "markdown_subquestions":
             raise HarnessError("A saved solver input policy requires Markdown subquestion execution.")
+    if "requested_subquestion_policy" in record and record.get("execution_mode") != "markdown_subquestions":
+        raise HarnessError("A saved preparation policy requires Markdown subquestion execution.")
+    if "preparation_image_inventory" in record:
+        from .markdown_runs import _validated_images
+        _validated_images(record["preparation_image_inventory"])
     if any(key in record for key in ("solver_pipeline", "python_settings", "python_policy", "python_counts", "question_model_overrides")):
         from .python_exam import validate_python_configuration
         validate_python_configuration(record, allow_unprepared=True)
@@ -435,6 +440,7 @@ def _validate_record(record, run_id: str) -> None:
 
 def _run_summary(record: dict) -> dict:
     from .answer_selection import run_selection_summary
+    from .markdown_subquestions import NUMBERED_POLICIES
     grading = record["grading"]
     return {"id": record["id"], "exam_id": record["exam_id"],
             "exam_sha256": record["exam_sha256"], "created_at": record["created_at"],
@@ -450,7 +456,7 @@ def _run_summary(record: dict) -> dict:
                                if record.get("execution_mode") == "markdown_questions" else
                                len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", []))) or None,
             "completed_count": (sum(status != "pending" for status in record.get("markdown_question_statuses", {}).values())
-                                if (record.get("subquestion_plan") or {}).get("policy") == "markdown-numbered-groups-v1" else
+                                if (record.get("subquestion_plan") or {}).get("policy") in NUMBERED_POLICIES else
                                 len(record.get("markdown_results", record.get("question_results", record.get("batch_results", []))))),
             "latency_seconds": record["latency_seconds"], "usage": record["usage"],
             **({key: deepcopy(record[key]) for key in
@@ -712,9 +718,24 @@ class ExamStore:
 
     def run(self, run_id: str) -> dict:
         path = self._record_path(run_id)
+
+        def validate_preparation_history(current):
+            from .preparation_recovery import validate_preparation_ancestry
+            seen = {current["id"]}
+            while "preparation_parent_id" in current:
+                parent_id = current["preparation_parent_id"]
+                if parent_id in seen or len(seen) >= 1000:
+                    raise HarnessError("Invalid preparation recovery ancestry.")
+                seen.add(parent_id)
+                parent = strict_json(_read_text(self._record_path(parent_id), MAX_RUN_BYTES))
+                _validate_record(parent, parent_id)
+                validate_preparation_ancestry(parent, current)
+                current = parent
+
         try:
             record = strict_json(_read_text(path, MAX_RUN_BYTES))
             _validate_record(record, run_id)
+            validate_preparation_history(record)
             if record.get("execution_mode") == "markdown_subquestions" and "parent_id" in record:
                 from .markdown_subquestion_runs import validate_selection_ancestry
                 current, seen = record, {record["id"]}
@@ -730,6 +751,7 @@ class ExamStore:
                         break
                     parent = strict_json(_read_text(parent_path, MAX_RUN_BYTES))
                     _validate_record(parent, parent_id)
+                    validate_preparation_history(parent)
                     if parent.get("solver_input_policy") != current.get("solver_input_policy"):
                         raise HarnessError("A retry cannot change its saved solver input policy.")
                     if record.get("answer_selection") is not None:
@@ -759,6 +781,14 @@ class ExamStore:
             from .markdown_subquestion_runs import hydrate_subquestion_run
             hydrate_subquestion_run(record)
         return record
+
+    def retryable_preparation(self, run_id):
+        from .preparation_recovery import retryable_preparation
+        return retryable_preparation(self, run_id)
+
+    def retry_preparation(self, run_id, client, **kwargs):
+        from .preparation_recovery import retry_preparation
+        return retry_preparation(self, run_id, client, **kwargs)
 
     def retryable_run(self, run_id: str, *, question_id=None, batch_id=None, model_override=None) -> dict:
         """Validate one failed/unattempted request using only the saved snapshot."""
@@ -834,6 +864,7 @@ class ExamStore:
             from .markdown_subquestion_runs import _formatter_client
             formatter_client = _formatter_client(formatter_client, formatter_factory, model=models["formatter_model"])
         record = deepcopy(parent)
+        record.pop("preparation_parent_id", None)
         record.update(id="run_" + uuid.uuid4().hex, parent_id=parent["id"],
                       retried_part={"question_id": question_id} if question_id is not None else {"batch_id": batch_id},
                       created_at=_now(), status="running", error=None,
@@ -938,7 +969,7 @@ class ExamStore:
                  formatter_client=None, formatter_factory=None,
                  solver_pipeline: str = "baseline", python_settings=None, python_policy=None,
                  answer_selection=None, judge_client=None, judge_factory=None,
-                 solver_input_policy=COMPACT_SOLVER_INPUT_POLICY) -> str:
+                 solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY) -> str:
         validate_solver_input_policy(solver_input_policy)
         if (type(per_question) is not bool or type(markdown_groups) is not bool
                 or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
@@ -1007,6 +1038,9 @@ class ExamStore:
             if markdown_subquestions:
                 if solver_input_policy is not None:
                     record["solver_input_policy"] = solver_input_policy
+                if markdown_numbered_groups:
+                    from .markdown_subquestions import DIAGRAM_POLICY
+                    record["requested_subquestion_policy"] = DIAGRAM_POLICY
                 from .markdown_subquestion_runs import run_subquestions
                 return run_subquestions(self, record, client, preparation_client,
                                         numbered_groups=markdown_numbered_groups,

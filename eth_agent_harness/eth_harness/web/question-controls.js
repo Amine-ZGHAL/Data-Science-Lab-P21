@@ -15,6 +15,22 @@
     const ids = new Set((batch?.items || []).map((item) => item.job_id).filter(Boolean));
     return (status?.active_jobs || []).filter((job) => ids.has(job.id));
   }
+  function activityDuration(seconds) {
+    const value = Math.floor(seconds);
+    if (value < 60) return `${value}s`;
+    if (value < 3600) return `${Math.floor(value / 60)}m ${value % 60}s`;
+    return `${Math.floor(value / 3600)}h ${Math.floor(value % 3600 / 60)}m`;
+  }
+  function activityLines(control) {
+    if (!Array.isArray(control.network_requests)) return [];
+    const stages = {tls_setup: "Preparing connection", connect: "Connecting", send: "Sending request",
+      receive_headers: "Waiting for response", read_body: "Reading response"};
+    return control.network_requests.filter((call) => call &&
+      Number.isFinite(call.elapsed_seconds) && call.elapsed_seconds >= 0 &&
+      Number.isFinite(call.idle_seconds) && call.idle_seconds >= 0 &&
+      Object.hasOwn(stages, call.transport_phase)).map((call, index) =>
+        `Call ${index + 1} · ${stages[call.transport_phase]} · ${activityDuration(call.elapsed_seconds)} elapsed · Last activity ${activityDuration(call.idle_seconds)} ago`);
+  }
   function render(job, request, updated) {
     const controls = job.question_controls || [];
     if (!controls.length) return null;
@@ -35,6 +51,7 @@
       const detail = `${phases[control.phase] || "Working"} · ${states[control.state] || "Waiting"}`;
       const status = make("span", "question-control-state", detail);
       status.setAttribute("role", "status"); text.append(status);
+      for (const line of activityLines(control)) text.append(make("small", "question-control-activity", line));
       if (control.manual_restarts) text.append(make("small", "", `${control.manual_restarts} manual restart${control.manual_restarts === 1 ? "" : "s"}`));
       row.append(text);
       const actions = make("div", "question-control-actions");
@@ -46,7 +63,7 @@
         button.type = "button";
         button.setAttribute("aria-label", `${action === "stop" ? "Stop" : "Restart"} ${questionLabel(control.question_id).toLowerCase()} ${phases[control.phase]?.toLowerCase() || "work"}`);
         button.title = action === "stop" ? "Stop this question’s pending model calls and keep saved work. Other questions continue."
-          : "Restart this question’s unfinished calls after they stop. Completed work is kept.";
+          : "Recover from saved answers where available; otherwise resume the unfinished calls. Completed work is kept.";
         button.disabled = pending.has(key) || (action === "stop" ? ["stopped", "stopping"].includes(control.state) : control.state === "restarting");
         button.addEventListener("click", async () => {
           if (pending.has(key)) return;
@@ -68,10 +85,10 @@
       }
       row.append(actions, error); panel.append(row);
     });
-    panel.append(make("p", "question-control-note", "Restart continues unfinished calls and keeps saved work. A local Python step already running may finish first. Stopped questions wait for Restart and keep their job slot."));
+    panel.append(make("p", "question-control-note", "Restart uses saved candidate answers when available and resumes other unfinished work. Long waits do not trigger an automatic restart. A local Python step may finish first. Stopped questions wait for Restart and keep their job slot."));
     return panel;
   }
-  const helpers = {questionLabel, actionPayload, batchJobs, render};
+  const helpers = {questionLabel, actionPayload, batchJobs, activityLines, render};
   if (typeof module !== "undefined" && module.exports) module.exports = helpers;
   else window.QuestionControls = helpers;
 })();

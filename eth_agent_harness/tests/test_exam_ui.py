@@ -10,10 +10,10 @@ from eth_harness.storage import HarnessError
 from eth_harness.python_solver import PYTHON_SOLVER_POLICY
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, DIAGRAM_POLICY
 from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
-from eth_harness.solver_inputs import (COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
-                                      COMPACT_SUBQUESTION_SOLVER_SYSTEM)
+from eth_harness.solver_inputs import (CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                                      COMPACT_SUBQUESTION_SOLVER_SYSTEM, CONCISE_SUBQUESTION_SOLVER_SYSTEM)
 from eth_harness.ui_server import DEMO_EXAM, UIApp, make_server
 from test_exams import FakeClient, FakeFormatter, exam_clients
 from test_request_limiter import auto_advance_limiter
@@ -62,7 +62,8 @@ class RecordingExamClient(FakeClient):
                                       "context_ranges": context,
                                       "depends_on": ["a"] if label != "a" and "Use (a)" in lines[start] else []})
             return Completion(json.dumps({"questions": questions, "warnings": []}), 123, 45, "stop")
-        if system in (MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, COMPACT_SUBQUESTION_SOLVER_SYSTEM):
+        if system in (MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, COMPACT_SUBQUESTION_SOLVER_SYSTEM,
+                      CONCISE_SUBQUESTION_SOLVER_SYSTEM):
             self.calls.append((deepcopy(messages), max_tokens))
             data = json.loads(messages[1]["content"])
             answers = json.loads(self.content)["answers"]
@@ -133,11 +134,11 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 self.assertEqual("".join(line["text"] for line in lines), DEMO_EXAM)
                 self.assertEqual(messages[0]["content"], MARKDOWN_SPLIT_SYSTEM)
             elif index == 1:
-                self.assertEqual(messages[0]["content"], MARKDOWN_NUMBERED_GROUP_SYSTEM)
+                self.assertEqual(messages[0]["content"], MARKDOWN_DIAGRAM_GROUP_SYSTEM)
             else:
                 question = json.loads(messages[1]["content"])
                 self.assertIn(question["question_id"], ("md_1_q_1", "md_2_q_1"))
-                self.assertEqual(messages[0]["content"], COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM)
+                self.assertEqual(messages[0]["content"], CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM)
                 self.assertNotIn("previous_answers", question)
                 if question["question_id"] == "md_1_q_1":
                     self.assertIn("(a) Find the net force", question["subquestion_markdown"])
@@ -146,7 +147,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                     self.assertEqual(question["answer_labels"], ["a", "b"])
                 self.assertNotIn(DEMO_EXAM, messages[1]["content"])
             self.assertNotIn("SYNTHETIC-PRIVATE-MANUAL-FEEDBACK", json.dumps(messages))
-            self.assertEqual(budget, None if messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SYSTEM else 16384)
+            self.assertEqual(budget, None if messages[0]["content"] == MARKDOWN_DIAGRAM_GROUP_SYSTEM else 16384)
         self.assertEqual(len(self.app.exam_detail(self.exam_id)["runs"]), 2)
         self.assertEqual(record["execution_mode"], "markdown_subquestions")
         self.assertEqual([(item["problem"], item["subproblem"]) for item in record["answers"]],
@@ -188,7 +189,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 with patch("eth_harness.__main__.make_client", return_value=client):
                     job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(budget=budget)))
                 self.assertEqual(len(client.calls), 4 if index == 0 else 2)
-                self.assertTrue(all(request_budget == (None if messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SYSTEM else budget)
+                self.assertTrue(all(request_budget == (None if messages[0]["content"] == MARKDOWN_DIAGRAM_GROUP_SYSTEM else budget)
                                     for messages, request_budget in client.calls))
                 reopened = UIApp(self.root, exam_output=self.output)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["budget"], budget)
@@ -216,7 +217,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(len(client.calls), 2)
         self.assertEqual(len(structurer.calls), 2)
         self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_SPLIT_SYSTEM)
-        self.assertTrue(all(messages[0]["content"] == COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM for messages, _ in client.calls))
+        self.assertTrue(all(messages[0]["content"] == CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM for messages, _ in client.calls))
         self.assertEqual(record["markdown_split"]["questions"][0]["markdown"],
                          "".join(DEMO_EXAM.splitlines(keepends=True)[2:6]))
         self.assertEqual([answer["id"] for answer in record["answers"]],
@@ -269,7 +270,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(record["api_calls"], 4)
         self.assertTrue(all(answer["answer"].strip() == "Invented fresh answer from the second model."
                             for answer in record["answers"]))
-        self.assertTrue(all(messages[0]["content"] == COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
+        self.assertTrue(all(messages[0]["content"] == CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM
                             for messages, _ in second_solver.calls))
 
     def test_numbered_group_run_reuses_legacy_boundaries_but_prepares_new_grouping(self):
@@ -292,13 +293,13 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(record["markdown_split"], legacy["markdown_split"])
         self.assertEqual(record["split_reused_from"], legacy_id)
         self.assertEqual(record["question_preparation"]["source"], "cached")
-        self.assertEqual(record["subquestion_plan"]["policy"], NUMBERED_POLICY)
+        self.assertEqual(record["subquestion_plan"]["policy"], DIAGRAM_POLICY)
         self.assertNotEqual(record["subquestion_plan"]["policy"], legacy["subquestion_plan"]["policy"])
         self.assertEqual(len(structurer.calls), 1)
-        self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_NUMBERED_GROUP_SYSTEM)
+        self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_DIAGRAM_GROUP_SYSTEM)
         self.assertEqual(len(solver.calls), 2)
         self.assertEqual(len(record["answers"]), 3)
-        self.assertTrue(all(messages[0]["content"] == COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM and budget is None
+        self.assertTrue(all(messages[0]["content"] == CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM and budget is None
                             for messages, budget in solver.calls))
         self.assertEqual(reopened.exam_run_detail(legacy_id), legacy)
 

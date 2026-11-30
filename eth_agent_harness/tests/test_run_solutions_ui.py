@@ -137,6 +137,8 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
 
     def test_matching_solution_preparation_uses_structuring_role_before_marking_and_grading(self):
         captured = {}
+        filename_map = {"Synthetic_Custom.llm.md": "Synthetic_Custom_Solutions.pdf"}
+        self.app.solution_filename_map = filename_map
         materials = [{**material, "reference_solution": "OLD_REFERENCE_SENTINEL"}
                      for material in self.materials()]
         original_materials = deepcopy(materials)
@@ -146,6 +148,7 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
 
         def map_solution(root, run, library, client_factory, **kwargs):
             captured["mapper_model"] = client_factory().model
+            captured["filename_map"] = kwargs.get("filename_map")
             return {"assigned_answers": len(run["answers"])}
 
         def attach(root, run, cases):
@@ -169,6 +172,7 @@ class RunSolutionsWorkflowTests(RunSolutionsFixtures):
         saved = self.app.assessment_store.get(job["assessment_id"])
         self.assertEqual(saved["status"], "complete")
         self.assertEqual(captured["mapper_model"], "invented-structuring")
+        self.assertEqual(captured["filename_map"], filename_map)
         self.assertEqual([call.args[1] for call in make.call_args_list], ["grader", "structuring"])
         self.assertTrue(all(case["reference_solution"] == "OLD_REFERENCE_SENTINEL"
                             for case in captured["original_cases"]))

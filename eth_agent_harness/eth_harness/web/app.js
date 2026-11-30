@@ -59,11 +59,31 @@
   function summaryOf(run) { return run?.grading?.summary || run?.summary || run?.latest_score || {}; }
   function isFinal(run) { return run?.grading?.finalized === true || run?.finalized === true; }
   function acceptedGraderSource(run = state.run) { return run?.grading?.source?.kind === "model_assessment" ? run.grading.source : null; }
-  function graderPolicyLabel(source) { return source?.policy === "equal_weight" ? "Equal weight per question" : "Provided point allocations"; }
+  function groupedScore(score) { return Number.isInteger(score?.grouped_parent_count) && score.grouped_parent_count > 0; }
+  function gradingUnitLabel(score, fallback = "questions") { return groupedScore(score) ? "grading units" : fallback; }
+  function estimatedScore(score) { return score?.scoring_basis === "grader_estimated"; }
+  function graderPolicyLabel(source) { return estimatedScore(source) ? "Grader-estimated point allocation" : source?.policy === "equal_weight" ? "Equal weight per question" : "Provided point allocations"; }
+  function groupedScoreNote(score) {
+    if (!groupedScore(score)) return "";
+    const original = Number.isInteger(score.original_question_count) ? ` across ${score.original_question_count} original answer parts` : "";
+    return `${score.grouped_parent_count} parent ${score.grouped_parent_count === 1 ? "question is" : "questions are"} graded as whole groups${original}. Grading-unit counts do not mean every answer part was individually scored.`;
+  }
+  function estimatedScoreNote(score) {
+    if (!estimatedScore(score)) return "";
+    const count = Number.isInteger(score.estimated_group_count) ? `${score.estimated_group_count} grading ${score.estimated_group_count === 1 ? "group uses" : "groups use"}` : "This score uses";
+    const totals = Number.isInteger(score.estimated_total_count) && score.estimated_total_count > 0
+      ? ` ${score.estimated_total_count} parent ${score.estimated_total_count === 1 ? "maximum is" : "maxima are"} also estimated; this percentage does not use entirely official weights.` : "";
+    return `${count} grader-estimated point allocations. Known printed totals and weights are preserved; estimates are not official marks.${totals}`;
+  }
+  function pointResolutionEligible(assessment) {
+    return !!assessment && !isTestAssessment(assessment) && assessment.status !== "running" && !assessment.grouped_scoring
+      && assessment.exam_score?.status === "incomplete" && !assessment.exam_score.conflict_count;
+  }
   function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
-  function assessmentConcurrencyLabel(assessment) { return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} answers graded simultaneously` : "Answers graded sequentially"; }
-  function numberedGroups(run) { return run?.subquestion_plan?.policy === "markdown-numbered-groups-v1"; }
+  function assessmentConcurrencyLabel(assessment) { const units = gradingUnitLabel(assessment?.exam_score, "answers"); return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} ${units} graded simultaneously` : `${units === "answers" ? "Answers" : "Grading units"} graded sequentially`; }
+  function numberedGroups(run) { return ["markdown-numbered-groups-v1", "markdown-numbered-groups-diagrams-v2"].includes(run?.subquestion_plan?.policy); }
+  function sharedDiagramPlan(plan) { return plan?.policy === "markdown-numbered-groups-diagrams-v2"; }
   function pythonPipeline(pipeline) { return Object.hasOwn(PYTHON_MODELS, pipeline); }
   function pythonSelected() { return pythonPipeline($("solver-pipeline").value); }
   function pythonLabel(pipeline = $("solver-pipeline").value) { return PYTHON_LABELS[pipeline] || "Python"; }
@@ -869,7 +889,7 @@
       : accepted ? "All marks from this assessment are saved as the final score. You can still edit them in Human review."
       : !completeGraderScore() ? "A complete exam score is needed before it can be finalized. Retry any failed or unfinished grades first."
       : solutionPagesPending() ? "Save or discard solution PDF page changes before finalizing the score."
-      : `${quantity(score.points)} / ${quantity(score.max_points)} points (${quantity(score.percent)}%) across all ${score.total} questions. Saves the combined score locally; no model request.`;
+      : `${quantity(score.points)} / ${quantity(score.max_points)} points (${quantity(score.percent)}%) across all ${score.total} ${gradingUnitLabel(score)}.${estimatedScore(score) ? " Includes estimated point allocations." : ""} Saves the combined score locally; no model request.`;
     $("confirm-accept-grader-score").disabled = state.saving;
     $("cancel-accept-grader-score").disabled = state.saving;
   }
@@ -882,7 +902,7 @@
     const hasSavedMarks = !!state.run.grading?.revision || state.run.grading?.finalized
       || (state.run.grading?.items || []).some((item) => item.points !== null && item.points !== undefined || item.notes?.trim());
     if (state.dirty || hasSavedMarks) {
-      $("accept-grader-score-total").textContent = `${quantity(score.points)} / ${quantity(score.max_points)} points · ${quantity(score.percent)}% · all ${score.total} questions`;
+      $("accept-grader-score-total").textContent = `${quantity(score.points)} / ${quantity(score.max_points)} points · ${quantity(score.percent)}% · all ${score.total} ${gradingUnitLabel(score)}`;
       $("accept-grader-score-copy").textContent = `${assessment.model || "Configured grader"} · ${graderPolicyLabel(score)}. This replaces your current marks with the grader’s combined marks. Saved notes and grading history are preserved.${state.dirty ? " Unsaved manual marks and notes will be discarded." : ""} Other assessment materials and selections stay as they are.`;
       $("accept-grader-score-dialog").showModal();
     } else return acceptGraderScore();
@@ -928,15 +948,15 @@
     const score = latestExamScore();
     const complete = score?.status === "complete" && Number.isFinite(score.percent);
     const primary = element("div", "model-score-primary");
-    primary.append(element("span", "eyebrow", structured ? "PROVISIONAL EXAM SCORE" : "ANSWER ASSESSMENT"));
+    primary.append(element("span", "eyebrow", estimatedScore(score) ? "Provisional score · estimated point allocation" : structured ? "PROVISIONAL EXAM SCORE" : "ANSWER ASSESSMENT"));
     const value = complete ? `${quantity(score.percent)}%`
       : score?.status === "incomplete" ? "Incomplete"
       : score?.status === "unavailable" ? "Unavailable"
       : state.assessmentLoading && !assessment ? "Loading…"
       : assessment && !structured ? "Answers assessed" : "Not graded yet";
     primary.append(element("strong", `model-score-value${complete ? " complete" : ""}`, value));
-    if (complete) primary.append(element("small", "", `${quantity(score.points)} / ${quantity(score.max_points)} points · ${score.total} questions`));
-    else if (score) primary.append(element("small", "", `${score.graded_count || 0} / ${score.total || 0} questions assessed`));
+    if (complete) primary.append(element("small", "", `${quantity(score.points)} / ${quantity(score.max_points)} points · ${score.total} ${gradingUnitLabel(score)}`));
+    else if (score) primary.append(element("small", "", `${score.graded_count || 0} / ${score.total || 0} ${gradingUnitLabel(score)} assessed`));
     else if (structured) primary.append(element("small", "", `${state.structured?.question_count ?? solverQuestions(state.run)?.questions?.length ?? 0} questions in the exam`));
     else primary.append(element("small", "", "No full exam inventory available"));
     const explanation = element("div", "model-score-explanation");
@@ -945,8 +965,10 @@
     } else if (!score) {
       explanation.append(element("strong", "", "Ready to grade the exam"), element("p", "", "Questions and any available solutions or rubrics are loaded automatically. Grade the run to see a provisional score across the full exam, including unanswered questions."));
     } else {
-      explanation.append(element("strong", "", score.policy === "equal_weight" ? "Equal weight per question" : "Provided point allocations"));
+      explanation.append(element("strong", "", graderPolicyLabel(score)));
       explanation.append(element("p", "", complete ? "A model estimate across the full question inventory. Human review is optional." : "No exam percentage yet. Failed, unassessable, or ungraded questions remain unresolved."));
+      if (groupedScore(score)) explanation.append(element("p", "", groupedScoreNote(score)));
+      if (estimatedScore(score)) explanation.append(element("p", "model-score-warning", estimatedScoreNote(score)));
       if ((score.items || []).some((item) => item.basis === "estimated_verdict")) explanation.append(element("p", "", "Without rubric marks, correct earns full credit, partly correct earns half, and incorrect earns zero."));
       const counts = [];
       if (score.missing_count) counts.push(`${score.missing_count} unanswered · counted as zero`);
@@ -1010,7 +1032,7 @@
     $("refresh-assessments").disabled = !state.run || state.assessmentLoading;
     $("refresh-tests").disabled = !state.run || state.assessmentLoading;
     document.querySelectorAll("#assessment-history button[data-action], #custom-test-history button[data-action]").forEach((node) => {
-      node.disabled = state.saving || state.submitting || currentAssessmentActive() || (node.dataset.action === "retry" && disabled);
+      node.disabled = state.saving || state.submitting || currentAssessmentActive() || (["retry", "resolve-points"].includes(node.dataset.action) && disabled);
     });
     $("assessment-availability").textContent = state.demoOnly ? "Live model assessments are disabled in synthetic demo mode. Manual grading remains available."
       : !assessmentAllowed() ? "Choose a completed or truncated baseline run with structured answers to assess it."
@@ -1289,10 +1311,17 @@
       if (!isTest && assessment.exam_score) {
         const examScore = assessment.exam_score;
         body.append(element("p", "assessment-score", examScore.status === "complete" && Number.isFinite(examScore.percent)
-          ? `Provisional exam score: ${quantity(examScore.percent)}% · ${quantity(examScore.points)} / ${quantity(examScore.max_points)} points`
-          : `Exam score ${examScore.status === "unavailable" ? "unavailable" : "incomplete"} · ${examScore.graded_count || 0} / ${examScore.total || 0} questions assessed`));
+          ? `${estimatedScore(examScore) ? "Provisional score · estimated point allocation" : "Provisional exam score"}: ${quantity(examScore.percent)}% · ${quantity(examScore.points)} / ${quantity(examScore.max_points)} points`
+          : `Exam score ${examScore.status === "unavailable" ? "unavailable" : "incomplete"} · ${examScore.graded_count || 0} / ${examScore.total || 0} ${gradingUnitLabel(examScore)} assessed`));
+        if (groupedScore(examScore)) body.append(element("p", "field-hint", groupedScoreNote(examScore)));
+        if (estimatedScore(examScore)) body.append(element("p", "field-hint", estimatedScoreNote(examScore)));
       }
-      if (assessment.summary) body.append(element("p", "field-hint", `${assessment.summary.completed || 0} of ${assessment.summary.total || 0} answers assessed · ${assessment.summary.failed || 0} failed. ${isTest ? "Test only · original answers and grades unchanged." : "Manual grades stay separate."}`));
+      if (assessment.summary) body.append(element("p", "field-hint", `${assessment.summary.completed || 0} of ${assessment.summary.total || 0} ${gradingUnitLabel(assessment.exam_score, "answers")} assessed · ${assessment.summary.failed || 0} failed. ${isTest ? "Test only · original answers and grades unchanged." : "Manual grades stay separate."}`));
+      if (pointResolutionEligible(assessment)) {
+        const resolve = element("button", "secondary-button", "Resolve missing point allocations"); resolve.type = "button"; resolve.dataset.action = "resolve-points";
+        resolve.addEventListener("click", () => resolveAssessmentPoints(assessment.id)); body.append(resolve);
+        body.append(element("p", "field-hint", "Grades unresolved parent questions as whole groups, estimating only missing point allocations. Known totals and weights, saved answers, references and earlier assessments are preserved. Estimated allocations are not official marks."));
+      }
       body.append(element("p", "field-hint assessment-answer-concurrency", assessmentConcurrencyLabel(assessment)));
       const printedMarking = renderPrintedMarking(assessment); if (printedMarking) body.append(printedMarking);
       if (isTest) (assessment.cases || []).forEach((item) => {
@@ -1409,6 +1438,18 @@
     try {
       const result = await api("/api/exam-assess-retry", {assessment_id: id, ...(questionId ? {question_id: questionId} : {})});
       trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, stage: questionId ? "Retrying this grade…" : "Retrying failed assessments…"});
+      if (state.run?.id === runId) await loadAssessments();
+    } catch (error) { assessmentError(error.message); }
+    finally { state.submitting = false; syncControls(); }
+  }
+  async function resolveAssessmentPoints(id) {
+    const assessment = state.assessments.find((entry) => entry.id === id);
+    if (!pointResolutionEligible(assessment) || startingBlocked() || currentAssessmentActive() || currentSolverActive() || state.demoOnly || state.saving || state.assessmentLoading || solutionPagesPending() || !assessmentAllowed()) return;
+    const runId = state.run.id; const examId = state.exam?.id; const title = state.exam?.title;
+    state.submitting = true; syncControls(); assessmentError();
+    try {
+      const result = await api("/api/assessment-point-resolution", {assessment_id: id});
+      trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, stage: "Resolving missing point allocations…"});
       if (state.run?.id === runId) await loadAssessments();
     } catch (error) { assessmentError(error.message); }
     finally { state.submitting = false; syncControls(); }
@@ -1591,6 +1632,56 @@
     record.append(element("pre", "markdown-source", preparation.raw_response || "No preparation response was saved."));
     return record;
   }
+  function diagramDescriptionDetails(description, title = "Saved diagram description") {
+    const details = element("details", "assessment-reference diagram-description");
+    const location = [Number.isInteger(description.start_line) && Number.isInteger(description.end_line)
+      ? `Source lines ${description.start_line}–${description.end_line}` : null,
+      Array.isArray(description.source_pages) && description.source_pages.length
+        ? `Source pages ${description.source_pages.join(", ")}` : null].filter(Boolean);
+    details.append(element("summary", "", title));
+    if (location.length) details.append(element("p", "field-hint", location.join(" · ")));
+    details.append(element("pre", "markdown-source", description.text || "No description text was saved."));
+    return details;
+  }
+  function diagramContextOverview(plan) {
+    if (!sharedDiagramPlan(plan)) return null;
+    const section = element("section", "diagram-context-coverage");
+    const descriptions = Array.isArray(plan.diagram_descriptions) ? plan.diagram_descriptions : [];
+    const coverage = plan.diagram_coverage || {};
+    const unmapped = Array.isArray(coverage.unmapped_refs) ? [...new Set(coverage.unmapped_refs)] : [];
+    const ambiguous = Array.isArray(coverage.ambiguous_refs) ? [...new Set(coverage.ambiguous_refs)] : [];
+    const blocked = coverage.status === "blocked" || unmapped.length || ambiguous.length;
+    section.append(element("h4", "", "Shared diagram context"));
+    section.append(element("p", blocked ? "inline-error" : "field-hint", blocked
+      ? `Solving has not started: diagram mappings need review. ${unmapped.length} unmapped · ${ambiguous.length} ambiguous.`
+      : descriptions.length ? `${descriptions.length} question ${descriptions.length === 1 ? "description is" : "descriptions are"} mapped to the saved subquestions.`
+        : "No figure-description blocks were found in the question text."));
+    if (Number.isInteger(coverage.excluded_count) && coverage.excluded_count > 0)
+      section.append(element("p", "field-hint", `${coverage.excluded_count} solution ${coverage.excluded_count === 1 ? "description was" : "descriptions were"} excluded from solver context.`));
+    section.append(element("p", "field-hint", "Descriptions are copied verbatim from the question extraction. Shared and later figures can be attached to several subquestions, independently of earlier-answer dependencies."));
+    const byId = new Map(descriptions.map((description) => [description.id, description]));
+    [...new Set([...unmapped, ...ambiguous])].forEach((id) => {
+      const description = byId.get(id);
+      if (description) section.append(diagramDescriptionDetails(description,
+        `${unmapped.includes(id) ? "Unmapped" : "Ambiguous"} description · ${id}`));
+    });
+    return section;
+  }
+  function attachedDiagramContext(plan, question) {
+    if (!sharedDiagramPlan(plan)) return null;
+    const section = element("section", "attached-diagram-context");
+    const byId = new Map((Array.isArray(plan.diagram_descriptions) ? plan.diagram_descriptions : []).map((description) => [description.id, description]));
+    const refs = Array.isArray(question.diagram_refs) ? [...new Set(question.diagram_refs)] : [];
+    section.append(element("h4", "", "Attached diagram descriptions"));
+    if (!refs.length) section.append(element("p", "field-hint", "No diagram descriptions are attached to this subquestion."));
+    refs.forEach((id) => {
+      const description = byId.get(id);
+      if (description) section.append(diagramDescriptionDetails(description, `Diagram description · ${id}`));
+      else section.append(element("p", "inline-error", "An attached diagram description is missing from this saved plan."));
+    });
+    if (refs.length) section.append(element("p", "field-hint", "Each referenced description is included once in each candidate’s input, the selection judge’s input when used, and the grader’s context. Python and answer formatting keep their existing roles."));
+    return section;
+  }
   function renderMarkdownSubquestionResults(run, reset) {
     const panel = $("question-results-panel"); panel.hidden = false; if (reset) panel.open = false;
     const grouped = numberedGroups(run);
@@ -1612,7 +1703,8 @@
     if (run.structuring_model) container.append(element("p", "field-hint", `Boundary model: ${run.structuring_model}`));
     if (run.answer_formatting_policy) container.append(element("p", "field-hint", `Answer formatter: ${run.formatter_model || "Qwen"}. The solver answers freely; formatting keeps its original wording. Missing answers are marked, never filled in.`));
     if (run.subquestion_preparation && (run.subquestion_structuring_model || run.structuring_model)) container.append(element("p", "field-hint", `Subquestion planning model: ${run.subquestion_structuring_model || run.structuring_model}`));
-    if (run.markdown_preflight_error) container.append(element("p", "inline-error", run.markdown_preflight_error), element("p", "field-hint", "Adjust the linked diagrams and start a new run. The saved plans remain available to review; individual retries are unavailable for this run."));
+    if (run.markdown_preflight_error) container.append(element("p", "inline-error", run.markdown_preflight_error), element("p", "field-hint", "Adjust the linked diagrams or description mappings and start a new run. The saved plans remain available to review; individual retries are unavailable for this run."));
+    const diagramCoverage = diagramContextOverview(plan); if (diagramCoverage) container.append(diagramCoverage);
     if (split.context) {
       const shared = element("details", "assessment-reference");
       shared.append(element("summary", "", "Saved shared exam context"), element("pre", "markdown-source", split.context)); container.append(shared);
@@ -1639,6 +1731,7 @@
         const givens = element("details", "assessment-reference");
         givens.append(element("summary", "", "Selected problem givens"), element("pre", "markdown-source", question.context)); body.append(givens);
       }
+      const descriptions = attachedDiagramContext(plan, question); if (descriptions) body.append(descriptions);
       const sentImages = grouped ? (run.question_images?.[`${question.id}_part_1`] || []) : (run.question_images?.[question.id] || run.markdown_question_images?.[question.parent_id]);
       const diagrams = imageGallery(sentImages, "Diagrams sent with this subquestion"); if (diagrams) body.append(diagrams);
       if (item.dependency_context?.length) {

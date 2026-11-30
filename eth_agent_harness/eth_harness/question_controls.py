@@ -11,8 +11,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import secrets
 import threading
+import time
 
 from .storage import HarnessError
 
@@ -20,11 +22,21 @@ _JOB = ContextVar("question_control_job", default=None)
 _QUESTION = ContextVar("question_control_question", default=None)
 _ATTEMPT = ContextVar("question_control_attempt", default=None)
 _GROUP = ContextVar("question_control_request_group", default=None)
+_NETWORK_REQUEST = ContextVar("question_control_network_request", default=None)
 _PHASES = frozenset({"solving", "formatting", "judging", "grading", "python"})
+_TRANSPORT_PHASES = frozenset({"tls_setup", "connect", "send", "receive_headers", "read_body"})
 
 
 class _CancelledRequest(BaseException):
     """Internal signal, caught before solver/grader error classification."""
+
+
+class RequestGroupRestarted(BaseException):
+    """An explicit Restart released a group with durable candidate answers.
+
+    The selection owner joins all unfinished workers, then uses its saved
+    answers outside this group. This is not a provider or logical attempt error.
+    """
 
 
 class _RequestGroup:
@@ -34,11 +46,34 @@ class _RequestGroup:
         self._lock = threading.Lock()
         self._aborted = False
         self._callbacks = {}
+        self._restart_recoverable = False
+        self._restarted = False
 
     def check(self):
         with self._lock:
+            if self._restarted:
+                raise RequestGroupRestarted()
             if self._aborted:
                 raise HarnessError("This request group was interrupted before it could finish.")
+
+    def allow_restart_recovery(self):
+        """Opt in only after the owner durably saved a usable candidate.
+
+        Normal execution still waits for every candidate. Only a later explicit
+        Restart stops this group's remaining requests without replaying them.
+        """
+        with self._lock:
+            self._restart_recoverable = True
+
+    def _recover_on_restart(self):
+        # Called with the question condition held, before the epoch wakes any
+        # waiter. Return callbacks for invocation after all question locks exit.
+        with self._lock:
+            if self._aborted or not self._restart_recoverable:
+                return ()
+            self._restarted = True
+            self._aborted = True
+            return tuple(self._callbacks.values())
 
     @contextmanager
     def register(self, callback):
@@ -95,6 +130,8 @@ class _Question:
         self.attempts = set()
         self.manual_restarts = 0
         self.interrupted_calls = 0
+        self.request_groups = set()
+        self.network_requests = {}
 
     def _old_attempts(self):
         return any(attempt.epoch != self.epoch for attempt in self.attempts)
@@ -166,7 +203,8 @@ class _Question:
                     "phase": self.phase, "state": state, "revision": self.revision,
                     "manual_restarts": self.manual_restarts,
                     "interrupted_calls": self.interrupted_calls,
-                    "active_calls": len(self.attempts)}
+                    "active_calls": len(self.attempts),
+                    "network_requests": [request.snapshot() for request in self.network_requests.values()]}
 
     def action(self, action, revision):
         with self.condition:
@@ -182,6 +220,8 @@ class _Question:
                 self.paused = True
                 self.epoch += 1
             else:
+                for group in self.request_groups:
+                    callbacks.extend(group._recover_on_restart())
                 # A restart after Stop uses the already-cancelled epoch. A
                 # restart of a running question cancels that epoch first.
                 if not self.paused:
@@ -206,6 +246,66 @@ def _invoke(callback):
     except Exception:
         # Cancellation callbacks must never expose transport details or bodies.
         pass
+
+
+class _NetworkRequest:
+    """Only clocks, an opaque ID, a fixed phase and a byte count; never content."""
+
+    def __init__(self, question):
+        self.question = question
+        self.request_id = secrets.token_hex(16)
+        self.started = self.last_activity = time.monotonic()
+        self.started_at = self.last_activity_at = datetime.now(timezone.utc).isoformat()
+        self.transport_phase = "tls_setup"
+        self.received_bytes = 0
+
+    def snapshot(self):
+        now = time.monotonic()
+        return {"request_id": self.request_id,
+                "started_at": self.started_at,
+                "last_activity_at": self.last_activity_at,
+                "elapsed_seconds": round(max(0.0, now - self.started), 3),
+                "idle_seconds": round(max(0.0, now - self.last_activity), 3),
+                "transport_phase": self.transport_phase,
+                "received_bytes": self.received_bytes}
+
+
+@contextmanager
+def network_request_scope():
+    """Expose one physical HTTP call; queue/backoff waits are outside this scope.
+
+    This records no prompts, responses, model names, URLs or headers. It imposes
+    no deadline and never causes cancellation or retry.
+    """
+    question = _QUESTION.get()
+    if question is None:
+        yield
+        return
+    request = _NetworkRequest(question)
+    with question.condition:
+        question.network_requests[request.request_id] = request
+    token = _NETWORK_REQUEST.set(request)
+    try:
+        yield
+    finally:
+        _NETWORK_REQUEST.reset(token)
+        with question.condition:
+            question.network_requests.pop(request.request_id, None)
+
+
+def record_network_activity(phase, *, received_bytes=0):
+    """Record a completed transport step or incoming body fragment, safely."""
+    if (not isinstance(phase, str) or phase not in _TRANSPORT_PHASES or type(received_bytes) is not int
+            or received_bytes < 0):
+        raise HarnessError("Invalid network activity metadata.")
+    request = _NETWORK_REQUEST.get()
+    if request is None:
+        return
+    with request.question.condition:
+        request.transport_phase = phase
+        request.last_activity = time.monotonic()
+        request.last_activity_at = datetime.now(timezone.utc).isoformat()
+        request.received_bytes += received_bytes
 
 
 class QuestionControls:
@@ -263,9 +363,11 @@ def job_scope(registry, job_id):
     question_token = _QUESTION.set(None)
     attempt_token = _ATTEMPT.set(None)
     group_token = _GROUP.set(None)
+    request_token = _NETWORK_REQUEST.set(None)
     try:
         yield
     finally:
+        _NETWORK_REQUEST.reset(request_token)
         _GROUP.reset(group_token)
         _ATTEMPT.reset(attempt_token)
         _QUESTION.reset(question_token)
@@ -282,16 +384,25 @@ def request_group_scope():
     must still join its workers before leaving this scope.
     """
     parent = _GROUP.get()
+    question = _QUESTION.get()
     group = _RequestGroup()
-    with parent.register(group.abort) if parent is not None else nullcontext():
-        token = _GROUP.set(group)
-        try:
-            yield group
-        except BaseException:
-            group.abort()
-            raise
-        finally:
-            _GROUP.reset(token)
+    if question is not None:
+        with question.condition:
+            question.request_groups.add(group)
+    try:
+        with parent.register(group.abort) if parent is not None else nullcontext():
+            token = _GROUP.set(group)
+            try:
+                yield group
+            except BaseException:
+                group.abort()
+                raise
+            finally:
+                _GROUP.reset(token)
+    finally:
+        if question is not None:
+            with question.condition:
+                question.request_groups.discard(group)
 
 
 @contextmanager

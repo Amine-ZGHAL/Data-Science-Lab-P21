@@ -24,7 +24,8 @@ import time
 from typing import Callable
 from urllib.parse import urlsplit
 
-from .question_controls import check_cancelled, register_cancel
+from .question_controls import (check_cancelled, network_request_scope,
+                                record_network_activity, register_cancel)
 
 
 BASE_URL = "https://api.swissai.svc.cscs.ch/v1"
@@ -352,6 +353,8 @@ class SwissClient:
         timeout_limit = self.connect_timeout
         timeout_phase = "establishing HTTPS"
         transport_phase = "tls_setup"
+        activity_registration = network_request_scope()
+        activity_registration.__enter__()
         try:
             connection = http.client.HTTPSConnection(
                 API_HOST, port=443, timeout=self.connect_timeout, context=verified_ssl_context()
@@ -372,6 +375,7 @@ class SwissClient:
             # Complete DNS/TCP/TLS setup before sending credentials. None keeps
             # the socket unbounded; explicit timeouts remain caller controlled.
             transport_phase = "connect"
+            record_network_activity(transport_phase)
             connection.connect()
             connected_socket = connection.sock
             # DNS/TLS establishment may not yet expose an abortable socket.
@@ -381,6 +385,7 @@ class SwissClient:
             timeout_limit = response_timeout
             timeout_phase = "sending the request"
             transport_phase = "send"
+            record_network_activity(transport_phase)
             connection.request(
                 method,
                 "/v1/" + path,
@@ -394,7 +399,9 @@ class SwissClient:
             )
             timeout_phase = "waiting for the response"
             transport_phase = "receive_headers"
+            record_network_activity(transport_phase)
             response = connection.getresponse()
+            record_network_activity(transport_phase)
             # http.client does not follow redirects, and error bodies are not read.
             if not 200 <= response.status < 300:
                 if 300 <= response.status < 400:
@@ -412,6 +419,7 @@ class SwissClient:
                         or not declared_length.isdecimal()):
                     raise ClientError("API returned invalid response headers.", code="invalid_fields")
             transport_phase = "read_body"
+            record_network_activity(transport_phase)
             yield response
         except ClientError:
             raise
@@ -436,17 +444,23 @@ class SwissClient:
                               transport_error=_transport_error(exc), transport_phase=transport_phase) from None
         finally:
             # Closing failed sockets must not replace a safe error with a raw one.
-            for resource in (response, connection):
-                if resource is not None:
-                    try:
-                        resource.close()
-                    except (OSError, http.client.HTTPException):
-                        pass
-            if cancel_registration is not None:
-                cancel_registration.__exit__(None, None, None)
+            try:
+                for resource in (response, connection):
+                    if resource is not None:
+                        try:
+                            resource.close()
+                        except (OSError, http.client.HTTPException):
+                            pass
+            finally:
+                try:
+                    if cancel_registration is not None:
+                        cancel_registration.__exit__(None, None, None)
+                finally:
+                    activity_registration.__exit__(None, None, None)
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         with self._response(method, path, payload) as response:
             raw = response.read()
+            record_network_activity("read_body", received_bytes=len(raw))
         try:
             data = json.loads(raw, parse_constant=_reject_constant)
         except (ValueError, UnicodeError, RecursionError):
@@ -631,9 +645,16 @@ class SwissClient:
                     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                         raise ClientError("API returned invalid streaming choices.", code="invalid_fields")
                     choice = choices[0]
-                    if finished or type(choice.get("index")) is not int or choice["index"] != 0:
+                    if type(choice.get("index")) is not int or choice["index"] != 0:
                         raise ClientError("API returned an invalid streaming choice sequence.", code="invalid_fields")
                     delta, finish = choice.get("delta"), choice.get("finish_reason")
+                    if finished:
+                        # Some providers retain an empty choice in the final
+                        # usage chunk. Its validated bookkeeping adds no answer
+                        # content; keep the terminal state and still require DONE.
+                        if isinstance(usage, dict) and delta == {} and finish is None:
+                            continue
+                        raise ClientError("API returned an invalid streaming choice sequence.", code="invalid_fields")
                     if not isinstance(delta, dict):
                         raise ClientError("API returned an invalid streaming delta.", code="invalid_fields")
                     if delta.get("refusal") or finish == "content_filter":
@@ -775,6 +796,7 @@ class SwissClient:
             line = response.readline()
             if not line:
                 return
+            record_network_activity("read_body", received_bytes=len(line))
             try:
                 text = line.decode("utf-8").removesuffix("\n").removesuffix("\r")
             except UnicodeError:

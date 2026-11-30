@@ -20,8 +20,7 @@ from .python_exam import (COUNTERS, DEFAULT_SETTINGS, ERROR_CODES, expected_mode
 from .python_pipeline import _atomic_json, validate_limits
 from .python_solver import (CLIENT_ERROR_CODES, PYTHON_SOLVER_POLICIES, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL,
                             PYTHON_PROBE_MODELS, PERSISTENT_PYTHON_SOLVER_POLICY, solve_python_probe,
-                            PYTHON_SOLVER_SYSTEM, COMPACT_PYTHON_INSTRUCTIONS, _PERSISTENT_INSTRUCTIONS,
-                            _failure_diagnostics, validate_failure_diagnostics)
+                            python_solver_instructions, _failure_diagnostics, validate_failure_diagnostics)
 from .python_tool import PythonTool
 from .storage import HarnessError, digest, local_area, read_record, valid_id, write_new
 from .solver_inputs import validate_solver_input_policy
@@ -45,6 +44,7 @@ def _directory(root, request_id):
 
 def _public(state):
     """Return the exact content-free schema, rejecting altered diagnostic text."""
+    from .markdown_subquestions import NUMBERED_POLICIES, NUMBERED_POLICY
     if state.get("schema_version") != 1 or state.get("scope") not in {"solver_stage_only", "python_solver_probe"}:
         raise HarnessError("The saved comparison receipt is invalid.")
     for key in ("run_id", "question_id"):
@@ -56,6 +56,9 @@ def _public(state):
     if model not in PYTHON_PROBE_MODELS or (not python_only and model != QWEN_SOLVER_MODEL):
         raise HarnessError("The saved comparison model is invalid.")
     output.update(model=model, logical_attempts_per_mode=1, formatter_calls=0, grader_calls=0)
+    subquestion_policy = state.get("subquestion_policy", NUMBERED_POLICY)
+    if subquestion_policy not in NUMBERED_POLICIES:
+        raise HarnessError("The saved comparison subquestion policy is invalid.")
     modes = ("python",) if python_only else MODES
     if set(state["modes"]) != set(modes):
         raise HarnessError("The saved comparison modes differ from their authorized scope.")
@@ -66,7 +69,7 @@ def _public(state):
             raise HarnessError("The saved Python probe source pipeline is invalid.")
         output.update(source_pipeline=source_pipeline, solver_pipeline="qwen_python" if model == QWEN_SOLVER_MODEL else "python_solver_probe",
                       execution_mode="markdown_subquestions", answer_formatting_policy="verbatim-answer-format-v1",
-                      formatter_model=QWEN_SOLVER_MODEL, subquestion_policy="markdown-numbered-groups-v1")
+                      formatter_model=QWEN_SOLVER_MODEL, subquestion_policy=subquestion_policy)
     settings = state["settings"]
     if (set(settings) - {"solver_input_policy"} != {"temperature", "reasoning_effort", "budget", "stream", "python_policy", "python_limits"}
             or settings["temperature"] != 0.0 or settings["reasoning_effort"] is not None
@@ -163,10 +166,9 @@ class _ObservedClient:
                 if saved["python_policy"] == PYTHON_SOLVER_POLICY:
                     if isinstance(expected_content, str):
                         expected_content = [{"type": "text", "text": expected_content}]
-                    instructions = (COMPACT_PYTHON_INSTRUCTIONS.format(**saved["python_limits"])
-                                    if saved.get("solver_input_policy") is not None else
-                                    PYTHON_SOLVER_SYSTEM.format(**saved["python_limits"],
-                                                                session_instructions=_PERSISTENT_INSTRUCTIONS))
+                    instructions = python_solver_instructions(
+                        **saved["python_limits"], python_policy=saved["python_policy"],
+                        solver_input_policy=saved.get("solver_input_policy"))
                     expected_content.append({"type": "text", "text": instructions})
                     expected_settings = (*expected_settings[:-1], True)
                 if content != expected_content or settings != expected_settings:
@@ -293,6 +295,7 @@ def _run_comparison(root, run_id, question_id, request_id, client_factory, *, st
         raise HarnessError("The isolated Python tool is unavailable; no solver comparison was started.")
     state = {"schema_version": 1, "request_id": request_id, "run_id": run_id, "question_id": question_id,
              "scope": scope, "model": model, "source_pipeline": source_pipeline,
+             "subquestion_policy": record["subquestion_plan"]["policy"],
              "created_at": datetime.now(timezone.utc).isoformat(),
              "settings": {"temperature": 0.0, "reasoning_effort": record.get("reasoning_effort"),
                           "budget": record.get("budget"), "stream": record["python_policy"] == PYTHON_SOLVER_POLICY,

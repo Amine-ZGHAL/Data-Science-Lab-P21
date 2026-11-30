@@ -261,7 +261,8 @@ class UIWorkflowTests(UITestCase):
         spec.loader.exec_module(guard)
         for filename in ("index.html", "app.js", "style.css", "question-controls.js"):
             self.assertTrue(guard.allowed("eth_harness/web/" + filename))
-        for filename in ("test_python_ui.js", "test_question_controls_web.js", "test_retry_model_override_web.js"):
+        for filename in ("test_python_ui.js", "test_question_controls_web.js", "test_retry_model_override_web.js",
+                         "test_shared_diagram_web.js", "test_grouped_scoring_web.js"):
             self.assertTrue(guard.allowed("tests/" + filename))
         self.assertFalse(guard.allowed("tests/other.js"))
         for filename in ("questions.jsonl", "answers.jsonl", ".env", "results.json", "other.js", "nested/app.js"):

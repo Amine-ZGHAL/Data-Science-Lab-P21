@@ -139,7 +139,7 @@ class AssessmentStore:
         keys = {"id", "run_id", "exam_id", "exam_sha256", "created_at", "model", "budget",
                 "status", "materials", "cases", "results", "parent_id", "summary",
                 "schema_version", "prompt_version", "input_sha256", "answer_labels"}
-        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency", "new_result_ids"}
+        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency", "new_result_ids", "grouped_scoring"}
         if (not isinstance(record, dict) or not keys <= set(record) or set(record) - keys - optional
                 or record["id"] != identifier
                 or type(record["schema_version"]) is not int or record["schema_version"] != 1
@@ -206,11 +206,22 @@ class AssessmentStore:
                 raise HarnessError("Invalid saved exam grading inventory.")
             inventory = validate_inventory(context["inventory"])
             answer_ids = {item["answer_id"] for item in inventory if item["answer_id"] is not None}
-            if not set(by_id) <= answer_ids or record.get("exam_score") != build_exam_score(inventory, results):
+            if not set(by_id) <= answer_ids or record.get("exam_score") != build_exam_score(
+                    inventory, results, grouped_scoring=record.get("grouped_scoring")):
                 raise HarnessError("The saved exam score does not match its question inventory and results.")
+        if "grouped_scoring" in record:
+            from .estimated_points import validate_grouped_inputs
+            validate_grouped_inputs(record["grouped_scoring"], materials, cases,
+                                    record.get("grading_context", {}).get("inventory"))
+            if (not record["grouped_scoring"]["groups"]
+                    or record["grouped_scoring"]["original_marking"] != record.get("printed_marking")
+                    or any(group["model"] != record["model"] for group in record["grouped_scoring"]["groups"])):
+                raise HarnessError("Grouped scoring must retain its saved grader and original marking evidence.")
         if "printed_marking" in record:
             marking = validate_marking(record["printed_marking"])
-            known = {item["question_id"] for item in record.get("grading_context", {}).get("inventory", [])}
+            marking_inventory = (record["grouped_scoring"]["original_inventory"] if "grouped_scoring" in record
+                                 else record.get("grading_context", {}).get("inventory", []))
+            known = {item["question_id"] for item in marking_inventory}
             if not known or any(question["question_id"] not in known
                                 for batch in marking["batches"] for question in batch["questions"]):
                 raise HarnessError("Printed points must belong to the saved question inventory.")
@@ -230,7 +241,8 @@ class AssessmentStore:
 
     def _write(self, record):
         if "grading_context" in record:
-            record["exam_score"] = build_exam_score(record["grading_context"]["inventory"], record["results"])
+            record["exam_score"] = build_exam_score(record["grading_context"]["inventory"], record["results"],
+                                                    grouped_scoring=record.get("grouped_scoring"))
         self._validate(record, record["id"])
         path = self._path(record["id"])
         raw = (json.dumps(_pack_images(record), ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
@@ -296,9 +308,10 @@ class AssessmentStore:
         for record in history:
             if record.get("kind", "grading") == "test":
                 continue
+            grouped_ids = {group["representative_id"] for group in record.get("grouped_scoring", {}).get("groups", [])}
             if record["exam_id"] == run["exam_id"] and record["exam_sha256"] == run["exam_sha256"]:
                 for item in record["materials"]:
-                    if (item["answer_id"] in answer_labels and
+                    if (item["answer_id"] not in grouped_ids and item["answer_id"] in answer_labels and
                             record["answer_labels"][item["answer_id"]] == answer_labels[item["answer_id"]]):
                         materials.setdefault(item["answer_id"], item)
         return {"assessments": [record for record in history if record["run_id"] == run["id"]],
@@ -332,6 +345,62 @@ class AssessmentStore:
             record["printed_marking"] = validate_marking(printed_marking)
         return self._execute(record, pipeline, progress, concurrency=concurrency)
 
+    def point_resolution_source(self, identifier, run):
+        """Check an explicit scoring-only upgrade without changing any records."""
+        from .estimated_points import can_group
+        parent = self.get(identifier)
+        if (parent["status"] == "running" or parent.get("kind", "grading") != "grading"
+                or parent.get("grouped_scoring") is not None or run.get("status") == "running"
+                or parent["run_id"] != run["id"] or parent["exam_id"] != run["exam_id"]
+                or parent["exam_sha256"] != run["exam_sha256"]
+                or not can_group(parent)):
+            raise HarnessError("Select a finished assessment with unresolved point allocations and saved answers.")
+        if any(child.get("parent_id") == identifier and child.get("grouped_scoring") is not None
+               for child in self.for_run(run)["assessments"]):
+            raise HarnessError("This assessment already has a saved point-resolution child; use that assessment.")
+        if run.get("execution_mode") == "markdown_subquestions":
+            from .solver_retry_policy import continuous_retry_candidates
+            if any(item["eligible"] for item in continuous_retry_candidates(run)):
+                raise HarnessError("Finish recoverable solver work before freezing parent-level point allocations.")
+        return parent
+
+    def resolve_points(self, identifier, run, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY):
+        """Freeze estimated allocations, then grade only the affected parent groups.
+
+        This explicit transition never modifies solver answers or old grades.
+        Unaffected cases, grades, images and marking evidence remain unchanged.
+        """
+        from .estimated_points import prepare_grouped_scoring
+        self._validate_concurrency(concurrency)
+        parent = self.point_resolution_source(identifier, run)
+        if (pipeline.client.model != parent["model"]
+                or getattr(pipeline, "prompt_version", PROMPT_VERSION) != parent["prompt_version"]
+                or pipeline.budget != parent["budget"]):
+            raise HarnessError("Point resolution must retain the saved grader and grading method.")
+        prepared = prepare_grouped_scoring(run, parent["materials"], parent["cases"],
+                                          parent["grading_context"]["inventory"], parent.get("printed_marking"),
+                                          pipeline.client, progress=progress)
+        grouped = prepared["grouped_scoring"]
+        if not grouped or not grouped["groups"]:
+            raise HarnessError("No complete parent question has safely resolvable point allocations.")
+        changed = [group["representative_id"] for group in grouped["groups"]]
+        removed = {identifier for group in grouped["groups"] for identifier in group["member_answer_ids"]}
+        cases = prepared["cases"]
+        record = copy.deepcopy(parent)
+        record.update(id="assessment_" + uuid.uuid4().hex, parent_id=parent["id"],
+                      created_at=datetime.now(timezone.utc).isoformat(), status="running",
+                      materials=prepared["materials"], cases=cases, grouped_scoring=grouped,
+                      grading_context={"inventory": prepared["inventory"]},
+                      results=[copy.deepcopy(result) for result in parent["results"]
+                               if result["question_id"] not in removed],
+                      new_result_ids=changed, input_sha256=self._input_hash(cases))
+        record["answer_labels"] = {key: copy.deepcopy(parent["answer_labels"][key])
+                                   for key in {case["question_id"] for case in cases}}
+        for group in grouped["groups"]:
+            record["answer_labels"][group["representative_id"]] = {"problem": group["problem"], "subproblem": ""}
+        record["summary"] = _summary(cases, record["results"])
+        return self._execute(record, pipeline, progress, concurrency=concurrency, question_ids=set(changed))
+
     def retryable(self, identifier, *, question_id=None):
         record = self.get(identifier)
         resolved = {result["question_id"] for result in record["results"] if not needs_grading_retry(result)}
@@ -354,6 +423,8 @@ class AssessmentStore:
         """
         self._validate_concurrency(concurrency)
         parent = self.get(identifier)
+        if parent.get("grouped_scoring") is not None:
+            raise HarnessError("Grouped parent grading cannot be continued with changed solver answers; create a new assessment.")
         if (parent["status"] == "running" or parent.get("kind", "grading") != "grading"
                 or parent["run_id"] == run["id"] or parent["exam_id"] != run["exam_id"]
                 or parent["exam_sha256"] != run["exam_sha256"]

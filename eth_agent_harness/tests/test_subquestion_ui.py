@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 from eth_harness.client import Completion, ClientError
 from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
-from eth_harness.solver_inputs import COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, NUMBERED_POLICY
+from eth_harness.solver_inputs import (COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                                      CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM)
+from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, DIAGRAM_POLICY
 from eth_harness.structured_exams import prepare_grading
 from eth_harness.ui_server import UIApp
 from marking_fixtures import is_marking
@@ -167,7 +168,7 @@ class NumberedClient(RecordingExamClient):
             for index, label in enumerate(("1.1(a)", "1.1(b)", "1.2(c)", "1.2(d)", "1.3"))]})
 
     def complete(self, messages, max_tokens):
-        if messages[0]["content"] == MARKDOWN_NUMBERED_GROUP_SYSTEM:
+        if messages[0]["content"] in (MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM):
             self.calls.append((deepcopy(messages), max_tokens))
             return Completion(json.dumps({"questions": [
                 {"parent_id": "md_1", "subproblem": label, "answer_labels": labels,
@@ -178,7 +179,8 @@ class NumberedClient(RecordingExamClient):
                     ("1.2", ["c", "d"], 7, 9, ["1.1"]),
                     ("1.3", [""], 10, 11, []))], "warnings": []}), 20, 10, "stop")
         if (self.fail_first and messages[0]["content"] in
-                (MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM)
+                (MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                 CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM)
                 and data(messages)["subproblem"] == "1.1"):
             self.calls.append((deepcopy(messages), max_tokens))
             raise ClientError("Invented HTTP 502 from the solver")
@@ -208,11 +210,11 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         formatter = FakeFormatter()
         run, solver = self.solve(formatter=formatter)
         self.assertEqual(run["status"], "ok")
-        self.assertEqual(run["subquestion_plan"]["policy"], NUMBERED_POLICY)
+        self.assertEqual(run["subquestion_plan"]["policy"], DIAGRAM_POLICY)
         requests = {data(messages)["subproblem"]: data(messages) for messages, _ in solver.calls}
         self.assertEqual(set(requests), {"1.1", "1.2", "1.3"})
         self.assertTrue(all("expected_answers" not in request for request in requests.values()))
-        self.assertTrue(all(messages[0]["content"] == COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM
+        self.assertTrue(all(messages[0]["content"] == CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM
                             for messages, _ in solver.calls))
         self.assertIn("(a) Calculate", requests["1.1"]["subquestion_markdown"])
         self.assertIn("(b) Calculate", requests["1.1"]["subquestion_markdown"])

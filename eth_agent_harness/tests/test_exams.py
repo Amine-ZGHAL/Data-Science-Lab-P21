@@ -14,11 +14,13 @@ from eth_harness.client import ClientError, Completion, EmptyAnswerError
 from eth_harness.exams import ExamStore, EXAM_BASELINE_SYSTEM, parse_exam_answers
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM
 from eth_harness.markdown_subquestion_runs import (MARKDOWN_SUBQUESTION_SOLVER_SYSTEM,
     MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM)
 from eth_harness.solver_inputs import (COMPACT_SUBQUESTION_SOLVER_SYSTEM,
-    COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM)
+    COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
+    CONCISE_SUBQUESTION_SOLVER_SYSTEM, CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM,
+    CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM)
 from eth_harness.storage import HarnessError
 
 
@@ -120,7 +122,7 @@ class FakeClient:
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
             return Completion(json.dumps({"answers": matching}), 123, 45, self.finish_reason)
-        if system == MARKDOWN_NUMBERED_GROUP_SYSTEM:
+        if system in (MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM):
             payload = json.loads(messages[1]["content"])
             targets = []
             for parent in payload["problems"]:
@@ -148,7 +150,8 @@ class FakeClient:
                                     "depends_on": [], "answer_labels": children or [""]})
             return Completion(json.dumps({"questions": targets, "warnings": []}), 123, 45, "stop")
         if system in (MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM,
-                      COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM):
+                      COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                      CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM, CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM):
             content = messages[1]["content"]
             question = json.loads(content[0]["text"] if isinstance(content, list) else content)
             try:
@@ -156,7 +159,8 @@ class FakeClient:
             except (ValueError, KeyError, TypeError):
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
-            if system in (MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM):
+            if system in (MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
+                          CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM):
                 labels = [(question["subproblem"] + "".join("(" + part + ")" for part in label.split("/"))
                            if question["subproblem"] and label else question["subproblem"] or label)
                           for label in question["answer_labels"]]
@@ -210,7 +214,8 @@ class FakeClient:
         if system.startswith("Structure an exam transcription; do not solve or grade it."):
             return Completion(json.dumps(self.questions), 123, 45, "stop")
         if system.startswith("Solve only the supplied question or subproblem.") or system in (
-                MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, COMPACT_SUBQUESTION_SOLVER_SYSTEM):
+                MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, COMPACT_SUBQUESTION_SOLVER_SYSTEM,
+                CONCISE_SUBQUESTION_SOLVER_SYSTEM):
             question = json.loads(messages[1]["content"])
             try:
                 answers = json.loads(self.content)["answers"]

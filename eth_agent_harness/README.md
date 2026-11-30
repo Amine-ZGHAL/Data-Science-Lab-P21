@@ -41,12 +41,52 @@ DeepSeek majority grader with official solution crops.**
 
 Numbered questions such as 1.1 and 1.2 still run separately; nested lettered parts
 stay together. Shared givens, diagrams, declared dependencies and reuse of earlier
-related answers follow the existing saved plan. The solver can run a calculation and
+related answers follow the saved plan. The solver can run a calculation and
 use its output before giving its free-form answer. The existing formatter then
 selects verbatim answer spans without rewriting them. Only the grader receives
 official solutions. Python is available only to the solver.
 
-New Markdown runs use `solver_input_policy: compact-v1`: shorter instructions,
+### Shared diagram descriptions
+
+New numbered-question plans use `markdown-numbered-groups-diagrams-v2`.
+The app identifies extractor `Figure description` blocks and saves their exact
+text with stable IDs, source line ranges and source pages. The existing
+subquestion-planning request assigns `diagram_refs` to each question; there is
+no additional model request to rewrite these descriptions. References are
+separate from `depends_on`, which continues to mean earlier solver answers.
+A description can be shared across relevant subquestions and can appear after
+the question that needs it.
+
+Each referenced description appears once in the input to every solver candidate,
+the selection judge when enabled, and the grading context. The saved text is not
+summarized or rewritten. Python remains a solver tool and Qwen still selects
+verbatim answer spans; official solution descriptions are excluded from solver
+context and official solution crops remain grader-only.
+
+Coverage is checked before any solver request. Unmapped or ambiguous question
+descriptions block solving and stay visible for review. In **Numbered subquestion
+responses**, **Shared diagram context** shows coverage, and each question's
+**Attached diagram descriptions** shows its exact text and source location.
+Correct the extraction or mapping and start a new run when coverage is blocked.
+The mapping can still be semantically wrong even when coverage is complete;
+inspect the attached descriptions when a question appears to lack context.
+
+The new preparation policy has a separate cache identity. Existing saved plans,
+answers, candidates, grading history and retries retain their original inputs;
+they are not silently upgraded. Running jobs keep their loaded code until a later
+idle server restart.
+
+New Markdown runs use `solver_input_policy: compact-v2`: shorter input packaging
+plus instructions for concise, complete worked answers. Solvers use one direct
+method unless multiple methods are requested, retain essential derivations/proofs,
+assumptions, units and final results,
+and avoid restating questions, narrating plans, repeating checks or adding recaps.
+Python solvers combine related computations when practical, print only relevant
+results, and avoid copying tool transcripts into the answer. This is a prompt
+preference, not a hard output-token or word limit; actual output savings depend on
+the model and question. Reasoning effort, model choices and grading are unchanged.
+
+Both compact versions retain the `compact-v1` input packaging:
 compact JSON, no empty optional context fields, and no repeated internal answer
 metadata. Full question text, shared givens, prerequisite questions and answers,
 answer labels and diagrams are preserved. Python feedback keeps outputs, errors,
@@ -54,7 +94,8 @@ status and truncation flags while omitting elapsed time and repeated instruction
 the full code/result history and persistent session remain available. This does
 not add truncation, summarization, output-token limits or extra model calls.
 The policy is frozen when a batch is created and inherited by retries. Existing
-runs and queued entries in older batches retain their original prompt format.
+legacy and `compact-v1` runs, including queued entries and saved candidates,
+retain their original prompt format and instructions.
 A running server loads this change only after its next restart; do not interrupt
 active work to apply it.
 
@@ -78,24 +119,36 @@ The shared request gate still spaces request starts by at least 6.5 seconds;
 concurrent candidates can overlap without sending a burst. Independent question
 groups retain their existing concurrency setting.
 
-The same solver model then acts as a selection judge, at temperature 0. It sees
-the question and the three candidate solutions, never official solutions,
+With two or three complete candidates, the same solver model acts as a selection
+judge, at temperature 0. It sees the question and only the successful candidates,
+using their original IDs, never official solutions,
 rubrics or grades. It groups equivalent final answers and selects the strongest
 reasoning within the agreeing majority. If all three differ, it selects the most
 coherent solution. Its response contains only candidate IDs and agreement
 groups. The harness validates that selection and copies the chosen solver text
 unchanged; it does not accept a rewritten answer from the judge. The usual
-verbatim formatter and separate grader run afterward.
+verbatim formatter and separate grader run afterward. If exactly one candidate
+succeeds, its text is retained unchanged without a judge call. If none succeed,
+the question remains eligible for its configured retry policy.
 
 Each completed candidate is saved as it finishes, even if an earlier-numbered
 candidate is still running. Candidate IDs and the judge's input order remain
-stable. The judge waits until all three successful candidates are saved. A retry
-reuses successful candidates and launches only unresolved slots; a failed judge
-can be retried without repeating them. A formatting retry reuses the selected
+stable. A new question waits for the three candidate attempts to finish before
+selecting among their successful results. A continuation with any saved successful
+candidate performs selection immediately, without retrying failed or unattempted
+candidate slots. Only a continuation with no usable candidate requests new solver
+work. A failed judge can be retried using the same saved candidates. A formatting retry reuses the selected
 answer. Candidate and selection calls are reported separately and share the
 existing request pacing. Existing runs retain their original strategy and saved
 work. A running server keeps its loaded implementation until an idle restart;
 changing the code does not restart or change an active batch.
+
+For a campaign already using `until_solved_except_504`, repeating the existing
+solver-retry-policy transition safely rechecks terminal entries for newly eligible
+saved-candidate selection. It preserves counters, references and completed grades,
+and does not duplicate queued or active work. An unused candidate's HTTP 504 does
+not block selecting another saved successful answer; an unresolved judge or
+formatter HTTP 504 remains excluded by that policy.
 
 ### Stop or restart one active question
 
@@ -103,7 +156,10 @@ The active-job panel and **Batch results → Active questions** provide **Stop**
 and **Restart** for each active Markdown solver/formatter question and grading
 answer. Stop cancels that question's unfinished model requests; other questions
 continue. Restart also works directly on a running question, first stopping its
-calls and then continuing only unfinished requests. Completed solver candidates,
+calls and then continuing from saved work. If any candidate has been saved,
+Restart cancels the remaining candidate calls and selects from those saved
+successes; it does not resend the unfinished candidates. With no saved candidate,
+Restart resumes unfinished requests. Completed solver candidates,
 selected answers, Python state and completed grading votes are retained.
 
 Replacement requests start only after the cancelled transports have exited and
@@ -112,6 +168,20 @@ DNS/TLS setup may show **Stopping…** until that setup returns; the cancelled
 request is then prevented from sending. Closing the connection cannot guarantee
 that the provider immediately stops its remote generation. A local Python step
 already executing finishes once before the next pause boundary.
+
+Active questions show each network request's phase, elapsed time and last received
+activity. These are observations, not an automatic stall verdict or time limit.
+Calls that never return require explicit Stop/Restart; returned failures follow
+the configured automatic retry policy.
+
+For `until_solved_except_504` campaigns, failed whole-problem splitting and
+subquestion planning now retry with persisted backoff before any solver answer
+exists. Recovery uses a new child of the saved preparation, retains the original
+source/settings and reuses a valid coarse split. Confirmed HTTP 504 and invalid
+local diagrams remain attention states. Preparation retries never rerun successful
+answers. Under `until_graded`, transient or invalid official-solution mapping
+responses retry preparation of the same saved solver run, before any assessment
+exists; saved grades and official references are never replaced by a fresh pass.
 
 These are live-server controls: stopped questions keep their job slot and wait
 for an explicit Restart. They do not launch a new run, reset saved attempt counts,
@@ -152,6 +222,31 @@ New Python batches save the current v3 policy automatically; do not include a
 `python_policy` field in the creation request. `"grading_retry_policy": "until_graded"`
 is the default. Omitting the Python fields leaves the standard pipeline unchanged.
 
+To keep retrying failed solving without an attempt cap, set
+`"solver_retry_policy": "until_solved_except_504"` when creating a batch. Existing
+batches and creation requests that omit this field retain the bounded policy.
+This opt-in requires `"reference_policy": "solution_pdf"`.
+The continuous policy retries failed solver candidates, answer selection and
+formatting until a usable answer is saved, except when a currently unresolved
+request has a confirmed HTTP 504 failure. Unknown failure causes remain eligible;
+a recovered historical 504 does not block otherwise eligible unfinished work.
+Successful answers and candidate slots are preserved, and formatter retries reuse
+the saved solver output. If interruption left a validated selected answer before
+formatting started, the same policy resumes formatting from that exact answer;
+it does not regenerate candidates or repeat the judge. Retries use persisted backoff and the shared request gate;
+attempt counters and histories are never reset.
+
+For an existing batch, authenticate the idempotent
+`POST /api/exam-batches-solver-retry-policy` transition with
+`{"batch_id":"batch_<id>","solver_retry_policy":"until_solved_except_504"}`.
+Read the saved policy before repeating an uncertain request. Current jobs keep
+running, and solver retries and unresolved grading take turns using the existing
+official assessment and frozen references. Only newly available or changed
+answers receive new grading. This does not change another batch's policy or
+remove the Python tool budget within an individual solving attempt. Missing
+inputs, invalid checkpoints or unsafe dependency continuations still require
+attention; successful work is never repeated to get past them.
+
 The default limits are **8 model turns and 6 Python executions per numbered
 question group**. Live jobs display model turns, actual HTTP attempts, Python
 calls and Python failures. Finished group checkpoints persist these counts with
@@ -168,7 +263,8 @@ For saved exam runs,
 `uv run --locked --no-env-file python -m eth_harness exam-python-status --run-id run_<id>`
 prints only aggregate solver failure categories, formatter/missing-answer group
 counts and Python/model call counters; it neither reads credentials nor starts
-or retries work.
+or retries work. Current unresolved candidate failures are reported separately
+from historical attempt totals, which can include failures already recovered.
 
 Retries retain the selected pipeline, limits and saved question plan. A
 formatter-only retry reuses the saved solver answer. Successful answers and grades
@@ -327,7 +423,10 @@ For a real exam:
    1.1 together.** If a problem has no numbered question level, its parts stay
    together. The dedicated `SWISSAI_STRUCTURING_MODEL` first locates whole-problem
    boundaries, then plans the numbered questions, their answer labels, shared
-   givens and dependencies. Exact source chunks and linked diagrams are saved.
+   givens, dependencies and explicit references to extracted figure descriptions.
+   Exact source chunks, linked diagrams and verbatim descriptions are saved.
+   Description mappings include shared and later figures and are checked before
+   solving; missing or ambiguous mappings remain visible for review.
    Unchanged Markdown reuses compatible splits and plans across models; older
    individual-subquestion plans are not reused for the new grouping. Every new
    run generates fresh solver answers, with no answers inherited from another
@@ -340,7 +439,8 @@ For a real exam:
    answer format. It never rewrites maths or generates missing answers. Missing
    parts receive an explicit no-answer marker. Answers and
    grades remain separately viewable by lettered part. Open **Numbered subquestion
-   responses** to inspect requests, diagrams, dependencies and outcomes.
+   responses** to inspect requests, attached descriptions and their source
+   locations, diagrams, dependencies and outcomes.
    Historical whole-problem and individual-subquestion runs retain their saved
    grouping and retries. The UI's new-run note reflects the running server's mode;
    restart it to use the new grouping. Structured JSON inputs keep their existing
@@ -459,6 +559,15 @@ checkpoint requires attention instead of starting the exam again.
 Recovery resumes at saved question checkpoints, not inside an unfinished Python
 conversation: an interrupted group starts a new isolated Python session.
 
+Groups that never started can be continued through the authenticated
+`/api/exam-batches-solver-missing` endpoint with `batch_id`, `item_id`,
+`question_ids` and a durable `request_id`. This also accepts the exact empty
+selection placeholder saved before the first candidate call, provided its
+request counts, usage and outputs are empty. Saved candidate or judge attempts,
+answers, completed grades and existing attempt counts are never replaced by
+this action. The original official assessment supplies incremental grading for
+newly returned answers.
+
 After an interrupted grading job, an explicit request to the authenticated
 `/api/exam-batches-retry-unfinished` endpoint with `batch_id` and selected
 `item_ids` adopts the uniquely matching unfinished assessment. Missing answers or
@@ -566,6 +675,20 @@ The folder can also be supplied at startup:
 ```sh
 uv run --locked --no-env-file python -m eth_harness ui --pdf-folder /absolute/path/to/pdfs
 ```
+
+For an additional extracted exam collection, set `--extractor-output` to its
+Markdown directory and `--pdf-folder` to its official solution directory. Flat
+`.llm.md` files are supported. Keep the same harness root to retain saved runs
+and campaigns, and switch catalogs only after existing work finishes.
+
+If solution filenames differ from the legacy `Exam_<id>_sol.pdf` convention,
+add `--solution-map /absolute/path/to/solution-map.json`. This local JSON object
+contains exact filename pairs, for example
+`{"Synthetic_Fluids.llm.md": "Synthetic_Fluids_sol.pdf"}`. It contains filenames
+only; paths and ambiguous mappings are rejected. Files are neither renamed nor
+matched approximately. The mapping is loaded at startup and used only when
+preparing official grader references. Grading continues to freeze the matched
+PDF hash and problem-specific crops; solver inputs never receive solutions.
 
 PDF rendering uses PDFium and Pillow from the shared uv environment. Smaller page
 groups reduce request size; model reasoning and provider limits can still cause
@@ -715,6 +838,26 @@ The displayed percentage is always provisional. An informational review flag
 alone does not withhold valid marks. A legacy Markdown run without a matching
 question inventory has per-answer assessments only, with no model exam percentage.
 
+#### Resolving missing point allocations (opt-in)
+
+For an eligible saved incomplete assessment, **Resolve missing point allocations**
+creates a separate assessment that grades unresolved parent questions as whole
+groups. The grader sees the saved answers for that parent together with its frozen
+grading materials. Known printed totals and weights are preserved; only missing
+allocations are estimated. These estimates are model judgments, not official marks.
+If a parent maximum is also unknown, its estimate is disclosed separately; the
+resulting percentage does not use entirely official weights.
+This action is explicit: ordinary assessments retain the scoring rules above.
+
+Scores that use estimates are labelled **Provisional score · estimated point
+allocation**. Grouped assessments report **grading units**, including whole parent
+questions, and retain the original answer-part count. A completed parent grade
+does not mean every child answer received a separate grade. Only unresolved parent
+groups are newly graded; unaffected grades, solver answers, frozen references and
+earlier assessment history are preserved. Retrying a grouped assessment keeps its
+saved grouping and allocation rather than inventing a new distribution each time.
+Failed grades or missing solver work can still leave the result incomplete.
+
 History records the model, prompt version, frozen input and per-part
 results separately from solver runs and manual grades. A failed assessment has
 no score. **Retry this grade** is available on every answer, including successful
@@ -775,7 +918,8 @@ Code boundaries are deliberately small:
 - `markdown_runs.py`: solves whole Markdown problems concurrently and retries
   individual problems using the saved split.
 - `markdown_subquestions.py`: plans numbered-question ranges, child answer labels,
-  givens and dependencies; caches plans by source content and grouping policy.
+  givens, answer dependencies and explicit diagram-description references; caches
+  plans by source content and preparation policy.
 - `markdown_subquestion_runs.py`: runs numbered questions with their lettered
   parts together and retries dependencies, retaining historical subquestion support.
 - `answer_formatter.py`: maps free-text solver output to answer fields through
@@ -786,7 +930,7 @@ Code boundaries are deliberately small:
   and grading flow without exposing grading references to the solver.
 - `python_pipeline.py`: standalone JSONL runs and monitoring, plus request-counting
   and limit-validation helpers shared by the exam pipeline.
-- `exam_batches.py`: durable scheduling, bounded solver retries, continuous grading
+- `exam_batches.py`: durable scheduling, bounded or opt-in continuous non-504 solver retries, continuous grading
   and explicit interruption recovery without replacing completed work.
 - `solver_mode_comparison.py`: optional CLI probes of one saved question, with
   independent receipts and no mutation of campaign results.

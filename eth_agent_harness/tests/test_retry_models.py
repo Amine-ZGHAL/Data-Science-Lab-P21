@@ -6,6 +6,7 @@ from eth_harness.retry_models import (BASE_QWEN_MODEL, QWEN_FP8_MODEL,
                                      effective_question_models, validate_override_ancestry,
                                      validate_question_model_overrides, validate_retry_model_override)
 from eth_harness.storage import HarnessError
+from eth_harness.markdown_subquestions import DIAGRAM_POLICY
 
 
 def source():
@@ -29,6 +30,19 @@ def child(parent):
 
 
 class RetryModelProvenanceTests(unittest.TestCase):
+    def test_diagram_plan_allows_only_the_authorized_failed_leaf_endpoint_retry(self):
+        parent = source()
+        parent["subquestion_plan"]["policy"] = DIAGRAM_POLICY
+        validate_retry_model_override(parent, "B", QWEN_FP8_MODEL)
+        value = child(parent)
+        validate_override_ancestry(parent, value)
+        self.assertEqual(effective_question_models(value, "B")["solver_model"], QWEN_FP8_MODEL)
+        with self.assertRaises(HarnessError):
+            validate_retry_model_override(parent, "A", QWEN_FP8_MODEL)
+        parent["subquestion_plan"]["policy"] = "unknown-diagram-policy"
+        with self.assertRaises(HarnessError):
+            validate_retry_model_override(parent, "B", QWEN_FP8_MODEL)
+
     def test_legacy_defaults_and_selected_effective_pair(self):
         parent = source()
         validate_retry_model_override(parent, "B", QWEN_FP8_MODEL)

@@ -172,7 +172,7 @@ class QuestionControlsSolverTests(unittest.TestCase):
         self.assertEqual(solver.successes, Counter({f"md_1_q_{index}": 1 for index in range(1, 5)}))
         self.assertEqual(saved["api_calls"], 10)  # Two preparation, four solver and four formatter calls.
 
-    def test_cancelled_candidate_restarts_only_that_call_and_keeps_checkpoint(self):
+    def test_restart_keeps_saved_candidate_without_resending_cancelled_peers(self):
         class ParallelSolver(Solver):
             def __init__(self):
                 super().__init__()
@@ -227,11 +227,13 @@ class QuestionControlsSolverTests(unittest.TestCase):
             saved = self.finish(record, thread, errors)
         checkpoint = saved['answer_selection_results'][TARGET]
         self.assertEqual(checkpoint['candidates'][prior['id'] - 1], prior)
-        self.assertEqual([len(slot["attempts"]) for slot in checkpoint["candidates"]], [1, 1, 1])
-        self.assertEqual(solver.physical[TARGET], 5)
-        self.assertEqual(solver.successes[TARGET], 3)
-        self.assertEqual(len(judge.calls), 4)
-        self.assertEqual(saved["api_calls"], 22)
+        self.assertEqual([len(slot["attempts"]) for slot in checkpoint["candidates"]], [1, 0, 0])
+        self.assertEqual(checkpoint["selection_method"], "sole_candidate")
+        self.assertEqual(checkpoint["selected_candidate"], prior["id"])
+        self.assertEqual(solver.physical[TARGET], 3)
+        self.assertEqual(solver.successes[TARGET], 1)
+        self.assertEqual(len(judge.calls), 3)
+        self.assertEqual(saved["api_calls"], 19)
 
     def test_formatter_control_preserves_all_candidates_and_judge(self):
         solver, formatter = Solver(block_at=99), BlockingFormatter()

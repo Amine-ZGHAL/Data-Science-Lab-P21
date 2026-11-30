@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from .answer_formatter import DEFAULT_FORMATTER_MODEL, POLICY as ANSWER_FORMATTING_POLICY
 from .python_exam import PIPELINES as PYTHON_PIPELINES, expected_model
 from .python_solver import PYTHON_SOLVER_POLICY
-from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
+from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 from .retry_models import BASE_QWEN_MODEL, QWEN_FP8_MODEL, effective_question_models, validate_override_ancestry
 from .client import ClientError, Completion
 from .question_controls import QuestionControls, job_scope
@@ -92,7 +92,7 @@ class ExamDemoClient:
 
 class UIApp:
     def __init__(self, root: Path, demo_only: bool = False, exam_output: Path | None = None,
-                 pdf_folder: Path | None = None):
+                 pdf_folder: Path | None = None, solution_map: Path | None = None):
         self.root = root.resolve()
         self.private = local_area(root, "private")
         self.results = local_area(root, "results")
@@ -107,6 +107,10 @@ class UIApp:
         self._request_limiter = RequestLimiter(shared_schedule=None if demo_only else
             SharedRequestSchedule(self.private / "api-request-schedule.sqlite3"))
         self.pdf_library = PdfLibrary(None if demo_only else pdf_folder)
+        self.solution_filename_map = {}
+        if solution_map is not None and not demo_only:
+            from .solution_pdf_preparation import load_solution_filename_map
+            self.solution_filename_map = load_solution_filename_map(solution_map)
         if demo_only:
             # A separate invented catalog: never discover real extractor outputs.
             demo_root = confined(self.private / "exam-demo", self.private)
@@ -221,6 +225,9 @@ class UIApp:
                     final["assessment_id"] = result["assessment_id"]
             except (HarnessError, ClientError) as exc:
                 final = {"status": "failed", "stage": "Stopped", "run_id": None, "error": str(exc)}
+                from .preparation_diagnostics import PreparationFailure
+                if isinstance(exc, PreparationFailure):
+                    final["preparation_failure"] = dict(exc.diagnostic)
             except Exception:
                 final = {"status": "failed", "stage": "Stopped", "run_id": None,
                          "error": "The local operation could not finish. Check input formats and local configuration."}
@@ -526,7 +533,8 @@ class UIApp:
                 prepare_run_solution_pdf(
                     self.root, run, self.pdf_library,
                     lambda: self._limited_client(make_client(self.root, "structuring"), job_id),
-                    progress=lambda stage: self._stage(job_id, stage))
+                    progress=lambda stage: self._stage(job_id, stage),
+                    **({"filename_map": self.solution_filename_map} if self.solution_filename_map else {}))
                 grading_cases = apply_run_solution_pdf(self.root, run, grading_cases)
                 grading_materials = [{**material, "reference_solution": ""}
                                      for material in grading_materials]
@@ -547,6 +555,38 @@ class UIApp:
             return {"run_id": run["id"], "assessment_id": assessment["id"]}
 
         return self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"], model=model.strip() or None)
+
+    def point_resolution_diagnostics(self, identifier):
+        """Expose fixed eligibility categories without any saved exam content."""
+        from .estimated_points import diagnose_grouping
+        return diagnose_grouping(self.assessment_store.get(identifier))
+
+    def resolve_exam_points(self, payload):
+        """Explicit estimated allocations and whole-parent scoring from saved inputs."""
+        if self.demo_only:
+            raise HarnessError("Live assessment is disabled in the synthetic demo.")
+        if not isinstance(payload, dict) or set(payload) != {"assessment_id"}:
+            raise HarnessError("Select one saved assessment with unresolved point allocations.")
+        parent = self.assessment_store.get(payload["assessment_id"])
+        run = self.exam_store.run(parent["run_id"])
+        self.assessment_store.point_resolution_source(parent["id"], run)
+
+        def worker(job_id):
+            from .__main__ import make_client
+            self._stage(job_id, "Preparing estimated allocations for unresolved parent questions")
+            client = self._limited_client(make_client(self.root, "grader", model=parent["model"]), job_id)
+            pipeline_class = MajorityGradingPipeline if parent["prompt_version"] == MAJORITY_PROMPT_VERSION else GradingPipeline
+            pipeline = pipeline_class(client, budget=parent["budget"])
+            assessment = self.assessment_store.resolve_points(parent["id"], run, pipeline,
+                                        progress=lambda stage: self._stage(job_id, stage))
+            return {"run_id": run["id"], "assessment_id": assessment["id"]}
+
+        phase_started_at = datetime.now(timezone.utc).isoformat()
+        result = self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"],
+                             model=parent["model"], assessment_id=parent["id"])
+        if self._batch_manager is not None:
+            self._batch_manager.bind_point_resolution(parent["id"], result["job_id"], phase_started_at)
+        return result
 
     def retry_exam_assessment(self, payload):
         if self.demo_only:
@@ -586,6 +626,8 @@ class UIApp:
             raise HarnessError("Select one saved descendant run and its previous assessment.")
         parent = self.assessment_store.get(payload["assessment_id"])
         run = self.exam_store.run(payload["run_id"])
+        if parent.get("grouped_scoring") is not None:
+            raise HarnessError("Grouped parent grading cannot be continued with changed solver answers; create a new assessment.")
         source = self.exam_store.run(parent["run_id"])
         if (parent["status"] == "running" or parent.get("kind", "grading") != "grading"
                 or run["status"] == "running" or run["id"] == source["id"]
@@ -595,7 +637,7 @@ class UIApp:
             raise HarnessError("Continue a finished official assessment after targeted Markdown solver retries.")
         frozen = ("exam_id", "exam_sha256", "exam_filename", "exam_markdown", "model", "reasoning_effort",
                   "source_mode", "execution_mode", "markdown_split", "subquestion_plan", "markdown_question_images",
-                  "solver_questions", "question_images", "answer_formatting_policy", "formatter_model",
+                  "solver_questions", "question_images", "answer_formatting_policy", "formatter_model", "requested_subquestion_policy",
                   "solver_pipeline", "python_settings", "python_policy", "answer_selection", "solver_input_policy")
         current, seen = run, set()
         while current["id"] != source["id"]:
@@ -737,8 +779,45 @@ class UIApp:
                            run_id=parent["id"], model=solver_model, source_run_id=parent["id"],
                            retry_part=part, source_running=parent["status"] == "running")
 
+    def retry_exam_preparation(self, payload):
+        """Continue the same frozen exam only when no solver work exists yet."""
+        if self.demo_only:
+            raise HarnessError("Live preparation retries are disabled in the synthetic demo.")
+        if not isinstance(payload, dict) or set(payload) != {"run_id"}:
+            raise HarnessError("Select one saved exam preparation to recover.")
+        parent = self.exam_store.retryable_preparation(payload["run_id"])
+
+        def worker(job_id):
+            from .__main__ import make_client
+            options = {"reasoning_effort": parent["reasoning_effort"]} if parent.get("reasoning_effort") else {}
+            selection = parent.get("answer_selection")
+            if selection:
+                options["temperature"] = selection["candidate_temperature"]
+            if parent.get("solver_pipeline") in PYTHON_PIPELINES:
+                kwargs = {"solver_pipeline": parent["solver_pipeline"]}
+                if selection:
+                    kwargs["temperature"] = selection["candidate_temperature"]
+                client = self._python_solver_client(job_id, parent["python_settings"], **kwargs)
+            else:
+                client = self._limited_client(make_client(self.root, "solver", model=parent["model"], **options), job_id)
+            def preparation_factory():
+                return self._limited_client(make_client(self.root, "structuring"), job_id)
+            def formatter_factory():
+                return self._limited_client(make_client(self.root, "formatter", model=parent["formatter_model"]), job_id)
+            def judge_factory():
+                return self._limited_client(make_client(self.root, "judge", model=parent["model"]), job_id)
+            identifier = self.exam_store.retry_preparation(parent["id"], client,
+                preparation_factory=preparation_factory, formatter_factory=formatter_factory,
+                judge_factory=judge_factory if selection else None,
+                progress=lambda stage: self._stage(job_id, stage))
+            return {"run_id": identifier, "exam_id": parent["exam_id"]}
+
+        return self._start(worker, kind="exam", exam_id=parent["exam_id"], model=parent["model"],
+                           run_id=parent["id"], source_run_id=parent["id"],
+                           retry_part={"preparation": True})
+
     def start_exam_run(self, payload, *, python_policy=None,
-                       solver_input_policy=COMPACT_SOLVER_INPUT_POLICY):
+                       solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY):
         if self.demo_only:
             raise HarnessError("Live runs are disabled in the synthetic demo. Use Run demo.")
         validate_solver_input_policy(solver_input_policy)
@@ -1105,8 +1184,10 @@ class LocalServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None) -> LocalServer:
-    app = UIApp(root, demo_only, exam_output=exam_output, pdf_folder=pdf_folder)
+def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None,
+                solution_map=None) -> LocalServer:
+    app = UIApp(root, demo_only, exam_output=exam_output, pdf_folder=pdf_folder,
+                solution_map=solution_map)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "LocalHarness"
@@ -1162,6 +1243,9 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     self._send(200, app.state())
                 elif path == "/api/status":
                     self._send(200, app.status())
+                elif path.startswith("/api/assessment-point-resolution-candidates/"):
+                    self._send(200, app.point_resolution_diagnostics(
+                        path.removeprefix("/api/assessment-point-resolution-candidates/")))
                 elif path == "/api/exam-batches":
                     self._send(200, {"batches": app.batch_manager.list()})
                 elif path.startswith("/api/exam-batches-solver-retry-candidates/"):
@@ -1223,6 +1307,11 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
                         raise HarnessError("Select a saved batch to keep retrying unresolved grades.")
                     result = app.batch_manager.enable_continuous_grading(payload["batch_id"])
+                elif self.path == "/api/exam-batches-solver-retry-policy":
+                    if (not isinstance(payload, dict) or set(payload) != {"batch_id", "solver_retry_policy"}
+                            or payload["solver_retry_policy"] != "until_solved_except_504"):
+                        raise HarnessError("Select a saved batch and the retry-until-solved-except-504 policy.")
+                    result = app.batch_manager.enable_continuous_solving(payload)
                 elif self.path == "/api/exam-batches-solutions":
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
                         raise HarnessError("Select a saved batch to grade with its official solution PDFs.")
@@ -1255,6 +1344,10 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
                         raise HarnessError("Select the batch entries whose failed grades should retry.")
                     result = app.batch_manager.retry_failed_grading(payload)
+                elif self.path == "/api/exam-batches-point-resolution":
+                    if not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}:
+                        raise HarnessError("Select a campaign and its entries with unresolved point allocations.")
+                    result = app.batch_manager.resolve_points(payload)
                 elif self.path == "/api/pdf-folder":
                     result = app.set_pdf_folder(payload)
                 elif self.path == "/api/pdf-preview":
@@ -1281,6 +1374,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     result = app.start_exam_assessment(payload)
                 elif self.path == "/api/exam-assess-retry":
                     result = app.retry_exam_assessment(payload)
+                elif self.path == "/api/assessment-point-resolution":
+                    result = app.resolve_exam_points(payload)
                 elif self.path == "/api/exam-demo" and payload == {}:
                     result = app.start_exam_demo()
                 elif self.path == "/api/run":
@@ -1304,12 +1399,14 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
     return server
 
 
-def serve(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None):
+def serve(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None, solution_map=None):
     if type(port) is not int or not 1024 <= port <= 65535:
         raise HarnessError("Choose a local port from 1024 to 65535.")
     try:
-        server = (make_server(root, port, demo_only, exam_output=exam_output, pdf_folder=pdf_folder)
-                  if pdf_folder is not None else make_server(root, port, demo_only, exam_output=exam_output))
+        options = {"pdf_folder": pdf_folder} if pdf_folder is not None else {}
+        if solution_map is not None:
+            options["solution_map"] = solution_map
+        server = make_server(root, port, demo_only, exam_output=exam_output, **options)
     except OSError as exc:
         if exc.errno != errno.EADDRINUSE:
             raise

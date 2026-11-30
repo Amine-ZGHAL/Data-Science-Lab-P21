@@ -77,6 +77,8 @@ def parser():
                     help="Local Markdown output directory (default: sibling pdf_text_extractor/output)")
     ui.add_argument("--pdf-folder", type=Path,
                     help="Local PDF exam/solution folder (default: project-root exams/)")
+    ui.add_argument("--solution-map", type=Path,
+                    help="Local JSON mapping extracted exam filenames to exact solution PDF filenames")
     demo = sub.add_parser("demo", help="Offline synthetic fixture; no key, network or real model")
     demo.add_argument("--name", default="offline-demo")
     check = sub.add_parser("validate", help="Validate private inputs locally without showing content")
@@ -151,6 +153,8 @@ def dispatch(args, root=ROOT):
         if pdf_folder is None and not args.demo_only:
             pdf_folder = root.parent / "exams"
         options = {"pdf_folder": pdf_folder} if pdf_folder is not None else {}
+        if args.solution_map is not None:
+            options["solution_map"] = args.solution_map
         serve(root, port=args.port, demo_only=args.demo_only, exam_output=args.extractor_output, **options)
     elif args.command == "models":
         client = make_client(root, "solver", model="model-list-only")

@@ -36,6 +36,78 @@ class FullSolverStreamTests(unittest.TestCase):
         self.assertFalse(hasattr(result, "reasoning_content"))
         self.assert_closed_once()
 
+    def test_trailing_usage_with_empty_single_choice_preserves_finished_answer(self):
+        terminal = {"object": "chat.completion.chunk", "choices": [
+            {"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        usage_trailer = {"object": "chat.completion.chunk", "choices": [
+            {"index": 0, "delta": {}, "finish_reason": None}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
+                      "completion_tokens_details": {"reasoning_tokens": 3}}}
+        body = (event(chunk("Invented ")) + event(chunk("answer"))
+                + event(terminal) + event(usage_trailer) + DONE)
+        self.set_stream(body + event(chunk("past the completed stream")))
+        result = self.complete()
+        self.assertEqual((result.content, result.finish_reason), ("Invented answer", "stop"))
+        self.assertEqual((result.input_tokens, result.output_tokens), (11, 7))
+        self.assertEqual(self.body.tell(), len(body))
+        self.assert_closed_once()
+
+    def test_usage_trailer_never_allows_late_content_or_invalid_choice_fields(self):
+        invalid_choices = [
+            {"index": 0, "delta": {"content": "private late answer"}, "finish_reason": None},
+            {"index": 0, "delta": {"reasoning_content": "private late reasoning"}, "finish_reason": None},
+            {"index": 0, "delta": {"tool_calls": [{"id": "private"}]}, "finish_reason": None},
+            {"index": 0, "delta": {"function_call": {}}, "finish_reason": None},
+            {"index": 0, "delta": {"refusal": "private refusal"}, "finish_reason": None},
+            {"index": 0, "delta": None, "finish_reason": None},
+            {"index": 0, "delta": [], "finish_reason": None},
+            {"index": 1, "delta": {}, "finish_reason": None},
+            {"index": False, "delta": {}, "finish_reason": None},
+            {"delta": {}, "finish_reason": None},
+            {"index": 0, "delta": {}, "finish_reason": "stop"},
+            {"index": 0, "delta": {}, "finish_reason": "length"},
+            {"index": 0, "delta": {}, "finish_reason": "content_filter"},
+        ]
+        for case_index, choice in enumerate(invalid_choices):
+            with self.subTest(case=case_index):
+                self.factory.reset_mock()
+                trailer = {"object": "chat.completion.chunk", "choices": [choice],
+                           "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
+                self.set_stream(event(chunk("Invented answer", finish="stop")) + event(trailer) + DONE)
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.code, "invalid_fields")
+                self.assertNotIn("private", str(caught.exception))
+                self.assert_closed_once()
+
+    def test_empty_trailing_choice_requires_valid_usage_metadata(self):
+        for case_index, usage in enumerate((None, [], {"prompt_tokens": True},
+                                           {"completion_tokens": -1},
+                                           {"completion_tokens_details": []})):
+            with self.subTest(case=case_index):
+                self.factory.reset_mock()
+                trailer = {"object": "chat.completion.chunk", "choices": [
+                    {"index": 0, "delta": {}, "finish_reason": None}], "usage": usage}
+                self.set_stream(event(chunk("Invented answer", finish="stop")) + event(trailer) + DONE)
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.code, "invalid_fields")
+                self.assert_closed_once()
+
+    def test_usage_trailer_cannot_replace_stop_or_done(self):
+        trailer = {"object": "chat.completion.chunk", "choices": [
+            {"index": 0, "delta": {}, "finish_reason": None}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
+        for has_stop, has_done in ((True, False), (False, True), (False, False)):
+            with self.subTest(stop=has_stop, done=has_done):
+                self.factory.reset_mock()
+                self.set_stream(event(chunk("Invented answer", finish="stop" if has_stop else None))
+                                + event(trailer) + (DONE if has_done else b""))
+                with self.assertRaises(ClientError) as caught:
+                    self.complete()
+                self.assertEqual(caught.exception.code, "incomplete_stream")
+                self.assert_closed_once()
+
     def test_wire_matches_nonstreaming_payload_except_stream_and_uses_same_unlimited_tls_transport(self):
         self.set_stream(event(chunk("Invented final", finish="stop")) + DONE)
         self.complete()

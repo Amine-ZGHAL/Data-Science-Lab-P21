@@ -23,7 +23,7 @@ from .python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICIES,
 from .retry_models import (BASE_QWEN_MODEL, QWEN_FP8_MODEL, validate_override_ancestry,
                            validate_question_model_overrides, validate_retry_model_override)
 from .storage import HarnessError, strict_json
-from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
+from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 
 
 BATCH_ID = re.compile(r"batch_[0-9a-f]{32}\Z")
@@ -35,18 +35,21 @@ SCORE_FIELDS = {
     "status", "label", "policy", "points", "max_points", "percent", "total",
     "graded_count", "missing_count", "failed_count", "unassessable_count",
     "pending_count", "conflict_count", "points_are_subtotal", "review_required", "warnings",
+    "scoring_basis", "estimated_group_count", "grouped_parent_count", "original_question_count", "estimated_total_count",
 }
 RECORD_FIELDS = {"schema_version", "id", "name", "created_at", "updated_at", "status",
-                 "exams", "models", "grader_model", "items", "summary", "reference_policy", "grading_retry_policy", "solver_retry_requests"}
+                 "exams", "models", "grader_model", "items", "summary", "reference_policy", "grading_retry_policy", "solver_retry_policy", "solver_retry_requests"}
 ITEM_FIELDS = {"id", "exam_id", "exam_sha256", "model", "status", "job_id", "run_id", "assessment_id",
                "solver", "grading", "score", "human_score", "error", "started_at", "finished_at",
                "_known_assessments", "_phase_started_at", "_retry_affected", "retry_phase", "retry_question_id",
                "attempts", "solver_attempt_counts", "grading_attempt_counts",
                "grading_reference_policy", "grading_history", "_grading_recovery_targets", "retry_not_before",
                "_solver_recovery_targets", "_solver_recovery_receipts", "solver_retry_allowances", "_solver_retry",
-               "_grading_preparation_recovered"}
+               "_grading_preparation_recovered", "_grading_preparation_retry_count", "_continuous_solver"}
 REFERENCE_POLICIES = {"available_materials", "solution_pdf"}
 GRADING_RETRY_POLICIES = {"bounded", "until_graded"}
+CONTINUOUS_SOLVER_RETRY_POLICY = "until_solved_except_504"
+SOLVER_RETRY_POLICIES = {"bounded", CONTINUOUS_SOLVER_RETRY_POLICY}
 CREATE_FIELDS = {"name", "exam_ids", "models", "grader_model"}
 REASONING_CONFIG_FIELDS = {"reasoning_effort"}
 SELECTION_CONFIG_FIELDS = {"answer_selection"}
@@ -141,7 +144,7 @@ def _validate_selection_summary(solver, configuration):
             or counts["selected_groups"] > counts["groups"]
             or counts["successful_candidates"] > 3 * counts["groups"]
             or counts["candidate_attempts"] < counts["successful_candidates"]
-            or counts["judge_calls"] < counts["selected_groups"]):
+            or counts["successful_candidates"] < counts["selected_groups"]):
         raise HarnessError("Answer-selection reports may contain valid aggregate counters only.")
 
 
@@ -207,7 +210,7 @@ def creation_reference_policy(payload):
     """Validate the creation envelope without loading exams or starting work."""
     if (not isinstance(payload, dict)
             or not CREATE_FIELDS <= set(payload)
-            or not set(payload) <= CREATE_FIELDS | {"reference_policy", "grading_retry_policy"} | PYTHON_CONFIG_FIELDS | REASONING_CONFIG_FIELDS | SELECTION_CONFIG_FIELDS):
+            or not set(payload) <= CREATE_FIELDS | {"reference_policy", "grading_retry_policy", "solver_retry_policy"} | PYTHON_CONFIG_FIELDS | REASONING_CONFIG_FIELDS | SELECTION_CONFIG_FIELDS):
         raise HarnessError("Select a campaign name, available exams, distinct models and a grader model.")
     settings = _validate_python_campaign(payload)
     _reasoning_effort(payload)
@@ -218,6 +221,11 @@ def creation_reference_policy(payload):
     retry_policy = payload.get("grading_retry_policy", "until_graded")
     if not isinstance(retry_policy, str) or retry_policy not in GRADING_RETRY_POLICIES:
         raise HarnessError("Select bounded grading retries or retry until every answer is graded.")
+    solver_retry_policy = payload.get("solver_retry_policy", "bounded")
+    if not isinstance(solver_retry_policy, str) or solver_retry_policy not in SOLVER_RETRY_POLICIES:
+        raise HarnessError("Select bounded solver retries or retry unresolved failures except HTTP 504.")
+    if solver_retry_policy == CONTINUOUS_SOLVER_RETRY_POLICY and policy != "solution_pdf":
+        raise HarnessError("Continuous solver retries require official solution PDF grading.")
     return policy
 
 
@@ -228,6 +236,7 @@ def _usage(records):
 
 
 def _solver_summary(run):
+    from .markdown_subquestions import NUMBERED_POLICIES
     parts = run.get("markdown_results", run.get("question_results", run.get("batch_results", [])))
     inventory = (run.get("solver_questions") or run.get("structured_questions") or {}).get("questions", [])
     if not inventory and run.get("execution_mode") == "markdown_questions":
@@ -237,7 +246,7 @@ def _solver_summary(run):
                        (part.get("formatting") or {}).get("missing_answer_ids", [])}
     blocked_count = sum(bool(part.get("blocked_by")) for part in parts)
     plan = run.get("subquestion_plan") or {}
-    if plan.get("policy") == "markdown-numbered-groups-v1":
+    if plan.get("policy") in NUMBERED_POLICIES:
         # The UI denominator is the grading inventory. One solver request can
         # now produce several child answers, so count those children here too.
         statuses = Counter("missing" if identifier in missing_answers else status
@@ -277,6 +286,7 @@ def _solver_summary(run):
 
 
 def _validate_python_summary(solver, settings, *, policy=None, pipeline=None):
+    from .markdown_subquestions import NUMBERED_POLICIES
     if (solver.get("solver_pipeline") not in PYTHON_PIPELINES
             or (pipeline is not None and solver["solver_pipeline"] != pipeline)
             or solver.get("python_settings") != settings
@@ -298,7 +308,7 @@ def _validate_python_summary(solver, settings, *, policy=None, pipeline=None):
                           and all(solver.get(key) == 0 for key in
                                   ("answer_count", "completed_count", "failed_count", "blocked_count"))
                           and not any(solver["python_counts"].values()))
-    if solver.get("subquestion_policy") != "markdown-numbered-groups-v1" and not preparation_failed:
+    if solver.get("subquestion_policy") not in NUMBERED_POLICIES and not preparation_failed:
         raise HarnessError("Invalid campaign Python solver provenance or counters.")
 
 
@@ -504,6 +514,7 @@ class BatchManager:
         if isinstance(record, dict) and record.get("schema_version") == 1:
             record.setdefault("reference_policy", "available_materials")
             record.setdefault("grading_retry_policy", "bounded")
+            record.setdefault("solver_retry_policy", "bounded")
             record.setdefault("solver_retry_requests", [])
             for item in record.get("items", []):
                 if isinstance(item, dict):
@@ -511,10 +522,12 @@ class BatchManager:
                     item.setdefault("grading_history", [])
                     item.setdefault("_grading_recovery_targets", [])
                     item.setdefault("_grading_preparation_recovered", False)
+                    item.setdefault("_grading_preparation_retry_count", 0)
                     item.setdefault("_solver_recovery_targets", [])
                     item.setdefault("_solver_recovery_receipts", [])
                     item.setdefault("solver_retry_allowances", {})
                     item.setdefault("_solver_retry", None)
+                    item.setdefault("_continuous_solver", None)
                     item.setdefault("retry_not_before", None)
                     if isinstance(item.get("solver"), dict):
                         for key in SOLVER_PROVENANCE_FIELDS:
@@ -530,8 +543,11 @@ class BatchManager:
                 or not isinstance(record.get("items"), list) or not record["items"]
                 or not isinstance(record.get("exams"), list) or not isinstance(record.get("models"), list)
                 or record.get("reference_policy") not in REFERENCE_POLICIES
-                or record.get("grading_retry_policy") not in GRADING_RETRY_POLICIES):
+                or record.get("grading_retry_policy") not in GRADING_RETRY_POLICIES
+                or record.get("solver_retry_policy") not in SOLVER_RETRY_POLICIES):
             raise HarnessError("Invalid campaign record.")
+        if record["solver_retry_policy"] == CONTINUOUS_SOLVER_RETRY_POLICY and record["reference_policy"] != "solution_pdf":
+            raise HarnessError("Continuous solver retries require official solution PDF grading.")
         python_settings = _validate_python_campaign(record)
         validate_solver_input_policy(record.get("solver_input_policy"))
         reasoning_effort = _reasoning_effort(record)
@@ -582,23 +598,43 @@ class BatchManager:
                 or not _text(record.get("grader_model"), empty=True)):
             raise HarnessError("Invalid campaign selection.")
         for item in record["items"]:
-            if (not isinstance(item, dict) or set(item) != ITEM_FIELDS
+            if (not isinstance(item, dict) or not ITEM_FIELDS <= set(item) or set(item) - ITEM_FIELDS - {"_point_resolution"}
                     or item["status"] not in ACTIVE | PENDING | TERMINAL
                     or item["exam_id"] not in exam_ids or item["model"] not in record["models"]
                     or (item["exam_id"], item["model"]) in pairs):
                 raise HarnessError("Invalid campaign operation.")
+            resolution = item.get("_point_resolution")
+            if resolution is not None and (not isinstance(resolution, dict)
+                    or set(resolution) != {"assessment_id"} or resolution["assessment_id"] != item["assessment_id"]
+                    or item["retry_phase"] is not None or item["status"] not in {
+                        "queued_grading", "starting_grader", "grading", "failed", "interrupted"}):
+                raise HarnessError("Invalid pending point-resolution operation.")
             pairs.add((item["exam_id"], item["model"]))
             if item["score"] is not None and (not isinstance(item["score"], dict) or set(item["score"]) - SCORE_FIELDS):
                 raise HarnessError("Campaign scores may contain aggregate metadata only.")
-            if (item["retry_phase"] not in {None, "solver", "grading"}
+            if (item["retry_phase"] not in {None, "solver", "grading", "preparation"}
                     or not isinstance(item["attempts"], dict) or set(item["attempts"]) != {"solver", "grading"}
                     or not isinstance(item["_retry_affected"], list)):
                 raise HarnessError("Invalid campaign retry metadata.")
+            if item["retry_phase"] == "preparation" and (
+                    record["solver_retry_policy"] != CONTINUOUS_SOLVER_RETRY_POLICY
+                    or record["reference_policy"] != "solution_pdf"
+                    or item["status"] not in {"queued", "starting_solver", "solving", "interrupted", "failed"}
+                    or not isinstance(item["run_id"], str) or not RUN_ID.fullmatch(item["run_id"])
+                    or item["retry_question_id"] is not None or item["_retry_affected"]
+                    or item["assessment_id"] is not None or item["grading"] is not None
+                    or item["score"] is not None or item["human_score"] is not None
+                    or item["_solver_retry"] is not None or item["_continuous_solver"] is not None
+                    or item["solver_attempt_counts"] or item["grading_attempt_counts"]
+                    or item["attempts"]["grading"] or item["grading_history"]):
+                raise HarnessError("Invalid campaign preparation retry metadata.")
             if (item["grading_reference_policy"] not in REFERENCE_POLICIES
                     or not isinstance(item["grading_history"], list)):
                 raise HarnessError("Invalid campaign reference metadata.")
             recovery = item["_grading_recovery_targets"]
             if (type(item["_grading_preparation_recovered"]) is not bool
+                    or type(item["_grading_preparation_retry_count"]) is not int
+                    or item["_grading_preparation_retry_count"] < 0
                     or not isinstance(recovery, list) or any(not _text(value) for value in recovery)
                     or len(set(recovery)) != len(recovery)):
                 raise HarnessError("Invalid campaign grading recovery targets.")
@@ -647,7 +683,7 @@ class BatchManager:
                 raise HarnessError("Invalid explicit solver retry allowances.")
             state = item["_solver_retry"]
             if state is not None:
-                if (not isinstance(state, dict) or set(state) not in
+                if (not isinstance(state, dict) or set(state) - {"deferred_grading"} not in
                         ({"request_id", "remaining", "ceilings", "assessment_id"},
                          {"request_id", "remaining", "ceilings", "assessment_id", "diagnostic_targets"},
                          {"request_id", "remaining", "ceilings", "assessment_id", "diagnostic_targets", "model_override"})
@@ -672,9 +708,30 @@ class BatchManager:
                         raise HarnessError("The diagnostic retry no longer matches its frozen selection.")
                 elif "diagnostic_targets" in state:
                     raise HarnessError("Diagnostic solver retries require a matching explicit receipt.")
+                if "deferred_grading" in state and (
+                        state["deferred_grading"] is not True or selection is None or not state["remaining"]
+                        or state["assessment_id"] != item["assessment_id"] or not item["assessment_id"]
+                        or item["status"] not in {"queued_grading", "starting_grader", "grading", "interrupted", "failed"}
+                        or item["retry_phase"] != "grading" or not _text(item["retry_question_id"])
+                        or item["_retry_affected"] != [item["retry_question_id"]]):
+                    raise HarnessError("Invalid deferred diagnostic solver retry.")
+            continuous = item["_continuous_solver"]
+            if continuous is not None and (
+                    record["solver_retry_policy"] != CONTINUOUS_SOLVER_RETRY_POLICY
+                    or state is not None or not isinstance(continuous, dict)
+                    or set(continuous) != {"assessment_id", "question_id", "affected_question_ids"}
+                    or (continuous["assessment_id"] is not None and not _text(continuous["assessment_id"]))
+                    or not _text(continuous["question_id"])
+                    or not isinstance(continuous["affected_question_ids"], list)
+                    or not continuous["affected_question_ids"]
+                    or any(not _text(value) for value in continuous["affected_question_ids"])
+                    or len(set(continuous["affected_question_ids"])) != len(continuous["affected_question_ids"])
+                    or continuous["question_id"] not in continuous["affected_question_ids"]):
+                raise HarnessError("Invalid continuous solver retry checkpoint.")
             for phase in ("solver", "grading"):
                 counts = item[phase + "_attempt_counts"]
-                bounded = phase == "solver" or record["grading_retry_policy"] == "bounded"
+                bounded = (record["solver_retry_policy"] == "bounded" if phase == "solver"
+                           else record["grading_retry_policy"] == "bounded")
                 if (not isinstance(counts, dict) or any(not _text(key) or type(value) is not int
                         or value < 1 or (bounded and value > MAX_QUESTION_ATTEMPTS + (allowances.get(key, 0) if phase == "solver" else 0))
                         for key, value in counts.items())):
@@ -766,9 +823,13 @@ class BatchManager:
             item.pop("_retry_affected")
             item.pop("_grading_recovery_targets")
             item.pop("_grading_preparation_recovered")
+            item.pop("_grading_preparation_retry_count")
             item.pop("_solver_recovery_targets")
             item.pop("_solver_recovery_receipts")
             item.pop("_solver_retry")
+            item.pop("_continuous_solver")
+            if item.pop("_point_resolution", None) is not None:
+                item["point_resolution_pending"] = True
         return result
 
     def create(self, payload):
@@ -792,8 +853,9 @@ class BatchManager:
                   "name": payload["name"].strip(), "created_at": created, "updated_at": created,
                   "status": "running", "models": list(payload["models"]), "grader_model": payload["grader_model"],
                   "reference_policy": reference_policy,
-                  "solver_input_policy": COMPACT_SOLVER_INPUT_POLICY,
-                  "grading_retry_policy": payload.get("grading_retry_policy", "until_graded"), "solver_retry_requests": [],
+                  "solver_input_policy": DEFAULT_SOLVER_INPUT_POLICY,
+                  "grading_retry_policy": payload.get("grading_retry_policy", "until_graded"),
+                  "solver_retry_policy": payload.get("solver_retry_policy", "bounded"), "solver_retry_requests": [],
                   "exams": [{"exam_id": identifier, "label": catalog[identifier].get("title") or identifier}
                             for identifier in payload["exam_ids"]], "items": [], "summary": {}}
         python_settings = _python_settings(payload)
@@ -820,9 +882,10 @@ class BatchManager:
                                         "solver_attempt_counts": {}, "grading_attempt_counts": {},
                                         "grading_reference_policy": reference_policy, "grading_history": [],
                                         "_grading_recovery_targets": [], "_grading_preparation_recovered": False,
+                                        "_grading_preparation_retry_count": 0,
                                         "retry_not_before": None,
                                         "_solver_recovery_targets": [], "_solver_recovery_receipts": [],
-                                        "solver_retry_allowances": {}, "_solver_retry": None})
+                                        "solver_retry_allowances": {}, "_solver_retry": None, "_continuous_solver": None})
         with self._lock:
             self._save(record)
             self._records[record["id"]] = record
@@ -856,20 +919,23 @@ class BatchManager:
             return self._solver_retry_candidates(self._records[identifier])
 
     def _solver_retry_candidates(self, record):
-        from .solver_retry_policy import retry_candidates
+        from .solver_retry_policy import continuous_retry_candidates, retry_candidates
+        classify = (continuous_retry_candidates if record["solver_retry_policy"] == CONTINUOUS_SOLVER_RETRY_POLICY
+                    else retry_candidates)
         active = self.app.status().get("active_jobs", [])
         items = []
         for item in record["items"]:
             candidates, unavailable = [], None
             if item["run_id"]:
                 try:
-                    candidates = retry_candidates(self._run(item))
+                    candidates = classify(self._run(item))
                 except (HarnessError, KeyError, TypeError, ValueError):
                     unavailable = "invalid_checkpoint"
             else:
                 unavailable = "missing_checkpoint"
             waiting = (item["status"] not in {"complete", "partial", "failed"}
-                       or item["_solver_retry"] is not None or self._solver_conflict(item, active))
+                       or item["_solver_retry"] is not None or item["_continuous_solver"] is not None
+                       or self._solver_conflict(item, active))
             for candidate in candidates:
                 if candidate["eligible"] and waiting:
                     reason = ("unfinished_authorized_retry" if item["_solver_retry"] is not None
@@ -974,8 +1040,11 @@ class BatchManager:
             item = next((entry for entry in record["items"] if entry["id"] == payload["item_id"]), None)
             if item is None:
                 raise HarnessError("Select a solver entry from this campaign.")
-            if (item["status"] not in {"complete", "partial", "failed"} or item["_solver_retry"] is not None
-                    or item["retry_phase"] is not None or self._solver_conflict(item, self.app.status().get("active_jobs", []))):
+            active = self.app.status().get("active_jobs", [])
+            deferred = self._diagnostic_grading_wait(record, item, active)
+            if (item["_solver_retry"] is not None or item["_continuous_solver"] is not None or (not deferred and (
+                    item["status"] not in {"complete", "partial", "failed"}
+                    or item["retry_phase"] is not None or self._solver_conflict(item, active)))):
                 raise HarnessError("Wait for this entry's current work before retrying failed groups.")
             run = self._run(item)
             _check_solver_pipeline(record, run)
@@ -987,7 +1056,9 @@ class BatchManager:
             from .solver_retry_policy import diagnostic_retry_candidates
             candidates = {row["question_id"]: row for row in diagnostic_retry_candidates(run)}
             selected = set(selection["question_ids"])
-            if not selected <= set(candidates) or any(item["solver_attempt_counts"].get(target, 0) < 1 for target in selected):
+            if not selected <= set(candidates) or any(
+                    item["solver_attempt_counts"].get(target, 0) < 1
+                    and candidates[target]["code"] != "blocked" for target in selected):
                 raise HarnessError("Select only groups with recorded failed solver attempts.")
             questions = run["subquestion_plan"]["questions"]
             roots = [question["id"] for question in questions if question["id"] in selected
@@ -999,17 +1070,30 @@ class BatchManager:
             if not item["assessment_id"] or record["reference_policy"] != "solution_pdf":
                 raise HarnessError("Diagnostic retries require the original saved official assessment.")
             assessment = self.app.assessment_store.get(item["assessment_id"])
-            from .grading_pipeline import MAJORITY_PROMPT_VERSION
-            if (assessment["run_id"] != item["run_id"] or assessment["status"] == "running"
-                    or assessment.get("kind", "grading") != "grading"
-                    or assessment.get("prompt_version") != MAJORITY_PROMPT_VERSION
-                    or not isinstance(assessment.get("grading_context"), dict)
-                    or not isinstance(assessment["grading_context"].get("inventory"), list)
-                    or not assessment.get("cases")
-                    or any(not case.get("reference_images") or case.get("reference_solution") for case in assessment["cases"])
-                    or (record["grader_model"] and assessment["model"] != record["grader_model"])):
-                raise HarnessError("Wait for a valid finished assessment before retrying this solver.")
-            ceilings = {target: item["solver_attempt_counts"][target] + 1 for target in selected}
+            self._check_diagnostic_assessment(record, item, assessment, require_finished=not deferred)
+            if assessment["status"] == "running" and (
+                    item["retry_question_id"] not in item["_grading_recovery_targets"]
+                    or not any(attempt["assessment_id"] == assessment["id"] and attempt["status"] == "interrupted"
+                               for attempt in item["attempts"]["grading"])):
+                raise HarnessError("An unfinished assessment must have a recorded targeted grading recovery before deferral.")
+            if deferred and (item["retry_question_id"] not in {case.get("question_id") for case in assessment["cases"]}
+                             or item["grading_attempt_counts"].get(item["retry_question_id"], 0) < 1):
+                raise HarnessError("Only a recorded targeted grading retry can defer this solver request.")
+            if deferred and any(result.get("question_id") == item["retry_question_id"]
+                                and result.get("status") != "failed" and result.get("verdict") != "unassessable"
+                                for result in assessment.get("results", [])):
+                raise HarnessError("The queued grading target already has a substantive saved grade.")
+            saved_grade_ids = {result.get("question_id") for result in assessment.get("results", [])}
+            if deferred and any(case.get("question_id") != item["retry_question_id"]
+                                and case.get("question_id") not in saved_grade_ids for case in assessment["cases"]):
+                # A targeted retry fills absent unrelated cases with failed
+                # placeholders. Defer only when all non-target rows can remain
+                # unchanged, as the handoff's preservation check requires.
+                raise HarnessError("Finish the missing unrelated grading checkpoints before deferring solver work.")
+            # A blocked descendant may never have made a request. Its failed
+            # root and the complete unresolved dependency closure are explicitly
+            # selected above; grant that descendant one first attempt as well.
+            ceilings = {target: item["solver_attempt_counts"].get(target, 0) + 1 for target in selected}
             for target, ceiling in ceilings.items():
                 allowance = max(0, ceiling - MAX_QUESTION_ATTEMPTS)
                 if allowance:
@@ -1020,16 +1104,72 @@ class BatchManager:
             if "model_override" in selection:
                 item["_solver_retry"]["model_override"] = selection["model_override"]
             item["_solver_recovery_targets"] = []
-            self._clear_retry(item)
-            if not self._queue_solver_retry(item, run):
-                raise HarnessError("The selected failed groups no longer have a safe diagnostic retry.")
-            item.update(error=None, finished_at=None)
+            if deferred and (item["status"] == "grading" or assessment["status"] == "running"):
+                # Keep the owned live grade and all its reconciliation metadata.
+                # Its completed child becomes the continuation parent at handoff.
+                item["_solver_retry"]["deferred_grading"] = True
+            else:
+                # A queued targeted retry has not made a call. Its finished
+                # assessment already contains every saved grade to preserve.
+                self._clear_retry(item)
+                if not self._queue_solver_retry(item, run):
+                    raise HarnessError("The selected failed groups no longer have a safe diagnostic retry.")
+                item.update(error=None, finished_at=None)
             record["solver_retry_requests"].append({"request_id": request_id, "created_at": _now(),
                                                      "item_ids": [item["id"]], "diagnostic_selection": selection})
             self._save(record)
             self._records[identifier] = record
             self._wake.set()
             return self._public(record)
+
+    def _diagnostic_grading_wait(self, record, item, active):
+        """Recognize only this entry's own targeted grading retry, never an initial pass."""
+        if item["status"] not in {"grading", "queued_grading"} or item["retry_phase"] != "grading":
+            return False
+        if (not item["assessment_id"] or not _text(item["retry_question_id"])
+                or item["_retry_affected"] != [item["retry_question_id"]]):
+            raise HarnessError("The current grading retry cannot safely defer solver work.")
+        if item["status"] == "queued_grading":
+            if item["job_id"] is not None or self._solver_conflict(item, active):
+                raise HarnessError("Wait for the active work before retrying this solver.")
+            return True
+        job = self.app.job(item["job_id"])
+        if (job.get("id") != item["job_id"] or job.get("status") != "running"
+                or job.get("kind") != "assessment" or job.get("run_id") != item["run_id"]
+                or job.get("exam_id") != item["exam_id"]
+                or (record["grader_model"] and job.get("model") != record["grader_model"])
+                or job.get("assessment_id") != item["assessment_id"]
+                or job.get("retry_part") != {"question_id": item["retry_question_id"]}
+                or sum(entry.get("id") == item["job_id"] for entry in active) != 1
+                or self._solver_conflict(item, [entry for entry in active if entry.get("id") != item["job_id"]])):
+            raise HarnessError("Wait for this entry's owned grading retry before retrying failed groups.")
+        return True
+
+    @staticmethod
+    def _check_diagnostic_assessment(record, item, assessment, *, require_finished=True):
+        from .grading_pipeline import MAJORITY_PROMPT_VERSION
+        if (assessment["run_id"] != item["run_id"] or (require_finished and assessment["status"] == "running")
+                or assessment.get("kind", "grading") != "grading"
+                or assessment.get("prompt_version") != MAJORITY_PROMPT_VERSION
+                or not isinstance(assessment.get("grading_context"), dict)
+                or not isinstance(assessment["grading_context"].get("inventory"), list)
+                or not assessment.get("cases")
+                or any(not case.get("reference_images") or case.get("reference_solution") for case in assessment["cases"])
+                or (record["grader_model"] and assessment["model"] != record["grader_model"])):
+            raise HarnessError("Wait for a valid finished assessment before retrying this solver.")
+
+    def _check_deferred_grading_child(self, record, item, assessment):
+        """The last live grade may change only its target, not frozen references or other grades."""
+        self._check_diagnostic_assessment(record, item, assessment)
+        previous = self.app.assessment_store.get(item["assessment_id"])
+        frozen = ("cases", "materials", "input_sha256", "grading_context", "printed_marking")
+        target = item["retry_question_id"]
+        if (any(assessment.get(key) != previous.get(key) for key in frozen)
+                or {result["question_id"]: result for result in assessment.get("results", [])
+                    if result["question_id"] != target}
+                != {result["question_id"]: result for result in previous.get("results", [])
+                    if result["question_id"] != target}):
+            raise HarnessError("The grading retry changed frozen inputs or unrelated saved grades.")
 
     def authorize_missing_solving(self, payload):
         """Authorize only selected, genuinely unattempted groups in one entry.
@@ -1061,6 +1201,7 @@ class BatchManager:
             if item is None:
                 raise HarnessError("Select a solver entry from this campaign.")
             if (item["status"] not in {"complete", "partial", "failed"} or item["_solver_retry"] is not None
+                    or item["_continuous_solver"] is not None
                     or item["retry_phase"] is not None or self._solver_conflict(item, self.app.status().get("active_jobs", []))):
                 raise HarnessError("Wait for this entry's current work before continuing missing groups.")
             run = self._run(item)
@@ -1148,13 +1289,16 @@ class BatchManager:
                         if self._solver_conflict(item, active):
                             raise HarnessError("Wait for the matching active solver job before resuming this checkpoint.")
                         target = item["retry_question_id"]
-                        if not self._queue_solver_retry(item, self._run(item)) or item["retry_question_id"] != target:
+                        queued = (self._queue_continuous_recovery(item, self._run(item)) if item["_continuous_solver"]
+                                  else self._queue_solver_retry(item, self._run(item)))
+                        if not queued or item["retry_question_id"] != target:
                             raise HarnessError("The saved recovery target is no longer available for the same continuation.")
                         item.update(error=None, finished_at=None)
                         changed = True
                     continue
                 if (item["status"] != "interrupted" or not phase
-                        or item["retry_phase"] == "grading" or (item["assessment_id"] and item["_solver_retry"] is None)):
+                        or item["retry_phase"] == "grading" or (item["assessment_id"] and item["_solver_retry"] is None
+                                                                and item["_continuous_solver"] is None)):
                     raise HarnessError("Only interrupted solver entries can resume saved answers.")
                 if any((job.get("exam_id") == item["exam_id"] and job.get("model") == item["model"])
                        or (item["run_id"] and item["run_id"] in
@@ -1170,6 +1314,7 @@ class BatchManager:
                 if history is None:
                     history = self.app.exam_store._history()
                 retry = item["retry_phase"] == "solver"
+                preparation = item["retry_phase"] == "preparation"
                 matches = []
                 for candidate in history:
                     if candidate.get("exam_id") != item["exam_id"] or candidate.get("model") != item["model"]:
@@ -1182,7 +1327,10 @@ class BatchManager:
                         _check_solver_input_policy(record, candidate)
                     except HarnessError:
                         continue
-                    if retry:
+                    if preparation:
+                        if candidate.get("preparation_parent_id") != item["run_id"]:
+                            continue
+                    elif retry:
                         if (candidate.get("parent_id") != item["run_id"]
                                 or candidate.get("retried_part") != {"question_id": item["retry_question_id"]}):
                             continue
@@ -1198,6 +1346,22 @@ class BatchManager:
                     raise HarnessError("No unique saved solver checkpoint matches this interrupted launch.")
                 run = self.app.exam_store.run(matches[0])
                 _check_solver_pipeline(record, run)
+                if preparation:
+                    self._check_preparation_child(self._run(item), run)
+                    if run.get("subquestion_plan") is None:
+                        if run["status"] == "running":
+                            raise HarnessError("The interrupted preparation has no finished outcome or valid solver plan; inspect its preparation diagnostics before another attempt.")
+                        if not any(attempt["run_id"] == run["id"] for attempt in item["attempts"]["solver"]):
+                            self._record_solver_attempt(item, run, new_part_ids=set())
+                        else:
+                            self._clear_retry(item)
+                        item.update(run_id=run["id"], exam_sha256=run.get("exam_sha256"),
+                                    job_id=None, error=None, finished_at=None)
+                        receipts.append({"run_id": run["id"], "phase_started_at": phase})
+                        if self._queue_preparation_retry(record, item, run) is None:
+                            raise HarnessError("The saved preparation does not have a safe recovery transition.")
+                        changed = True
+                        continue
                 if (run.get("execution_mode") != "markdown_subquestions"
                         or not (run.get("subquestion_plan") or {}).get("questions")
                         or run.get("markdown_preflight_error")):
@@ -1230,11 +1394,23 @@ class BatchManager:
                 item.update(run_id=run["id"], exam_sha256=run.get("exam_sha256"),
                             job_id=None, error=None, finished_at=None,
                             _solver_recovery_targets=unresolved)
+                if (record["solver_retry_policy"] == CONTINUOUS_SOLVER_RETRY_POLICY and unresolved
+                        and item["_solver_retry"] is None and item["_continuous_solver"] is None):
+                    item["_continuous_solver"] = {"assessment_id": item["assessment_id"],
+                                                   "question_id": unresolved[0],
+                                                   "affected_question_ids": unresolved}
                 receipts.append({"run_id": run["id"], "phase_started_at": phase})
-                if not self._queue_solver_retry(item, run):
+                queued = (self._queue_continuous_recovery(item, run) if item["_continuous_solver"]
+                          else self._queue_solver_retry(item, run))
+                if not queued:
                     if run["status"] == "running":
-                        raise HarnessError("No unfinished solver target has a safe continuation within its remaining attempts.")
-                    if run.get("answers"):
+                        if item["_continuous_solver"] is None:
+                            raise HarnessError("No unfinished solver target has a safe continuation within its remaining attempts.")
+                        # Preserve newly returned attempts even if a confirmed
+                        # 504 or unsafe closure prevents further continuation.
+                        item.update(status="interrupted", error="The recovered solver checkpoint has no safe non-504 continuation.",
+                                    finished_at=_now())
+                    elif run.get("answers"):
                         item["status"] = "queued_grading"
                     else:
                         item.update(status="failed", error="The solver returned no usable answers to grade.", finished_at=_now())
@@ -1278,6 +1454,174 @@ class BatchManager:
                 self._wake.set()
             return self._public(self._records[identifier])
 
+    def enable_continuous_solving(self, payload):
+        """Opt one campaign into paced failure retries, preserving all saved work."""
+        if (not isinstance(payload, dict) or set(payload) != {"batch_id", "solver_retry_policy"}
+                or payload["solver_retry_policy"] != CONTINUOUS_SOLVER_RETRY_POLICY):
+            raise HarnessError("Select a campaign and the retry-until-solved-except-504 policy.")
+        identifier = payload["batch_id"]
+        self._path(identifier)
+        with self._lock:
+            if identifier not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            current = self._records[identifier]
+            if current["reference_policy"] != "solution_pdf":
+                raise HarnessError("Continuous solver retries require official solution PDF grading.")
+            # Reconsider terminal work after a compatible selector improvement.
+            # Already-owned retries remain untouched; this grants no allowance
+            # and repeated requests cannot duplicate a queued operation.
+            changed = current["solver_retry_policy"] != CONTINUOUS_SOLVER_RETRY_POLICY
+            record = deepcopy(current)
+            record["solver_retry_policy"] = CONTINUOUS_SOLVER_RETRY_POLICY
+            active = self.app.status().get("active_jobs", [])
+            for item in record["items"]:
+                # Running, interrupted and explicitly authorized operations
+                # retain their exact state. Their next finish observes policy.
+                queued_grade = item["status"] == "queued_grading" and item["retry_phase"] == "grading"
+                if (item["status"] not in {"partial", "failed", "complete"} and not queued_grade
+                        or not item["run_id"] or item["_solver_retry"] is not None
+                        or item["_continuous_solver"] is not None or self._solver_conflict(item, active)):
+                    continue
+                if item["retry_phase"] is not None and not queued_grade:
+                    continue
+                assessment = (self.app.assessment_store.get(item["assessment_id"])
+                              if item["assessment_id"] else None)
+                if assessment is not None and assessment["status"] == "running":
+                    continue  # A recovered targeted grade must finish first.
+                changed = self._queue_continuous_solver(record, item, self._run(item), assessment=assessment) or changed
+            if not changed:
+                return self._public(current)
+            self._save(record)
+            self._records[identifier] = record
+            self._wake.set()
+            return self._public(record)
+
+    def _queue_continuous_solver(self, record, item, run, *, assessment=None):
+        """Queue one safe root; a finished grade anchors the next incremental pass."""
+        if (record["solver_retry_policy"] != CONTINUOUS_SOLVER_RETRY_POLICY
+                or item["_solver_retry"] is not None or item["_continuous_solver"] is not None
+                or (assessment is not None and assessment.get("grouped_scoring") is not None)):
+            return False
+        prepared = self._queue_preparation_retry(record, item, run)
+        if prepared is not None:
+            return prepared
+        from .solver_retry_policy import continuous_retry_candidates
+        eligible = [row for row in continuous_retry_candidates(run) if row["eligible"]]
+        if not eligible:
+            return False
+        if run["status"] == "running":
+            raise HarnessError("Recover the interrupted solver checkpoint before continuous retries.")
+        _check_solver_pipeline(record, run)
+        if item["exam_sha256"] and run.get("exam_sha256") != item["exam_sha256"]:
+            raise HarnessError("Continuous retries require the campaign's frozen exam checkpoint.")
+        if item["assessment_id"]:
+            assessment = assessment or self.app.assessment_store.get(item["assessment_id"])
+            if record["reference_policy"] != "solution_pdf":
+                raise HarnessError("Continuous solver retries require the original official assessment.")
+            self._check_diagnostic_assessment(record, item, assessment)
+        elif run.get("answers"):
+            return False  # Prepare the first saved assessment before any cycle.
+        eligible.sort(key=lambda row: (row["code"] != "saved_candidates",
+                                      item["solver_attempt_counts"].get(row["question_id"], 0)))
+        target = eligible[0]
+        if (target["code"] != "saved_candidates"
+                and item["solver_attempt_counts"].get(target["question_id"], 0) < 1):
+            raise HarnessError("A failed solver group has no recorded attempt history.")
+        item["_continuous_solver"] = {
+            "assessment_id": item["assessment_id"], "question_id": target["question_id"],
+            "affected_question_ids": target["affected_question_ids"]}
+        item["_solver_recovery_targets"] = []
+        self._clear_retry(item)
+        self._queue_continuous_target(item, target)
+        return True
+
+    def _queue_preparation_retry(self, record, item, run):
+        """Retry source preparation only before any solver or grading work exists.
+
+        None means ordinary solver work. A true return means a durable queued
+        retry or a new terminal attention state; repeated attention is unchanged.
+        """
+        preflight = bool(run.get("markdown_preflight_error"))
+        if (run.get("execution_mode") != "markdown_subquestions"
+                or (run.get("subquestion_plan") is not None and not preflight)
+                or run.get("answers") or run.get("markdown_results")
+                or run.get("answer_selection_results") or run.get("parent_id")
+                or run.get("grading", {}).get("items") or run.get("grade_history")):
+            return None
+        from .preparation_diagnostics import preparation_status
+        diagnostic = preparation_status(run)
+        if (diagnostic.get("has_valid_plan") and not preflight) or not diagnostic.get("stage"):
+            return None
+        if (run.get("status") == "running" or item["assessment_id"] is not None
+                or item["grading"] is not None or item["score"] is not None
+                or item["human_score"] is not None or item["grading_history"]
+                or item["attempts"]["grading"] or item["solver_attempt_counts"]
+                or item["grading_attempt_counts"] or record["reference_policy"] != "solution_pdf"):
+            raise HarnessError("Preparation retries require an untouched finished preparation checkpoint.")
+        _check_solver_pipeline(record, run)
+        if item["exam_sha256"] and item["exam_sha256"] != run.get("exam_sha256"):
+            raise HarnessError("Preparation retries must preserve the frozen exam source.")
+        if not diagnostic.get("retryable"):
+            message = ("Exam preparation stopped after confirmed HTTP 504; this policy does not retry it."
+                       if diagnostic.get("http_status") == 504 else
+                       "Exam diagrams could not be prepared. Repair the linked image inputs before restarting; no solver requests were sent."
+                       if diagnostic.get("code") == "invalid_diagrams" else
+                       "Exam preparation needs attention. Check the source, linked diagrams and preparation diagnostics; no solver answers were changed.")
+            if item["status"] == "failed" and item["retry_phase"] is None and item["error"] == message:
+                return False
+            self._clear_retry(item)
+            item.update(status="failed", job_id=None, error=message, finished_at=_now())
+            return True
+        attempts = sum(attempt["question_id"] is None and not attempt["question_ids"]
+                       for attempt in item["attempts"]["solver"])
+        delay = min(60, 5 * 2 ** min(4, max(0, attempts - 1)))
+        item.update(status="queued", job_id=None, retry_phase="preparation", retry_question_id=None,
+                    _retry_affected=[], retry_not_before=(datetime.fromisoformat(_now()) + timedelta(seconds=delay)).isoformat(),
+                    error=None, finished_at=None)
+        return True
+
+    @staticmethod
+    def _check_preparation_child(parent, run):
+        frozen = ("exam_id", "exam_filename", "exam_sha256", "exam_markdown", "model", "budget",
+                  "reasoning_effort", "execution_mode", "solver_pipeline", "python_settings", "python_policy",
+                  "solver_input_policy", "answer_selection", "answer_formatting_policy", "formatter_model")
+        if (run.get("preparation_parent_id") != parent["id"] or run.get("parent_id")
+                or parent.get("subquestion_plan") is not None or parent.get("answers")
+                or parent.get("markdown_results") or parent.get("answer_selection_results")
+                or parent.get("grading", {}).get("items") or parent.get("grade_history")
+                or any(run.get(field) != parent.get(field) for field in frozen)):
+            raise HarnessError("The preparation retry did not preserve its frozen source and settings.")
+        if parent.get("markdown_split") is not None and run.get("markdown_split") != parent["markdown_split"]:
+            raise HarnessError("A preparation retry cannot replace its saved valid whole-problem split.")
+
+    @staticmethod
+    def _queue_continuous_target(item, target):
+        count = item["solver_attempt_counts"].get(target["question_id"], 0)
+        delay = min(60, 5 * 2 ** min(4, max(0, count - 1)))
+        item.update(status="queued", job_id=None, retry_phase="solver", retry_question_id=target["question_id"],
+                    _retry_affected=target["affected_question_ids"],
+                    retry_not_before=(datetime.fromisoformat(_now()) + timedelta(seconds=delay)).isoformat(),
+                    error=None, finished_at=None)
+
+    def _queue_continuous_recovery(self, item, run, *, missing_only=False):
+        """Resume only a continuous cycle's frozen unfinished scope, still excluding 504."""
+        from .solver_retry_policy import continuous_retry_candidates
+        state = item["_continuous_solver"]
+        scope = set(state["affected_question_ids"]) & set(item["_solver_recovery_targets"])
+        if not scope:
+            return False
+        missing = {identifier for identifier in scope
+                   if not any(part.get("question_id") == identifier
+                              and part.get("status") not in {"pending", "running"}
+                              for part in run.get("markdown_results", []))}
+        candidates = [row for row in continuous_retry_candidates(run, recovery_targets=scope)
+                      if row["eligible"] and set(row["affected_question_ids"]) <= scope
+                      and (not missing_only or missing.intersection(row["affected_question_ids"]))]
+        if not candidates:
+            return False
+        self._queue_continuous_target(item, candidates[0])
+        return True
+
     def retry_unfinished_grading(self, payload):
         """Recover unfinished grading without replacing substantive saved grades.
 
@@ -1320,7 +1664,7 @@ class BatchManager:
                     continue
                 if item["_grading_recovery_targets"] and item["status"] != "interrupted":
                     continue  # Already accepted, including while a child is running.
-                if (item["status"] != "interrupted" or not item["run_id"]
+                if (item["status"] not in ({"interrupted", "failed"} if initial_preparation else {"interrupted"}) or not item["run_id"]
                         or not item["_phase_started_at"] or item["retry_phase"] == "solver"):
                     raise HarnessError("Only interrupted grading entries can recover unfinished answers.")
                 if any(item["run_id"] in {job.get("run_id"), job.get("source_run_id")} for job in active):
@@ -1341,6 +1685,8 @@ class BatchManager:
                             or not isinstance(history_warnings, list) or history_warnings):
                         raise HarnessError("Assessment history could not be verified; initial grading preparation was not restarted.")
                     history = saved["assessments"]
+                    if item["status"] == "failed" and history:
+                        raise HarnessError("A failed preparation with existing assessment history requires checkpoint-specific recovery.")
                     if not history:
                         # Solution/marking preparation precedes the first
                         # assessment checkpoint. With no grade history at all,
@@ -1352,6 +1698,23 @@ class BatchManager:
                         continue
                 assessment = self._assessment(record, item, {}, history=history)
                 if assessment["status"] != "running":
+                    if item.get("_point_resolution") is not None:
+                        if any(attempt["assessment_id"] == assessment["id"] for attempt in item["attempts"]["grading"]):
+                            raise HarnessError("This point-resolution checkpoint has already been accounted for.")
+                        self._finish(record, item, {"assessment_id": assessment["id"]})
+                        changed = True
+                        continue
+                    if (item["_solver_retry"] or {}).get("deferred_grading"):
+                        # The child may have finished just before the server
+                        # stopped, without coordinator reconciliation. Adopt it
+                        # once and hand off, rather than grading it again.
+                        if any(attempt["assessment_id"] == assessment["id"] for attempt in item["attempts"]["grading"]):
+                            raise HarnessError("This grading checkpoint has already been accounted for.")
+                        item["_grading_recovery_targets"] = list(dict.fromkeys(
+                            [*item["_grading_recovery_targets"], item["retry_question_id"]]))
+                        self._finish(record, item, {"assessment_id": assessment["id"]})
+                        changed = True
+                        continue
                     raise HarnessError("The interrupted grading checkpoint is already finished.")
                 results = {result["question_id"]: result for result in assessment.get("results", [])}
                 missing = [case["question_id"] for case in assessment["cases"]
@@ -1362,7 +1725,7 @@ class BatchManager:
                     if target not in {case["question_id"] for case in assessment["cases"]}:
                         raise HarnessError("The interrupted grading target is absent from its saved inputs.")
                     previous = self.app.assessment_store.get(item["assessment_id"])
-                    frozen_fields = ("cases", "materials", "input_sha256", "grading_context", "printed_marking")
+                    frozen_fields = ("cases", "materials", "input_sha256", "grading_context", "printed_marking", "grouped_scoring")
                     if any(assessment.get(field) != previous.get(field) for field in frozen_fields):
                         raise HarnessError("The interrupted grading retry changed its frozen inputs.")
                     old_results = {result["question_id"]: result for result in previous.get("results", [])}
@@ -1382,6 +1745,7 @@ class BatchManager:
                 if any(attempt["assessment_id"] == assessment["id"] for attempt in item["attempts"]["grading"]):
                     raise HarnessError("This grading checkpoint has already been accounted for.")
                 self._record_grading_attempt(item, assessment, new_result_ids=new_result_ids, interrupted=True)
+                item.pop("_point_resolution", None)
                 # Pending model calls have no result/usage checkpoint. Count
                 # their interrupted pass conservatively without inventing
                 # usage or API-call totals for requests that never returned.
@@ -1394,6 +1758,8 @@ class BatchManager:
                     if not recorded:
                         item["attempts"]["grading"][-1]["question_ids"].append(question_id)
                 item["assessment_id"] = assessment["id"]
+                if (item["_solver_retry"] or {}).get("deferred_grading"):
+                    item["_solver_retry"]["assessment_id"] = assessment["id"]
                 item["_grading_recovery_targets"] = list(dict.fromkeys([*item["_grading_recovery_targets"], *missing]))
                 score = assessment.get("exam_score")
                 item["score"] = {key: deepcopy(value) for key, value in score.items()
@@ -1407,6 +1773,73 @@ class BatchManager:
                 self._records[identifier] = record
                 self._wake.set()
             return self._public(self._records[identifier])
+
+    def bind_point_resolution(self, assessment_id, job_id, phase_started_at):
+        """Keep a manual scoring action visible in its existing terminal campaign."""
+        with self._lock:
+            for current in list(self._records.values()):
+                matches = [item for item in current["items"]
+                           if item["assessment_id"] == assessment_id and item["status"] in TERMINAL
+                           and item.get("_point_resolution") is None]
+                if not matches:
+                    continue
+                record = deepcopy(current)
+                for item in record["items"]:
+                    if item["id"] not in {match["id"] for match in matches}:
+                        continue
+                    item["_known_assessments"] = [assessment_id]
+                    self._clear_retry(item)
+                    item.update(status="grading", job_id=job_id, error=None, finished_at=None,
+                                _phase_started_at=phase_started_at, _point_resolution={"assessment_id": assessment_id})
+                self._save(record)
+                self._records[record["id"]] = record
+            self._wake.set()
+
+    def resolve_points(self, payload):
+        """Queue an explicit, idempotent scoring-only upgrade for selected entries."""
+        if (not isinstance(payload, dict) or set(payload) != {"batch_id", "item_ids"}
+                or not isinstance(payload["item_ids"], list) or not payload["item_ids"]
+                or any(not _text(value) for value in payload["item_ids"])
+                or len(set(payload["item_ids"])) != len(payload["item_ids"])):
+            raise HarnessError("Select distinct campaign entries with unresolved point allocations.")
+        self._path(payload["batch_id"])
+        with self._lock:
+            if payload["batch_id"] not in self._records:
+                raise HarnessError("Exam campaign not found.")
+            record = deepcopy(self._records[payload["batch_id"]])
+            by_id = {item["id"]: item for item in record["items"]}
+            if any(identifier not in by_id for identifier in payload["item_ids"]):
+                raise HarnessError("Select point-resolution entries from this campaign.")
+            active = self.app.status().get("active_jobs", [])
+            for identifier in payload["item_ids"]:
+                item = by_id[identifier]
+                if (item.get("score") or {}).get("scoring_basis") == "grader_estimated":
+                    continue
+                if item.get("_point_resolution") is not None:
+                    if item["status"] not in {"failed", "interrupted"}:
+                        continue
+                    # A known failed preparation with no child can be explicitly
+                    # retried. A saved child must instead be recovered as grading.
+                    saved = self.app.assessment_store.for_run(self._run(item))
+                    if (saved.get("warnings") or getattr(self.app.assessment_store, "history_warnings", [])
+                            or any(child.get("parent_id") == item["assessment_id"]
+                                   and child.get("grouped_scoring") is not None for child in saved["assessments"])):
+                        raise HarnessError("Recover the saved point-resolution child before requesting another allocation.")
+                if (item["status"] not in TERMINAL or not item["assessment_id"] or not item["run_id"]
+                        or any(job.get("run_id") == item["run_id"] or job.get("source_run_id") == item["run_id"]
+                               for job in active)):
+                    raise HarnessError("Wait for this entry's active work before resolving its points.")
+                run = self._run(item)
+                parent = self.app.assessment_store.point_resolution_source(item["assessment_id"], run)
+                if record["grader_model"] and parent["model"] != record["grader_model"]:
+                    raise HarnessError("Point resolution must use this campaign's saved grader.")
+                self._clear_retry(item)
+                item.update(status="queued_grading", job_id=None, error=None, finished_at=None,
+                            _point_resolution={"assessment_id": parent["id"]})
+            self._save(record)
+            self._records[record["id"]] = record
+            self._wake.set()
+            return self._public(record)
 
     def retry_failed_grading(self, payload):
         """Retry saved failures in selected entries without resetting attempts.
@@ -1535,8 +1968,15 @@ class BatchManager:
                 or (item["retry_phase"] == "grading" and assessment.get("parent_id") != item["assessment_id"])
                 or (item["_solver_retry"] and item["retry_phase"] is None
                     and item["_solver_retry"]["assessment_id"] is not None
-                    and assessment.get("parent_id") != item["_solver_retry"]["assessment_id"])):
+                    and assessment.get("parent_id") != item["_solver_retry"]["assessment_id"])
+                or (item["_continuous_solver"] and item["retry_phase"] is None
+                    and item["_continuous_solver"]["assessment_id"] is not None
+                    and assessment.get("parent_id") != item["_continuous_solver"]["assessment_id"])):
             raise HarnessError("The saved assessment does not belong to this campaign operation.")
+        if item.get("_point_resolution") is not None and (
+                assessment.get("parent_id") != item["_point_resolution"]["assessment_id"]
+                or not assessment.get("grouped_scoring")):
+            raise HarnessError("The saved assessment is not the requested point-resolution child.")
         return assessment
 
     @staticmethod
@@ -1576,7 +2016,8 @@ class BatchManager:
                 # finishing its interrupted adapter is not another solve.
                 continue
             item["solver_attempt_counts"][identifier] = item["solver_attempt_counts"].get(identifier, 0) + 1
-        previous_latency = item["solver"]["latency_seconds"] if item["solver"] else 0
+        previous_latency = (item["solver"]["latency_seconds"] if item["solver"]
+                            and item["retry_phase"] != "preparation" else 0)
         item["attempts"]["solver"].append({"run_id": run["id"], "question_id": item["retry_question_id"],
                                             "question_ids": [part["question_id"] for part in requested],
                                             "status": "interrupted" if interrupted else run["status"],
@@ -1722,6 +2163,8 @@ class BatchManager:
         for identifier in attempted:
             item["grading_attempt_counts"][identifier] = item["grading_attempt_counts"].get(identifier, 0) + 1
         requests = results if retry or continuation else [*results, *assessment.get("printed_marking", {}).get("batches", [])]
+        if item.get("_point_resolution") is not None:
+            requests = [*requests, *assessment.get("grouped_scoring", {}).get("groups", [])]
         item["attempts"]["grading"].append({"assessment_id": assessment["id"], "question_id": item["retry_question_id"],
                                              "question_ids": attempted,
                                              "status": "interrupted" if interrupted else assessment["status"],
@@ -1761,12 +2204,41 @@ class BatchManager:
                 return True
         return False
 
+    def _retry_grading_preparation(self, record, item, job):
+        """Retry reference mapping only before a first assessment was created."""
+        failure = job.get("preparation_failure")
+        if (record["grading_retry_policy"] != "until_graded" or record["reference_policy"] != "solution_pdf"
+                or job.get("status") != "failed" or not isinstance(failure, dict)
+                or failure.get("stage") != "solution_map" or failure.get("retryable") is not True
+                or item["assessment_id"] or item["grading"] or item["attempts"]["grading"]
+                or item["grading_attempt_counts"] or item["_known_assessments"]
+                or item["retry_phase"] is not None or not item["run_id"]):
+            return False
+        run = self._run(item)
+        history = self.app.assessment_store.for_run(run)
+        warnings = getattr(self.app.assessment_store, "history_warnings", [])
+        if (not isinstance(history, dict) or not isinstance(history.get("assessments"), list)
+                or history["assessments"] or not isinstance(history.get("warnings", []), list)
+                or history.get("warnings") or not isinstance(warnings, list) or warnings):
+            return False
+        count = item["_grading_preparation_retry_count"] + 1
+        delay = min(60, 5 * 2 ** min(4, count - 1))
+        item.update(_grading_preparation_retry_count=count, status="queued_grading", job_id=None,
+                    retry_not_before=(datetime.fromisoformat(_now()) + timedelta(seconds=delay)).isoformat(),
+                    error="Official solution preparation failed; the saved answers are queued for another preparation attempt.",
+                    finished_at=None)
+        return True
+
     def _finish(self, record, item, job):
         if item["status"] == "solving":
             if not job.get("run_id"):
                 item.update(status="failed", error="The solver job failed before returning a saved run.", finished_at=_now())
                 return
             parent_id = item["run_id"]
+            if item["retry_phase"] == "preparation":
+                candidate = self.app.exam_store.run(job["run_id"])
+                _check_solver_pipeline(record, candidate)
+                self._check_preparation_child(self.app.exam_store.run(parent_id), candidate)
             item["run_id"] = job["run_id"]
             run = self._run(item)
             _check_solver_pipeline(record, run)
@@ -1778,18 +2250,41 @@ class BatchManager:
             self._record_solver_attempt(item, run)
             if run["status"] == "running":
                 item.update(status="interrupted", error="The saved solver run is unfinished; it was not repeated automatically.", finished_at=_now())
-            elif self._queue_solver_retry(item, run):
+            elif ((item["_solver_retry"] is not None or record["solver_retry_policy"] == "bounded")
+                  and self._queue_solver_retry(item, run)):
+                return
+            elif item["_continuous_solver"] and self._queue_continuous_recovery(item, run, missing_only=True):
                 return
             elif run.get("answers"):
+                item["_solver_recovery_targets"] = []
                 item.update(status="queued_grading", job_id=None)
             else:
-                item.update(status="failed", error="The solver returned no usable answers to grade.", finished_at=_now())
                 item["_solver_retry"] = None
+                item["_continuous_solver"] = None
+                if not self._queue_continuous_solver(record, item, run):
+                    item.update(status="failed", error="The solver returned no usable answers to grade.", finished_at=_now())
         else:
+            if self._retry_grading_preparation(record, item, job):
+                return
             assessment = self._assessment(record, item, job)
+            deferred = (item["_solver_retry"] or {}).get("deferred_grading", False)
+            if deferred:
+                if assessment["status"] == "running":
+                    item.update(status="interrupted", error="The saved assessment is unfinished; deferred solver work is waiting for grading recovery.",
+                                finished_at=_now())
+                    return
+                self._check_deferred_grading_child(record, item, assessment)
+                # Transition out of the waiting state before recording results:
+                # a later storage/preparation error must leave valid, durable
+                # attention metadata rather than an impossible grading phase.
+                item["_solver_retry"].pop("deferred_grading")
+                item["_solver_retry"]["assessment_id"] = assessment["id"]
             item["assessment_id"] = assessment["id"]
             self._record_grading_attempt(item, assessment, policy=record["grading_retry_policy"])
-            if item["_solver_retry"] is not None:
+            item.pop("_point_resolution", None)
+            finished_continuous = item["_continuous_solver"] is not None and item["retry_phase"] is None
+            item["_continuous_solver"] = None
+            if item["_solver_retry"] is not None and not deferred:
                 item["_solver_retry"] = None
             score = assessment.get("exam_score")
             item["score"] = {key: deepcopy(value) for key, value in score.items() if key in SCORE_FIELDS} if score else None
@@ -1798,6 +2293,23 @@ class BatchManager:
             summary = manual.get("summary", {})
             item["human_score"] = {"finalized": bool(manual.get("finalized")),
                                     **{key: summary.get(key) for key in ("points", "max_points", "percent")}}
+            if deferred:
+                # Account for the completed grade first, then prioritize the
+                # exact authorized solver scope over another automatic grade.
+                _check_solver_pipeline(record, run)
+                if (self._solver_conflict(item, self.app.status().get("active_jobs", []))
+                        or not self._queue_solver_retry(item, run)):
+                    raise HarnessError("The deferred diagnostic solver retry needs attention before it can start.")
+                item.update(error=None, finished_at=None)
+                return
+            # A continuous solver cycle grades only changed answers. Give an
+            # unresolved old grade one turn too, then the next finish yields
+            # back to solver work instead of looping on that grade forever.
+            if (finished_continuous
+                    and self._queue_grading_retry(item, assessment, policy=record["grading_retry_policy"])):
+                return
+            if assessment["status"] != "running" and self._queue_continuous_solver(record, item, run, assessment=assessment):
+                return
             if assessment["status"] == "running" and record["grading_retry_policy"] == "bounded":
                 item.update(status="interrupted", error="The saved assessment is unfinished; it was not repeated automatically.")
             elif self._queue_grading_retry(item, assessment, policy=record["grading_retry_policy"]):
@@ -1838,7 +2350,9 @@ class BatchManager:
             if item["run_id"]:
                 saved_run = self._run(item)
                 _check_solver_pipeline(record, saved_run)
-            if item["retry_phase"] == "solver":
+            if item["retry_phase"] == "preparation":
+                result = self.app.retry_exam_preparation({"run_id": item["run_id"]})
+            elif item["retry_phase"] == "solver":
                 retry_payload = {"run_id": item["run_id"], "question_id": item["retry_question_id"]}
                 if item["_solver_retry"] is not None and "model_override" in item["_solver_retry"]:
                     model = item["_solver_retry"]["model_override"]
@@ -1851,9 +2365,14 @@ class BatchManager:
                 result = self.app.retry_exam_run(retry_payload)
             elif item["retry_phase"] == "grading":
                 result = self.app.retry_exam_assessment({"assessment_id": item["assessment_id"], "question_id": item["retry_question_id"]})
+            elif grading and item.get("_point_resolution") is not None:
+                result = self.app.resolve_exam_points({"assessment_id": item["_point_resolution"]["assessment_id"]})
             elif grading and item["_solver_retry"] and item["_solver_retry"]["assessment_id"]:
                 result = self.app.continue_exam_assessment({"run_id": item["run_id"],
                                                            "assessment_id": item["_solver_retry"]["assessment_id"]})
+            elif grading and item["_continuous_solver"] and item["_continuous_solver"]["assessment_id"]:
+                result = self.app.continue_exam_assessment({"run_id": item["run_id"],
+                                                           "assessment_id": item["_continuous_solver"]["assessment_id"]})
             else:
                 assessment_payload = {"run_id": item["run_id"], "model": record["grader_model"]}
                 if record["reference_policy"] == "solution_pdf":

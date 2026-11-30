@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import uuid
 
 from .grading_adapters import StructuredAnswerAdapter
@@ -25,6 +26,7 @@ from .structured_exams import validate_questions
 
 
 POLICY = "official-solution-problems-v1"
+MAX_SOLUTION_FILENAME_MAP_BYTES = 256 * 1024
 _FIELDS = {"policy", "key", "document", "inventory", "problems", "structuring_model", "api_calls"}
 _PROBLEM_FIELDS = {"problem_id", "problem", "question_ids", "subproblems", "regions", "images", "pdf_path"}
 MAPPING_SYSTEM = """Split official solution PDF pages into regions for whole numbered problems.
@@ -49,9 +51,61 @@ once. Return only this JSON, no copied text:
 """
 
 
-def expected_solution_filename(run):
-    """Derive one exact filename, without fuzzy PDF matches."""
+def _validate_solution_filename_map(value):
+    """Validate explicit basename pairs without opening exam or solution files."""
+    if not isinstance(value, dict) or len(value) > 1000:
+        raise HarnessError("The solution filename map must be an object with at most 1,000 filename pairs.")
+    sources, targets, result = set(), set(), {}
+    for source, target in value.items():
+        for name, extensions in ((source, (".md", ".json", ".pdf")), (target, (".pdf",))):
+            if (not isinstance(name, str) or not name or len(name) > 255 or name.startswith(".")
+                    or "/" in name or "\\" in name or name != name.strip()
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name)
+                    or not name.casefold().endswith(extensions)):
+                raise HarnessError("Solution filename mappings require plain source and PDF basenames, without paths.")
+        if source.casefold() in sources or target.casefold() in targets:
+            raise HarnessError("Solution filename mappings must have distinct source names and distinct PDF targets, ignoring case.")
+        sources.add(source.casefold())
+        targets.add(target.casefold())
+        result[source] = target
+    return result
+
+
+def load_solution_filename_map(path):
+    """Load bounded, strict JSON metadata through regular, nonsymlink paths."""
+    directory = None
+    try:
+        path = Path(os.path.abspath(path))
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(path.anchor, flags)
+        for component in path.parent.parts[1:]:
+            child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SOLUTION_FILENAME_MAP_BYTES:
+                raise HarnessError("Use a regular solution filename map no larger than 256 KiB.")
+            raw = stream.read(MAX_SOLUTION_FILENAME_MAP_BYTES + 1)
+        if len(raw) > MAX_SOLUTION_FILENAME_MAP_BYTES:
+            raise HarnessError("Use a regular solution filename map no larger than 256 KiB.")
+        return _validate_solution_filename_map(strict_json(raw.decode("utf-8")))
+    except HarnessError:
+        raise
+    except (OSError, TypeError, ValueError, UnicodeError):
+        raise HarnessError("Cannot safely load the solution filename map; use a readable regular JSON file without symlinks.") from None
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
+def expected_solution_filename(run, filename_map=None):
+    """Select an exact explicit pair, or retain legacy Exam_<id> derivation."""
+    selected = _validate_solution_filename_map(filename_map) if filename_map is not None else {}
     filename = run.get("exam_filename") if isinstance(run, dict) else None
+    if isinstance(filename, str) and filename in selected:
+        return selected[filename]
     match = (re.fullmatch(r"Exam_([0-9]+)(?:\.[A-Za-z0-9_-]+)*\.(?:md|json|pdf)", filename, re.I)
              if isinstance(filename, str) else None)
     if match is None:
@@ -275,21 +329,31 @@ def _answer_assignments(run, inventory, groups):
     return selected
 
 
-def prepare_run_solution_pdf(root, run, library, client_factory, progress=None):
+def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, *, filename_map=None):
     """Split the matching PDF, bind problem crops to answers, return metadata only."""
     StructuredAnswerAdapter().adapt(run)
     identifier, digest = _identity(run)
     inventory = _inventory(run)
     groups = _groups(inventory)
     assignments = _answer_assignments(run, inventory, groups)
-    filename = expected_solution_filename(run)
+    filename = expected_solution_filename(run, filename_map)
+    explicit = filename_map is not None and run["exam_filename"] in filename_map
     matches = [item for item in library.catalog() if item["filename"].casefold() == filename.casefold()]
     if len(matches) != 1:
-        raise HarnessError("The matching Exam_<id>_sol.pdf is missing or ambiguous in the configured exams folder.")
+        raise HarnessError("The matching official solution PDF is missing or ambiguous in the configured exams folder.")
     document = validate_document(library.document(matches[0]["id"]))
-    if document["filename"].casefold() != filename.casefold():
+    if (document["filename"] != filename if explicit else document["filename"].casefold() != filename.casefold()):
         raise HarnessError("The selected official solution PDF changed before preparation.")
     key = _key(run, document, inventory)
+    binding = {"policy": POLICY, "run_id": identifier, "exam_sha256": digest, "key": key, "assignments": assignments}
+    bindings = _RunBindings(root)
+    if explicit:
+        # Changing an explicit manifest must never redirect a previously bound
+        # run to new official evidence. Reject before any structuring request.
+        with bindings._locked(identifier) as directory:
+            existing = _read_json(directory, identifier + ".json")
+            if existing is not None and existing != binding:
+                raise HarnessError("This run is already bound to a different official solution snapshot.")
 
     def create():
         client = client_factory()
@@ -311,18 +375,30 @@ def prepare_run_solution_pdf(root, run, library, client_factory, progress=None):
             response = _request(client, [{"role": "system", "content": MAPPING_SYSTEM}, {"role": "user", "content": content}], None)
             calls += 1
             if response["status"] != "ok" or response["finish_reason"] != "stop":
-                raise HarnessError("Official solution splitting failed or did not finish. No reference-free grading was started.")
+                from .preparation_diagnostics import PreparationFailure
+                from .solver_retry_policy import failure_diagnostic
+                failure = failure_diagnostic(response)
+                raise PreparationFailure("Official solution splitting failed or did not finish. No reference-free grading was started.",
+                                         code=failure["code"], http_status=failure["http_status"])
             try:
                 parsed = _object(response["raw_response"])
                 if set(parsed) != {"assignments"}:
                     raise HarnessError("Invalid solution split response.")
                 selected = _assignments(parsed["assignments"], groups, set(pages), complete=False)
             except (HarnessError, ValueError, TypeError, KeyError):
-                raise HarnessError("The structuring model returned an invalid official solution split. No grading was started.") from None
+                from .preparation_diagnostics import PreparationFailure
+                raise PreparationFailure("The structuring model returned an invalid official solution split. No grading was started.",
+                                         code="invalid_plan") from None
             for item in selected:
                 combined.setdefault(item["problem_id"], []).extend(item["regions"])
-        selected = _assignments([{"problem_id": problem_id, "regions": regions} for problem_id, regions in combined.items()],
-                                groups, set(range(1, document["page_count"] + 1)), complete=True)
+        try:
+            selected = _assignments([{"problem_id": problem_id, "regions": regions} for problem_id, regions in combined.items()],
+                                    groups, set(range(1, document["page_count"] + 1)), complete=True)
+        except HarnessError as exc:
+            from .preparation_diagnostics import PreparationFailure
+            # _assignments emits fixed local diagnostics, never response text.
+            raise PreparationFailure(str(exc),
+                                     code="incomplete_plan") from None
         regions = {item["problem_id"]: item["regions"] for item in selected}
         problems = []
         for group in groups:
@@ -335,10 +411,12 @@ def prepare_run_solution_pdf(root, run, library, client_factory, progress=None):
                 "problems": problems, "structuring_model": model, "api_calls": calls}
 
     entry, reused = SolutionPdfMapStore(root).resolve(key, document, inventory, create)
-    binding = {"policy": POLICY, "run_id": identifier, "exam_sha256": digest, "key": key, "assignments": assignments}
-    bindings = _RunBindings(root)
     try:
         with bindings._locked(identifier) as directory:
+            if explicit:
+                existing = _read_json(directory, identifier + ".json")
+                if existing is not None and existing != binding:
+                    raise HarnessError("This run is already bound to a different official solution snapshot.")
             bindings._write(directory, identifier + ".json", binding)
     except OSError:
         raise HarnessError("Cannot safely attach the official solution split to this saved run.") from None

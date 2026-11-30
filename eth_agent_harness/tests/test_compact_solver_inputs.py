@@ -1,6 +1,7 @@
 """Invented prompts only: compact wire content and frozen retry compatibility."""
 
 from copy import deepcopy
+import hashlib
 import json
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,9 @@ from eth_harness.markdown_subquestion_runs import (
 from eth_harness.solver_inputs import (
     COMPACT_SOLVER_INPUT_POLICY, COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM,
     COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, COMPACT_SUBQUESTION_SOLVER_SYSTEM,
+    CONCISE_SOLVER_INPUT_POLICY, DEFAULT_SOLVER_INPUT_POLICY, CONCISE_SOLUTION_INSTRUCTIONS,
+    CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM, CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM,
+    CONCISE_SUBQUESTION_SOLVER_SYSTEM,
     validate_solver_input_policy,
 )
 from eth_harness.storage import HarnessError
@@ -68,12 +72,42 @@ def legacy_expected(record, target, context, images):
 
 
 class CompactPromptTests(unittest.TestCase):
-    def test_policy_accepts_only_frozen_version_or_absence(self):
+    def test_policy_accepts_only_frozen_versions_or_absence(self):
         self.assertIsNone(validate_solver_input_policy(None))
-        self.assertEqual(validate_solver_input_policy(COMPACT_SOLVER_INPUT_POLICY), COMPACT_SOLVER_INPUT_POLICY)
-        for invalid in ("", "compact-v2", True, 0, [], {}):
+        for policy in (COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY):
+            self.assertEqual(validate_solver_input_policy(policy), policy)
+        for invalid in ("", "compact-v3", True, 0, [], {}):
             with self.subTest(invalid=invalid), self.assertRaises(HarnessError):
                 validate_solver_input_policy(invalid)
+
+    def test_saved_v1_system_messages_remain_byte_identical(self):
+        # Pin the prior released messages independently of the active defaults.
+        for system, expected in (
+            (COMPACT_SUBQUESTION_SOLVER_SYSTEM, "8f1ef646d5ee6b4cff3c316cba743ff68c04144eeb57b35f46d646cc98aa20da"),
+            (COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM, "c7147b6b2cbeb9e4a136a0ad78493b6ea422818a25fe742ef4f9f45a288519cb"),
+            (COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM, "36ef7117a7d4e5744d2dc27fcc8885381c9d45009c46add4b5f5f27ccca6ef83"),
+        ):
+            self.assertEqual(hashlib.sha256(system.encode()).hexdigest(), expected)
+
+    def test_concise_output_policy_preserves_complete_task_payload(self):
+        for grouped, formatted, expected_system in (
+            (False, False, CONCISE_SUBQUESTION_SOLVER_SYSTEM),
+            (True, False, CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM),
+            (True, True, CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM),
+        ):
+            record, target, context, _ = prompt_fixture(grouped=grouped, formatted=formatted, diagrams=True)
+            record["solver_input_policy"] = COMPACT_SOLVER_INPUT_POLICY
+            old_system, expected_content = _solver_prompt(record, target, context)
+            record["solver_input_policy"] = CONCISE_SOLVER_INPUT_POLICY
+            frozen = deepcopy((record, target, context))
+            system, content = _solver_prompt(record, target, context)
+            self.assertEqual(system, expected_system)
+            self.assertNotEqual(system, old_system)
+            self.assertEqual(content, expected_content)
+            self.assertEqual((record, target, context), frozen)
+            self.assertIn(CONCISE_SOLUTION_INSTRUCTIONS, system)
+            self.assertIn("necessary proof steps", system)
+            self.assertIn("unless multiple methods are requested", system)
 
     def test_legacy_prompts_and_selection_hashes_are_exact(self):
         for grouped, formatted, system in (
@@ -151,7 +185,8 @@ class CompactRunPolicyTests(unittest.TestCase):
     def test_new_markdown_defaults_compact_and_explicit_none_remains_legacy(self):
         exam = {"available": True, "title": "Invented", "filename": "invented.md", "sha256": "a" * 64,
                 "markdown": "Invented question", "question_images": {}, "image_inventory": []}
-        for extra, expected in (({}, COMPACT_SOLVER_INPUT_POLICY), ({"solver_input_policy": None}, None)):
+        for extra, expected in (({}, DEFAULT_SOLVER_INPUT_POLICY), ({"solver_input_policy": None}, None),
+                                ({"solver_input_policy": COMPACT_SOLVER_INPUT_POLICY}, COMPACT_SOLVER_INPUT_POLICY)):
             with patch.object(self.store, "exam", return_value=exam), patch(
                 "eth_harness.markdown_subquestion_runs.run_subquestions", return_value="synthetic-run"
             ) as run:
@@ -188,7 +223,7 @@ class CompactRunPolicyTests(unittest.TestCase):
     def test_saved_selection_checkpoints_keep_their_original_wire_hash(self):
         from test_answer_selection_integration import CONFIG, Judge, Solver
         from eth_harness.markdown_subquestion_runs import _dependencies
-        for policy in (None, COMPACT_SOLVER_INPUT_POLICY):
+        for policy in (None, COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY):
             markdown, whole, targets = numbered_exam(1)
             record = self.record(markdown)
             record.update(model=Solver.model, answer_selection=deepcopy(CONFIG), answer_selection_results={})
@@ -209,7 +244,7 @@ class CompactRunPolicyTests(unittest.TestCase):
                     validate_subquestion_run(saved)
 
     def test_nonselection_retry_still_loads_after_parent_deletion(self):
-        for policy in (None, COMPACT_SOLVER_INPUT_POLICY):
+        for policy in (None, COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY):
             parent = self.synthetic_run(policy)
             child_id = self.store.retry_run(parent["id"], FreeSolver(), question_id="md_1_q_1", formatter_client=Formatter())
             self.store._record_path(parent["id"]).unlink()

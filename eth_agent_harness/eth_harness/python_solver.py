@@ -17,7 +17,8 @@ from .client import ClientError, EmptyAnswerError, TRANSPORT_ERROR_CODES, TRANSP
 from .question_controls import wait_if_paused
 from .storage import HarnessError
 from .retry_models import QWEN_FP8_MODEL
-from .solver_inputs import COMPACT_SOLVER_INPUT_POLICY, validate_solver_input_policy
+from .solver_inputs import (CONCISE_SOLVER_INPUT_POLICY, CONCISE_SOLUTION_INSTRUCTIONS,
+                           validate_solver_input_policy)
 
 
 QWEN_SOLVER_MODEL = "SwissAI-Research/Qwen/Qwen3.8-27B"
@@ -78,6 +79,27 @@ turns and {max_python_calls} Python calls, finishing within those limits.
 Otherwise return concise worked reasoning and a final answer in natural
 mathematical writing, not JSON. Check calculations, units and assumptions.
 """
+CONCISE_PYTHON_INSTRUCTIONS = COMPACT_PYTHON_INSTRUCTIONS + """Use Python when a computation materially helps. Combine related calculations
+into one short request when practical. Print only quantities needed to solve or
+check the question; avoid large arrays, tables and traces unless requested.
+After a decisive check, finish rather than repeat equivalent checks. Do not copy
+tool transcripts into the answer. Keep all computations and evidence the
+question requires.
+"""
+
+
+def python_solver_instructions(*, max_model_calls, max_python_calls,
+                               python_policy=PYTHON_SOLVER_POLICY, solver_input_policy=None):
+    """Reconstruct the frozen tool protocol for production and paired probes."""
+    solver_input_policy = validate_solver_input_policy(solver_input_policy)
+    if solver_input_policy is not None:
+        template = (CONCISE_PYTHON_INSTRUCTIONS if solver_input_policy == CONCISE_SOLVER_INPUT_POLICY
+                    else COMPACT_PYTHON_INSTRUCTIONS)
+        return template.format(max_model_calls=max_model_calls, max_python_calls=max_python_calls)
+    return PYTHON_SOLVER_SYSTEM.format(
+        max_model_calls=max_model_calls, max_python_calls=max_python_calls,
+        session_instructions=(_PERSISTENT_INSTRUCTIONS if python_policy != LEGACY_PYTHON_SOLVER_POLICY else
+                              "Each Python call starts fresh: repeat imports and definitions that you need."))
 
 _TOOL_REQUEST = re.compile(r"<python>([\s\S]*)</python>\Z")
 _TOOL_MARKER = re.compile(r"<\s*/?\s*python\b", re.IGNORECASE)
@@ -272,7 +294,7 @@ def _solve_python(client, question: dict, *, python_tool, model, max_model_calls
     if not isinstance(python_policy, str) or python_policy not in PYTHON_SOLVER_POLICIES:
         raise HarnessError("Unsupported Python solver execution policy.")
     solver_input_policy = validate_solver_input_policy(solver_input_policy)
-    compact = solver_input_policy == COMPACT_SOLVER_INPUT_POLICY
+    compact = solver_input_policy is not None
     if compact and python_policy != PYTHON_SOLVER_POLICY:
         raise HarnessError("Compact solver inputs require the current streaming Python policy.")
     if model == QWEN_FP8_MODEL and python_policy != PYTHON_SOLVER_POLICY:
@@ -326,14 +348,9 @@ def _solve_python(client, question: dict, *, python_tool, model, max_model_calls
             value = _count(getattr(completion, key, None))
             record["usage"][key] = None if previous is None or value is None else previous + value
 
-    if compact:
-        python_instructions = COMPACT_PYTHON_INSTRUCTIONS.format(
-            max_model_calls=max_model_calls, max_python_calls=max_python_calls)
-    else:
-        python_instructions = PYTHON_SOLVER_SYSTEM.format(
-            max_model_calls=max_model_calls, max_python_calls=max_python_calls,
-            session_instructions=(_PERSISTENT_INSTRUCTIONS if python_policy != LEGACY_PYTHON_SOLVER_POLICY else
-                                  "Each Python call starts fresh: repeat imports and definitions that you need."))
+    python_instructions = python_solver_instructions(
+        max_model_calls=max_model_calls, max_python_calls=max_python_calls,
+        python_policy=python_policy, solver_input_policy=solver_input_policy)
     content = deepcopy(question["_content"])
     if python_policy == PYTHON_SOLVER_POLICY:
         # Keep the Standard task system and every frozen question/image block.
@@ -341,7 +358,9 @@ def _solve_python(client, question: dict, *, python_tool, model, max_model_calls
         if isinstance(content, str):
             content = [{"type": "text", "text": content}]
         content.append({"type": "text", "text": python_instructions})
-        system = task_instructions or PYTHON_FREEFORM_TASK_SYSTEM
+        system = task_instructions or (PYTHON_FREEFORM_TASK_SYSTEM + CONCISE_SOLUTION_INSTRUCTIONS
+                                      if solver_input_policy == CONCISE_SOLVER_INPUT_POLICY
+                                      else PYTHON_FREEFORM_TASK_SYSTEM)
     else:
         # Saved v1/v2 runs retain their original prompt placement and transport.
         system = python_instructions + ("\n" + task_instructions if task_instructions else "")

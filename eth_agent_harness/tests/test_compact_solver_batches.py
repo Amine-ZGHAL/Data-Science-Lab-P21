@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from eth_harness.exam_batches import BatchManager, _check_solver_pipeline, _solver_summary
-from eth_harness.solver_inputs import COMPACT_SOLVER_INPUT_POLICY
+from eth_harness.solver_inputs import (COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY,
+                                      DEFAULT_SOLVER_INPUT_POLICY)
 from eth_harness.python_solver import LEGACY_PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
 from eth_harness.storage import HarnessError
 import test_exam_batches as batch_fixtures
@@ -26,16 +27,18 @@ class CompactInputUITests(UITestCase):
         payload = {"exam_id": "invented-exam", "model": "synthetic-solver"}
         with patch("eth_harness.__main__.make_client", return_value=Mock(model="synthetic-solver")):
             self.finish(self.app, self.app.start_exam_run(payload))
-            self.assertEqual(COMPACT_SOLVER_INPUT_POLICY,
+            self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY,
                              self.app.exam_store.run_exam.call_args.kwargs["solver_input_policy"])
-            self.finish(self.app, self.app.start_exam_run(payload, solver_input_policy=None))
-            self.assertIsNone(self.app.exam_store.run_exam.call_args.kwargs["solver_input_policy"])
+            for policy in (None, COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY):
+                with self.subTest(policy=policy):
+                    self.finish(self.app, self.app.start_exam_run(payload, solver_input_policy=policy))
+                    self.assertEqual(policy, self.app.exam_store.run_exam.call_args.kwargs["solver_input_policy"])
         self.assertNotIn("solver_input_policy", payload)
 
     def test_invalid_policy_is_rejected_before_any_job_or_provider_client(self):
         payload = {"exam_id": "invented-exam", "model": "synthetic-solver"}
         with patch("eth_harness.__main__.make_client") as client, patch.object(self.app, "_start") as start:
-            for policy in ("compact-v2", "", True, 1, [], {}):
+            for policy in ("compact-v3", "", True, 1, [], {}):
                 with self.subTest(policy=policy), self.assertRaises(HarnessError):
                     self.app.start_exam_run(payload, solver_input_policy=policy)
             # The policy is frozen by the application, not a public request override.
@@ -56,12 +59,15 @@ class CompactInputBatchTests(unittest.TestCase):
         self.manager = BatchManager(self.app, autostart=False)
         self.addCleanup(self.manager.close)
 
-    def create(self, *, legacy=False):
+    def create(self, *, legacy=False, policy=DEFAULT_SOLVER_INPUT_POLICY):
         batch = self.manager.create({"name": "Invented compact inputs", "exam_ids": [EXAM_A],
                                      "models": ["synthetic-solver"], "grader_model": "synthetic-grader"})
-        if legacy:
+        if legacy or policy != DEFAULT_SOLVER_INPUT_POLICY:
             record = self.manager._records[batch["id"]]
-            del record["solver_input_policy"]
+            if legacy:
+                del record["solver_input_policy"]
+            else:
+                record["solver_input_policy"] = policy
             self.manager._save(record)
         return self.manager.get(batch["id"])
 
@@ -78,12 +84,25 @@ class CompactInputBatchTests(unittest.TestCase):
 
     def test_new_batch_freezes_and_reloads_compact_before_launch(self):
         batch = self.create()
-        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, batch["solver_input_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, batch["solver_input_policy"])
         manager = self.reload()
         manager.tick()
-        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, self.app.calls[0][1]["solver_input_policy"])
-        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, manager.get(batch["id"])["solver_input_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, self.app.calls[0][1]["solver_input_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, manager.get(batch["id"])["solver_input_policy"])
         self.assertEqual("solving", manager.get(batch["id"])["items"][0]["status"])
+
+    def test_saved_v1_queued_batch_survives_reload_without_default_upgrade(self):
+        batch = self.create(policy=COMPACT_SOLVER_INPUT_POLICY)
+        manager = self.reload()
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, manager.get(batch["id"])["solver_input_policy"])
+        manager.tick()
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, self.app.calls[0][1]["solver_input_policy"])
+        run = self.finish_markdown("1", COMPACT_SOLVER_INPUT_POLICY, {"A": "ok"})
+        manager.tick()
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, run["solver_input_policy"])
+        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY,
+                         manager.get(batch["id"])["items"][0]["solver"]["solver_input_policy"])
+        self.assertEqual(["solver", "grader"], [kind for kind, _ in self.app.calls])
 
     def test_old_queued_batch_is_not_upgraded_by_new_manual_run_default(self):
         batch = self.create(legacy=True)
@@ -99,9 +118,9 @@ class CompactInputBatchTests(unittest.TestCase):
         self.assertNotIn("solver_input_policy", manager.get(batch["id"])["items"][0]["solver"])
         self.assertEqual(["solver", "grader"], [kind for kind, _ in self.app.calls])
 
-    def test_retries_inherit_compact_or_legacy_without_repeating_successful_group(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
+    def test_retries_inherit_each_frozen_policy_without_repeating_successful_group(self):
+        for policy in (None, COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY):
+            with self.subTest(policy=policy):
                 # Each case gets a separate matrix and job inventory.
                 with tempfile.TemporaryDirectory() as directory:
                     app = App(Path(directory).resolve())
@@ -109,8 +128,7 @@ class CompactInputBatchTests(unittest.TestCase):
                         manager = BatchManager(app, autostart=False)
                         try:
                             with patch.object(self, "manager", manager):
-                                batch = self.create(legacy=legacy)
-                                policy = None if legacy else COMPACT_SOLVER_INPUT_POLICY
+                                batch = self.create(legacy=policy is None, policy=policy)
                                 manager.tick()
                                 parent = self.finish_markdown("1", policy, {"A": "failed", "B": "ok"})
                                 saved_parent = deepcopy(parent)
@@ -135,15 +153,20 @@ class CompactInputBatchTests(unittest.TestCase):
         batch = self.create()
         record = self.manager._records[batch["id"]]
         self.manager.tick()
-        run = self.finish_markdown("1", COMPACT_SOLVER_INPUT_POLICY, {"A": "ok"})
+        run = self.finish_markdown("1", DEFAULT_SOLVER_INPUT_POLICY, {"A": "ok"})
         _check_solver_pipeline(record, run)
+        self.assertNotEqual(COMPACT_SOLVER_INPUT_POLICY, record["solver_input_policy"])
+        changed = deepcopy(run)
+        changed["solver_input_policy"] = COMPACT_SOLVER_INPUT_POLICY
+        with self.assertRaisesRegex(HarnessError, "input policy"):
+            _check_solver_pipeline(record, changed)
         changed = deepcopy(run)
         del changed["solver_input_policy"]
         with self.assertRaisesRegex(HarnessError, "input policy"):
             _check_solver_pipeline(record, changed)
         self.manager.tick()
         saved = deepcopy(record)
-        self.assertEqual(COMPACT_SOLVER_INPUT_POLICY, saved["items"][0]["solver"]["solver_input_policy"])
+        self.assertEqual(DEFAULT_SOLVER_INPUT_POLICY, saved["items"][0]["solver"]["solver_input_policy"])
         del saved["items"][0]["solver"]["solver_input_policy"]
         with self.assertRaisesRegex(HarnessError, "input policy"):
             self.manager._validate(saved, batch["id"])
@@ -166,7 +189,7 @@ class CompactInputBatchTests(unittest.TestCase):
 
     def test_invalid_saved_policy_is_rejected_before_scheduling(self):
         batch = self.create()
-        for policy in ("compact-v2", "", True, 1, [], {}):
+        for policy in ("compact-v3", "", True, 1, [], {}):
             with self.subTest(policy=policy):
                 record = deepcopy(self.manager._records[batch["id"]])
                 record["solver_input_policy"] = policy

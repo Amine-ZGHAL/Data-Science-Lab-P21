@@ -8,10 +8,13 @@ from .storage import HarnessError
 
 
 COMPACT_SOLVER_INPUT_POLICY = "compact-v1"
+CONCISE_SOLVER_INPUT_POLICY = "compact-v2"
+DEFAULT_SOLVER_INPUT_POLICY = CONCISE_SOLVER_INPUT_POLICY
+SOLVER_INPUT_POLICIES = frozenset({COMPACT_SOLVER_INPUT_POLICY, CONCISE_SOLVER_INPUT_POLICY})
 
 
 def validate_solver_input_policy(value):
-    if value is not None and (not isinstance(value, str) or value != COMPACT_SOLVER_INPUT_POLICY):
+    if value is not None and (not isinstance(value, str) or value not in SOLVER_INPUT_POLICIES):
         raise HarnessError("Unsupported saved solver input policy.")
     return value
 
@@ -42,3 +45,24 @@ COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM = """Solve only this numbered group and a
 Use calculations between parts as needed. Identify every part by its label and
 answer in natural mathematical writing.
 """ + _TASK_DATA
+
+
+# New output instructions are versioned separately: saved v1 candidates and
+# retries must retain their exact original system messages.
+CONCISE_SOLUTION_INSTRUCTIONS = """Give the shortest complete worked solution for every requested part. Use one
+direct method unless multiple methods are requested. Include the essential
+derivation or proof, necessary assumptions, units and final result. For multiple choice, state the selected
+labels and a short justification. Do not restate the question, narrate your
+plan, repeat checks or calculations, list unused alternative methods, or add
+recaps. Include all reasoning needed to justify the answer; brevity must not
+omit requested explanations or necessary proof steps. Stop when all requested
+parts are answered.
+"""
+
+_CONCISE_TASK_DATA = _TASK_DATA.replace(
+    "Give concise worked solutions and final answers; state multiple-choice labels.\n",
+    CONCISE_SOLUTION_INSTRUCTIONS,
+)
+CONCISE_SUBQUESTION_SOLVER_SYSTEM = COMPACT_SUBQUESTION_SOLVER_SYSTEM.replace(_TASK_DATA, _CONCISE_TASK_DATA)
+CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM = COMPACT_NUMBERED_GROUP_SOLVER_SYSTEM.replace(_TASK_DATA, _CONCISE_TASK_DATA)
+CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM = COMPACT_NUMBERED_GROUP_FREEFORM_SYSTEM.replace(_TASK_DATA, _CONCISE_TASK_DATA)

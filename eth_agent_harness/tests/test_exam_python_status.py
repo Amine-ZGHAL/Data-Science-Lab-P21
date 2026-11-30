@@ -63,7 +63,7 @@ class PythonRunStatusProjectionTests(unittest.TestCase):
         record = fixture()
         original = deepcopy(record)
         result = python_run_status(record)
-        self.assertEqual(set(result), {"run_id", "python_policy", "status", "groups",
+        self.assertEqual(set(result), {"run_id", "python_policy", "status", "groups", "preparation",
                                        "counts", "error_code_counts", "groups_without_metrics", "stage_counts",
                                        "request_failure_counts", "finish_reason_counts", "http_status_counts",
                                        "transport_error_counts", "transport_phase_counts",
