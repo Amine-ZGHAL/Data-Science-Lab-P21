@@ -403,6 +403,40 @@ original question file and separate references. Numeric grading is rejected
 because this pipeline does not infer structured numeric values from prose.
 The grader has no Python tool, and grading feedback never returns to the solver.
 
+## Course context (RAG)
+
+Create a course chunks JSONL file using the [course chunker](../pdf_text_extractor/README.md#split-the-markdown-into-searchable-passages)
+and keep it under `eth_agent_harness/results/course_chunks/`. Use course
+materials approved for the evaluation and exclude held-out exam questions,
+official answers, rubrics, and grading feedback.
+
+In the browser, select an extracted Markdown exam. Under **Test a model**,
+choose a file in **Course context (RAG)** and run the solver. Refresh the exam
+list after adding a new JSONL file. The picker works with Standard, Qwen or
+DeepSeek with Python, and either answer strategy.
+
+From the repository root, the same Markdown pipeline is available without
+starting the browser UI:
+
+```bash
+uv run --locked --no-env-file python -m eth_harness exam-run \
+  --exam example.llm.md --course-chunks course_summary.chunks.jsonl
+```
+
+Pass filenames with their extensions. Add `--model MODEL_ID` for a specific
+Standard solver, `--solver qwen_python` or `--solver deepseek_python` for
+Python, or `--three-solvers` to use three candidates and a selection judge.
+This command runs live Swiss AI solving and saves a run for grading in the UI.
+
+The solver reuses compatible cached Markdown splits and subquestion plans.
+After preparation, local SQLite FTS5 ranks course passages with weighted BM25
+for each question group, using its text, shared context, and mapped diagram
+descriptions. Up to three distinct excerpts accompany the question. A question
+with no match uses its usual solver input. Retrieval makes no additional API
+requests. Only the selected excerpts are sent with the solver question. The run
+saves those excerpts so targeted retries can reuse them even if the JSONL file
+changes. Formatting and grading follow the usual workflow.
+
 ## Browser interface
 
 From this folder, start the local UI and open <http://127.0.0.1:8765> in your browser:

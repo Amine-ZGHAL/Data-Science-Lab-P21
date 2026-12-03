@@ -18,6 +18,8 @@ from queue import Queue, Empty
 from threading import Event
 
 from .grading_contracts import bounded_text
+from .course_retrieval import (COURSE_INSTRUCTIONS, retrieve_course_passages,
+                               validate_saved_course_retrieval)
 from .image_assets import multimodal_content, validate_image_snapshots
 from .markdown_runs import MAX_SOLVER_CONCURRENCY, _label, _linked_images, _scoped_input_split, _validated_images
 from .question_solver import (PREPARATION_FIELDS, REQUEST_FIELDS, _object, _request,
@@ -451,6 +453,10 @@ def _solver_prompt(record, question, context):
             system = (CONCISE_SUBQUESTION_SOLVER_SYSTEM if "answer_labels" not in question else
                       CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM if record.get("answer_formatting_policy") else
                       CONCISE_NUMBERED_GROUP_SOLVER_SYSTEM)
+    passages = record.get("course_passages", {}).get(question["id"])
+    if passages:
+        data["course_passages"] = passages
+        system += COURSE_INSTRUCTIONS
     images = _target_images(record, question)
     content = multimodal_content(json.dumps(data, ensure_ascii=False, allow_nan=False,
                                            **({"separators": (",", ":")} if compact else {})), images)
@@ -466,6 +472,7 @@ def _solve_request(client, record, question, context, *, observer_id=None):
                               model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
         request = solve_python_request(client, observer_id or question["id"], content, record["python_settings"],
                                        budget=record.get("budget"), python_policy=record["python_policy"],
+                                       **({"course_context": True} if record.get("course_passages", {}).get(question["id"]) else {}),
                                        **({"solver_input_policy": record["solver_input_policy"]}
                                           if record.get("solver_input_policy") is not None else {}))
         if question["id"] in record.get("question_model_overrides", {}):
@@ -668,7 +675,7 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
                      saved_preparation_factory=None, image_inventory=None, progress=None,
                      concurrency=MAX_SOLVER_CONCURRENCY, numbered_groups=False,
                      formatter_client=None, formatter_factory=None, judge_client=None, judge_factory=None,
-                     frozen_coarse=None):
+                     frozen_coarse=None, course_rows=None):
     """Reuse source plans, then solve each target with only related prior work."""
     from .markdown_split_store import MarkdownSplitStore
     from .markdown_splitter import split_markdown
@@ -795,6 +802,17 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         refresh_inventory(record)
         store._write(record)
         return record["id"]
+    if "course_retrieval" in record:
+        if progress:
+            progress("Retrieving course passages for prepared questions")
+        queries = {}
+        for question in _questions(record):
+            clean, diagrams = _diagram_inputs(record, question)
+            queries[question["id"]] = "\n".join([
+                clean(question["markdown"]), clean(question["context"]),
+                clean(split["context"]), *(item["text"] for item in diagrams),
+            ])
+        record["course_passages"] = retrieve_course_passages(course_rows, queries)
     elapsed = time.monotonic() - started
     _execute(store, record, solver_client, {question["id"] for question in _questions(record)},
              progress=progress, elapsed_before=elapsed, formatter_client=formatter_client, judge_client=judge_client)
@@ -1009,6 +1027,7 @@ def validate_subquestion_run(record):
         if requested not in NUMBERED_POLICIES or (plan is not None and plan["policy"] != requested):
             raise HarnessError("The saved plan differs from its requested preparation policy.")
     if plan is None:
+        validate_saved_course_retrieval(record, set())
         if (results or selection_checkpoints or record["answers"] or record.get("markdown_question_images") != {}
                 or record.get("question_images") not in (None, {}) or (preflight is not None and not source_review)
                 or any(key in record for key in ("solver_questions", "markdown_answer_questions", "markdown_question_statuses"))):
@@ -1034,6 +1053,7 @@ def validate_subquestion_run(record):
                 if "](" + image["path"] + ")" not in projected["context"] + "\n" + group["markdown"]:
                     raise HarnessError("A diagram is not linked to its saved parent problem.")
         indexed = {question["id"]: (index, question) for index, question in enumerate(questions)}
+        validate_saved_course_retrieval(record, set(indexed))
         by_id = {item.get("question_id"): item for item in results if isinstance(item, dict)}
         if selection_mode:
             from .answer_selection import validate_checkpoint, checkpoint_requests

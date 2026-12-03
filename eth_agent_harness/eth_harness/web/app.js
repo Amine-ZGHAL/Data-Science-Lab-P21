@@ -18,7 +18,7 @@
     selectedRuns: new Set(), deletingRuns: false, pendingDeleteRuns: [], canDeleteRuns: false,
     canAcceptGraderScore: false, pendingAcceptedScore: null,
     canPythonSolver: false, canDeepSeekPython: false, canAnswerSelection: false, standardSolverModel: null, standardGraderModel: null,
-    standardReasoningEffort: null, standardReasoningHint: null,
+    standardReasoningEffort: null, standardReasoningHint: null, courseSelections: new Map(),
     pdf: {documents: [], document: null, solution: null, batches: [], sequence: 0, loading: false, libraryLoaded: false, previewLoading: false, previewVersion: 0, images: [], previewPages: [], dirty: false},
   };
   function element(tag, className, text) {
@@ -139,6 +139,7 @@
   }
   function examRunPayload() {
     const payload = {exam_id: state.exam.id, model: $("solver-model").value.trim(), reasoning_effort: $("reasoning-effort").value || null, ...selectionOptions()};
+    if (!$("course-chunks").disabled && $("course-chunks").value) payload.course_chunks = $("course-chunks").value;
     if (!pythonSelected()) return payload;
     if (!pythonSupported()) throw new Error("Python solving requires a Markdown exam and the updated local server.");
     const modelValue = $("python-model-limit").value, pythonValue = $("python-call-limit").value;
@@ -275,6 +276,8 @@
   }
   function syncControls() {
     syncSolverModeControls();
+    $("course-chunks").disabled = $("course-context-controls").hidden || !state.exam?.course_chunk_files?.length
+      || state.loading || state.submitting || state.saving;
     $("run-button").disabled = state.loading || startingBlocked() || state.saving || state.demoOnly || !state.exam || state.exam.available === false || (pythonSelected() && !pythonSupported());
     $("run-button").textContent = atCapacity() ? "4 runs active" : pythonSelected() ? `Run ${pythonLabel()} ↗` : "Run baseline ↗";
     $("load-models").disabled = state.demoOnly || state.loadingModels || pythonSelected();
@@ -314,6 +317,19 @@
     if (state.pdfMode) { $("topbar-label").textContent = "PDF pages"; syncControls(); return; }
     if (!exam) return;
     const pdf = exam.source_mode === "pdf_pages";
+    const courseFiles = exam.course_chunk_files;
+    $("course-context-controls").hidden = !Array.isArray(courseFiles);
+    $("course-chunks").replaceChildren(element("option", "", "None"));
+    $("course-chunks").firstChild.value = "";
+    for (const name of courseFiles || []) {
+      const option = element("option", "", name);
+      option.value = name;
+      $("course-chunks").append(option);
+    }
+    $("course-chunks").value = courseFiles?.includes(state.courseSelections.get(exam.id)) ? state.courseSelections.get(exam.id) : "";
+    $("course-context-note").textContent = courseFiles?.length
+      ? "Adds up to three course passages to each prepared question."
+      : "Add a course chunks JSONL file to results/course_chunks, then refresh.";
     $("exam-preview").hidden = pdf; $("run-form").closest(".run-panel").hidden = pdf; $("pdf-edit-groups").hidden = !pdf;
     $("topbar-label").textContent = exam.title || exam.filename;
     $("exam-title").textContent = exam.title || exam.filename;
@@ -345,7 +361,7 @@
       select.addEventListener("change", () => { if (select.checked) state.selectedRuns.add(run.id); else state.selectedRuns.delete(run.id); syncRunDeleteControls(); });
       const row = element("button", `run-history-item${state.run?.id === run.id ? " active" : ""}`);
       row.type = "button"; row.setAttribute("aria-pressed", String(state.run?.id === run.id));
-      const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", [datetime(run.created_at), executionLabel(run), reasoningLabel(run), selectionLabel(run)].filter(Boolean).join(" · ")));
+      const model = element("span", "history-model"); model.append(element("strong", "", run.model || "Baseline model"), element("small", "", [datetime(run.created_at), executionLabel(run), reasoningLabel(run), selectionLabel(run), run.course_retrieval ? "Course RAG" : null].filter(Boolean).join(" · ")));
       const score = element("span", "history-grade");
       const summary = summaryOf(run); const finalized = isFinal(run);
       const scoreLabel = finalized ? acceptedGraderSource(run) ? "Finalized grader score" : "Finalized" : "Manual grading";
@@ -1726,6 +1742,25 @@
     if (refs.length) section.append(element("p", "field-hint", "Each referenced description is included once in each candidate’s input, the selection judge’s input when used, and the grader’s context. Python and answer formatting keep their existing roles."));
     return section;
   }
+  function attachedCoursePassages(passages) {
+    if (!Array.isArray(passages) || !passages.length) return null;
+    const section = element("section", "attached-diagram-context");
+    section.append(element("h4", "", "Attached course passages"));
+    for (const passage of passages) {
+      const details = element("details", "assessment-reference");
+      const pages = Number.isInteger(passage.page_start)
+        ? Number.isInteger(passage.page_end) && passage.page_end !== passage.page_start
+          ? `Pages ${passage.page_start}–${passage.page_end}`
+          : `Page ${passage.page_start}`
+        : null;
+      const location = [passage.source, pages, passage.heading].filter(Boolean).join(" · ");
+      details.append(element("summary", "", passage.topic || passage.id));
+      if (location) details.append(element("p", "field-hint", location));
+      details.append(element("pre", "markdown-source", passage.content));
+      section.append(details);
+    }
+    return section;
+  }
   function renderMarkdownSubquestionResults(run, reset) {
     const panel = $("question-results-panel"); panel.hidden = false; if (reset) panel.open = false;
     const grouped = numberedGroups(run);
@@ -1777,6 +1812,7 @@
         givens.append(element("summary", "", "Selected problem givens"), element("pre", "markdown-source", question.context)); body.append(givens);
       }
       const descriptions = attachedDiagramContext(plan, question); if (descriptions) body.append(descriptions);
+      const course = attachedCoursePassages(run.course_passages?.[question.id]); if (course) body.append(course);
       const sentImages = grouped ? (run.question_images?.[`${question.id}_part_1`] || []) : (run.question_images?.[question.id] || run.markdown_question_images?.[question.parent_id]);
       const diagrams = imageGallery(sentImages, "Diagrams sent with this subquestion"); if (diagrams) body.append(diagrams);
       if (item.dependency_context?.length) {
@@ -1874,7 +1910,7 @@
       datetime(run.created_at), executionLabel(run), `${quantity(run.latency_seconds)} s`,
       run.parent_id ? "Partial retry · original run preserved" : null,
       tokens !== undefined ? `${quantity(tokens, 0)} output tokens` : null,
-      reasoningLabel(run), selectionLabel(run), run.finish_reason ? `Finish: ${run.finish_reason}` : null,
+      reasoningLabel(run), selectionLabel(run), run.course_retrieval ? `Course RAG · ${run.course_retrieval.filename}` : null, run.finish_reason ? `Finish: ${run.finish_reason}` : null,
       typeof diagnostics.reasoning_tokens === "number" ? `${quantity(diagnostics.reasoning_tokens, 0)} reasoning tokens` : diagnostics.reasoning_present ? "Reasoning reported" : null,
       diagnostics.final_answer_present === false ? "No final answer returned" : null,
     ].filter(Boolean).join(" · ");
@@ -2075,6 +2111,10 @@
   $("pdf-save-plan").addEventListener("click", () => savePDFPlan());
   $("pdf-run-button").addEventListener("click", () => savePDFPlan(true));
   $("answer-strategy").addEventListener("change", () => { errorAt("run-error"); syncControls(); });
+  $("course-chunks").addEventListener("change", () => {
+    if (state.exam) state.courseSelections.set(state.exam.id, $("course-chunks").value);
+    errorAt("run-error");
+  });
   $("solver-pipeline").addEventListener("change", () => {
     if (pythonSelected()) {
       if (state.standardSolverModel === null) state.standardSolverModel = $("solver-model").value;

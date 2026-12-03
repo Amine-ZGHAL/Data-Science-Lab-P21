@@ -9,7 +9,7 @@ from .preparation_diagnostics import preparation_status
 FROZEN_FIELDS = ("exam_id", "exam_title", "exam_filename", "exam_sha256", "exam_markdown",
                  "model", "budget", "reasoning_effort", "solver_pipeline", "python_settings",
                  "python_policy", "solver_input_policy", "answer_selection",
-                 "answer_formatting_policy", "formatter_model", "requested_subquestion_policy")
+                 "answer_formatting_policy", "formatter_model", "requested_subquestion_policy", "course_retrieval")
 
 
 def validate_preparation_ancestry(parent, child):
@@ -78,6 +78,12 @@ def retry_preparation(store, run_id, client, *, preparation_factory=None,
     if (getattr(client, "model", None) != parent["model"]
             or getattr(client, "reasoning_effort", None) != parent.get("reasoning_effort")):
         raise HarnessError("Preparation recovery requires the original solver model and reasoning setting.")
+    course_rows = None
+    if parent.get("course_retrieval"):
+        from .course_retrieval import load_course_chunks
+        config, course_rows = load_course_chunks(store.root, parent["course_retrieval"]["filename"])
+        if config != parent["course_retrieval"]:
+            raise HarnessError("Restore the original course chunks file before retrying preparation.")
     images = parent.get("preparation_image_inventory")
     if images is None:
         source = store._sources().get(parent["exam_id"])
@@ -107,4 +113,4 @@ def retry_preparation(store, run_id, client, *, preparation_factory=None,
     return run_subquestions(store, child, client, preparation_factory=preparation_factory,
                            formatter_factory=formatter_factory, judge_factory=judge_factory,
                            image_inventory=images, progress=progress, numbered_groups=True,
-                           frozen_coarse=coarse)
+                           frozen_coarse=coarse, course_rows=course_rows)

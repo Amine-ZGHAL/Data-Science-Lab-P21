@@ -101,6 +101,56 @@ context. Descriptions replace the matching image links in a new
 paths are relative to `pdf_text_extractor/`. No source-text, description-length,
 request-size or output-size cap is imposed, and the original export is preserved.
 
+## Extract a course summary for RAG
+
+`course_summary_extractor.py` transcribes a selected course PDF into Markdown.
+It preserves headings, equations, and source page markers, and adds text
+descriptions where figures appear. The Markdown is ready for review before
+splitting it into searchable passages.
+
+Set `SWISSAI_COURSE_EXTRACTOR_MODEL` to a vision-capable Swiss AI model ID in
+`eth_agent_harness/.env`, alongside the existing `SWISSAI_API_KEY`. The course
+extractor requires its own model setting. The command sends full page images
+to Swiss AI, so use it with course materials approved for that use.
+
+Put `course_summary.pdf` in `pdf_text_extractor/course_materials/`. From the
+repository root, pass the filename without the `.pdf` extension:
+
+```bash
+uv run --locked --no-env-file python pdf_text_extractor/course_summary_extractor.py \
+  course_summary
+```
+
+Put quotes around the name if it contains spaces.
+
+The default output is `pdf_text_extractor/course_materials/course_summary.llm.md`.
+This folder is Git-ignored and outside the exam catalog. Use
+`--output /path/to/notes.llm.md` to choose a different destination. To continue
+an interrupted extraction, rerun the command with `--resume`, the same PDF,
+and the same output path.
+
+### Split the Markdown into searchable passages
+
+Set `SWISSAI_COURSE_CHUNKER_MODEL` in `eth_agent_harness/.env` to the Swiss AI
+model that should plan the chunks. From the repository root, pass the same
+filename stem:
+
+```bash
+uv run --locked --no-env-file python -m eth_harness.course_chunker course_summary
+```
+
+The chunker sends each top-level `#` section and its subheadings together in
+one Swiss AI request. It processes four sections at a time through the
+shared API rate limiter and writes the chunks in source order. It skips
+explicit contents sections and asks the model
+for the boundaries, topics, and keywords of substantive passages.
+The model can skip front matter, pagination, and other irrelevant lines.
+The chunker copies the original passage text, source line ranges, and page ranges into
+`eth_agent_harness/results/course_chunks/course_summary.chunks.jsonl`, one passage
+per line. It refuses to overwrite an existing export.
+
+To use that JSONL while solving, see [Course context (RAG)](../eth_agent_harness/README.md#course-context-rag).
+
 ## How extraction works
 
 1. Validate the explicitly selected PDF and destination, then count source pages

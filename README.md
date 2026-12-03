@@ -30,6 +30,11 @@ structuring does not use the solver's model setting.
 See the [structuring guide](pdf_text_extractor/README.md#optional-structured-exam-bundle).
 The UI discovers Markdown files and `output/<bundle>/questions.json` automatically.
 
+To prepare course notes for retrieval, see [Extract a course summary for RAG](pdf_text_extractor/README.md#extract-a-course-summary-for-rag).
+For a Markdown exam, select a JSONL file under **Course context (RAG)** to
+add locally ranked course passages to each prepared question. The same option
+is available in the [local CLI](eth_agent_harness/README.md#course-context-rag).
+
 Start the UI:
 
 ```bash

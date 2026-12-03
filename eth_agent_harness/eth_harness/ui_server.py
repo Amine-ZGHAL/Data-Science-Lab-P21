@@ -315,7 +315,11 @@ class UIApp:
                 "warnings": list(self.exam_store.history_warnings)}
 
     def exam_detail(self, identifier):
-        return self.exam_store.exam(identifier)
+        exam = self.exam_store.exam(identifier)
+        if not self.demo_only and exam.get("available") and exam.get("structured_questions") is None and exam.get("source_mode") != "pdf_pages":
+            from .course_retrieval import list_course_files
+            exam["course_chunk_files"] = list_course_files(self.root)
+        return exam
 
     def pdf_state(self):
         library = self.pdf_library
@@ -638,7 +642,8 @@ class UIApp:
         frozen = ("exam_id", "exam_sha256", "exam_filename", "exam_markdown", "model", "reasoning_effort",
                   "source_mode", "execution_mode", "markdown_split", "subquestion_plan", "markdown_question_images",
                   "solver_questions", "question_images", "answer_formatting_policy", "formatter_model", "requested_subquestion_policy",
-                  "solver_pipeline", "python_settings", "python_policy", "answer_selection", "solver_input_policy")
+                  "solver_pipeline", "python_settings", "python_policy", "answer_selection", "solver_input_policy",
+                  "course_retrieval", "course_passages")
         current, seen = run, set()
         while current["id"] != source["id"]:
             if (current["id"] in seen or len(seen) >= 10000 or not current.get("parent_id")
@@ -823,7 +828,7 @@ class UIApp:
         validate_solver_input_policy(solver_input_policy)
         required = {"exam_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
-                or set(payload) - required - {"reasoning_effort", "budget", "solver_pipeline", "python_settings", "answer_selection"}):
+                or set(payload) - required - {"reasoning_effort", "budget", "solver_pipeline", "python_settings", "answer_selection", "course_chunks"}):
             raise HarnessError("An exam run accepts an exam, model, output budget, reasoning effort and optional Python settings.")
         if not valid_id(payload["exam_id"]):
             raise HarnessError("Select an available extracted exam.")
@@ -861,6 +866,13 @@ class UIApp:
         elif "python_settings" in payload or python_policy is not None:
             raise HarnessError("Python call limits require a Python solver pipeline.")
         exam = self.exam_store.exam(payload["exam_id"])
+        course_options = {}
+        if "course_chunks" in payload:
+            from .course_retrieval import valid_course_filename
+            if (not valid_course_filename(payload["course_chunks"]) or exam.get("structured_questions") is not None
+                    or exam.get("source_mode") == "pdf_pages"):
+                raise HarnessError("Select a Markdown exam and a course chunks JSONL file.")
+            course_options["course_chunks"] = payload["course_chunks"]
         if not exam.get("available", True):
             raise HarnessError("This extracted exam is no longer available for a new run.")
         if exam.get("image_error"):
@@ -900,7 +912,8 @@ class UIApp:
                                            markdown_numbered_groups=True,
                                            solver_input_policy=solver_input_policy,
                                            preparation_factory=preparation_factory,
-                                           formatter_factory=formatter_factory, **python_options, **selection_options)
+                                           formatter_factory=formatter_factory, **python_options, **selection_options,
+                                           **course_options)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)
 

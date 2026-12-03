@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 from .answer_formatter import DEFAULT_FORMATTER_MODEL
 from .client import BASE_URL, ClientError, Completion, SwissClient
@@ -79,6 +80,13 @@ def parser():
                     help="Local PDF exam/solution folder (default: project-root exams/)")
     ui.add_argument("--solution-map", type=Path,
                     help="Local JSON mapping extracted exam filenames to exact solution PDF filenames")
+    exam_run = sub.add_parser("exam-run", help="LIVE: solve a Markdown exam using the browser's exam pipeline")
+    exam_run.add_argument("--exam", required=True, help="Extracted Markdown filename, including .md")
+    exam_run.add_argument("--extractor-output", type=Path, help="Override the local Markdown catalog")
+    exam_run.add_argument("--model", default="", help="Standard solver model ID")
+    exam_run.add_argument("--course-chunks", help="Course JSONL filename from results/course_chunks")
+    exam_run.add_argument("--solver", choices=("baseline", "qwen_python", "deepseek_python"), default="baseline")
+    exam_run.add_argument("--three-solvers", action="store_true", help="Use the three-candidate answer strategy")
     demo = sub.add_parser("demo", help="Offline synthetic fixture; no key, network or real model")
     demo.add_argument("--name", default="offline-demo")
     check = sub.add_parser("validate", help="Validate private inputs locally without showing content")
@@ -156,6 +164,30 @@ def dispatch(args, root=ROOT):
         if args.solution_map is not None:
             options["solution_map"] = args.solution_map
         serve(root, port=args.port, demo_only=args.demo_only, exam_output=args.extractor_output, **options)
+    elif args.command == "exam-run":
+        from .exams import _exam_id
+        from .ui_server import UIApp
+
+        if Path(args.exam).name != args.exam or not args.exam.endswith(".md"):
+            raise HarnessError("Pass the extracted Markdown filename including .md.")
+        app = UIApp(root, exam_output=args.extractor_output)
+        payload = {"exam_id": _exam_id(args.exam), "model": args.model, "solver_pipeline": args.solver}
+        if args.course_chunks is not None:
+            payload["course_chunks"] = args.course_chunks
+        if args.three_solvers:
+            from .answer_selection import CANDIDATE_COUNT, POLICY
+            payload["answer_selection"] = {"policy": POLICY, "candidate_count": CANDIDATE_COUNT}
+        job_id = app.start_exam_run(payload)["job_id"]
+        job = app.job(job_id)
+        while job["status"] == "running":
+            time.sleep(0.5)
+            job = app.job(job_id)
+        if job["status"] != "done":
+            raise HarnessError(job.get("error") or "The exam run could not finish.")
+        record = app.exam_store.run(job["run_id"])
+        print(f"Saved run {record['id']} ({record['status']}).")
+        if record["status"] != "ok":
+            raise HarnessError(record.get("error") or "The exam has incomplete solver answers.")
     elif args.command == "models":
         client = make_client(root, "solver", model="model-list-only")
         for name in client.list_models():

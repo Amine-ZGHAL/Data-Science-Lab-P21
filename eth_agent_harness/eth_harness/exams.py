@@ -336,6 +336,9 @@ def _validate_record(record, run_id: str) -> None:
             raise HarnessError("A saved solver input policy requires Markdown subquestion execution.")
     if "requested_subquestion_policy" in record and record.get("execution_mode") != "markdown_subquestions":
         raise HarnessError("A saved preparation policy requires Markdown subquestion execution.")
+    if ({"course_retrieval", "course_passages"} & record.keys()
+            and record.get("execution_mode") != "markdown_subquestions"):
+        raise HarnessError("Course retrieval requires Markdown subquestion execution.")
     if "preparation_image_inventory" in record:
         from .markdown_runs import _validated_images
         _validated_images(record["preparation_image_inventory"])
@@ -452,6 +455,7 @@ def _run_summary(record: dict) -> dict:
             "solver_concurrency": record.get("solver_concurrency", 1),
             **({"solver_input_policy": record["solver_input_policy"]}
                if "solver_input_policy" in record else {}),
+            **({"course_retrieval": record["course_retrieval"]} if "course_retrieval" in record else {}),
             "question_count": (len((record.get("markdown_split") or {}).get("questions", []))
                                if record.get("execution_mode") == "markdown_questions" else
                                len((record.get("structured_questions") or record.get("solver_questions") or {}).get("questions", []))) or None,
@@ -754,6 +758,8 @@ class ExamStore:
                     validate_preparation_history(parent)
                     if parent.get("solver_input_policy") != current.get("solver_input_policy"):
                         raise HarnessError("A retry cannot change its saved solver input policy.")
+                    if any(parent.get(key) != current.get(key) for key in ("course_retrieval", "course_passages")):
+                        raise HarnessError("A retry cannot change its saved course passages.")
                     if record.get("answer_selection") is not None:
                         validate_selection_ancestry(parent, current)
                     current = parent
@@ -969,7 +975,7 @@ class ExamStore:
                  formatter_client=None, formatter_factory=None,
                  solver_pipeline: str = "baseline", python_settings=None, python_policy=None,
                  answer_selection=None, judge_client=None, judge_factory=None,
-                 solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY) -> str:
+                 solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY, course_chunks=None) -> str:
         validate_solver_input_policy(solver_input_policy)
         if (type(per_question) is not bool or type(markdown_groups) is not bool
                 or type(markdown_subquestions) is not bool or type(markdown_numbered_groups) is not bool
@@ -1004,6 +1010,12 @@ class ExamStore:
         elif judge_client is not None or judge_factory is not None:
             raise HarnessError("A judge requires the three-candidate selection policy.")
         exam = self.exam(exam_id)
+        course_rows = None
+        if course_chunks is not None:
+            if not markdown_numbered_groups or exam.get("structured_questions") is not None:
+                raise HarnessError("Select an extracted Markdown exam for course retrieval.")
+            from .course_retrieval import load_course_chunks
+            course_config, course_rows = load_course_chunks(self.root, course_chunks)
         if answer_selection is not None and exam.get("structured_questions") is not None:
             raise HarnessError("Select an extracted Markdown exam for three-candidate selection.")
         if not exam["available"]:
@@ -1027,6 +1039,8 @@ class ExamStore:
                               "summary": _summary([], False)}, "grade_history": []}
         if answer_selection is not None:
             record.update(answer_selection=deepcopy(answer_selection), answer_selection_results={})
+        if course_rows is not None:
+            record["course_retrieval"] = course_config
         if is_python_pipeline(solver_pipeline):
             from .python_exam import COUNTERS
             record.update(solver_pipeline=solver_pipeline, python_settings=python_settings,
@@ -1048,6 +1062,7 @@ class ExamStore:
                                         judge_client=judge_client, judge_factory=judge_factory,
                                         image_inventory=exam["image_inventory"], progress=progress,
                                         preparation_factory=preparation_factory,
+                                        course_rows=course_rows,
                                         saved_preparation_factory=lambda: self.saved_markdown_preparation(record["exam_sha256"]))
             from .markdown_runs import run_markdown
             return run_markdown(self, record, client, preparation_client,
