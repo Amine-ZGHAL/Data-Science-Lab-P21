@@ -399,9 +399,10 @@ def python_run_status(record):
         current_metadata["solver_group_structure"] = [
             {key: value for key, value in row.items() if key != "question_id"}
             for row in solver_group_structure(record)]
-    from .preparation_diagnostics import preparation_status
+    from .preparation_diagnostics import diagram_preparation_summary, preparation_status
     return {"run_id": record["id"], "python_policy": record["python_policy"],
             "preparation": preparation_status(record),
+            **diagram_preparation_summary(record),
             "status": record["status"], "groups": groups, "stage_counts": stages,
             **selection_metadata, **current_metadata,
             "counts": counts, "error_code_counts": dict(sorted(errors.items())),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .storage import HarnessError
+from .markdown_subquestions import SOURCE_POLICIES
 
 
 class PreparationFailure(HarnessError):
@@ -10,6 +11,33 @@ class PreparationFailure(HarnessError):
         super().__init__(message)
         self.diagnostic = {"stage": "solution_map", "code": code,
                            "http_status": http_status, "retryable": retryable}
+
+
+def diagram_preparation_summary(record):
+    """Return only fixed categories and aggregate counts for source-separated plans."""
+    plan = record.get("subquestion_plan")
+    review = record.get("markdown_source_review")
+    if not isinstance(review, dict) and (not isinstance(plan, dict) or plan.get("policy") not in SOURCE_POLICIES):
+        return {}
+    from .diagram_source_separation import REASON_CODES
+
+    plan = plan or {}
+    selection = review["source_selection"] if isinstance(review, dict) else plan.get("source_selection", {})
+    coverage = plan.get("diagram_coverage", {})
+    reasons = {reason: count for reason, count in coverage.get("reason_counts", selection.get("reason_counts", {})).items()
+               if reason in REASON_CODES and type(count) is int and count > 0}
+    if isinstance(review, dict) and review.get("code") == "empty_selected_target":
+        reasons["question_removed_by_source_separation"] = reasons.get("question_removed_by_source_separation", 0) + len(review.get("target_ranges", []))
+    return {"diagram_preparation": {
+        "source_status": "blocked" if isinstance(review, dict) or selection.get("status") == "blocked" else "complete",
+        "mapping_status": "not_prepared" if not plan else "blocked" if coverage.get("status") == "blocked" else "complete",
+        "excluded_region_count": len(selection.get("excluded_ranges", [])),
+        "review_region_count": len(selection.get("review_ranges", [])),
+        "description_count": len(plan.get("diagram_descriptions", [])),
+        "unmapped_count": len(coverage.get("unmapped_refs", [])),
+        "ambiguous_count": len(coverage.get("ambiguous_refs", [])),
+        "reason_counts": reasons,
+    }}
 
 
 def preparation_status(record):
@@ -23,6 +51,14 @@ def preparation_status(record):
     if record.get("execution_mode") != "markdown_subquestions":
         return result
     if record.get("markdown_preflight_error"):
+        if isinstance(record.get("markdown_source_review"), dict):
+            return {**result, "stage": "source_selection", "code": "source_boundaries_need_review"}
+        if isinstance(plan, dict) and plan.get("policy") in SOURCE_POLICIES:
+            if plan.get("source_selection", {}).get("status") == "blocked":
+                return {**result, "stage": "source_selection", "code": "source_boundaries_need_review"}
+            if plan.get("diagram_coverage", {}).get("status") == "blocked":
+                return {**result, "stage": "diagrams", "code": "diagram_mapping_incomplete"}
+            return {**result, "stage": "diagrams", "code": "diagram_assets_unavailable"}
         return {**result, "stage": "diagrams", "code": "invalid_diagrams"}
     if has_plan:
         return {**result, "code": "prepared"}

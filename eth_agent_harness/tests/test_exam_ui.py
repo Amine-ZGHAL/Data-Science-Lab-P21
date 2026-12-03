@@ -10,7 +10,8 @@ from eth_harness.storage import HarnessError
 from eth_harness.python_solver import PYTHON_SOLVER_POLICY
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, DIAGRAM_POLICY
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, INHERITED_DIAGRAM_POLICY
+from eth_harness.inherited_planning import INHERITED_SYSTEM
 from eth_harness.markdown_subquestion_runs import MARKDOWN_SUBQUESTION_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM
 from eth_harness.solver_inputs import (CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM,
                                       COMPACT_SUBQUESTION_SOLVER_SYSTEM, CONCISE_SUBQUESTION_SOLVER_SYSTEM)
@@ -134,7 +135,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 self.assertEqual("".join(line["text"] for line in lines), DEMO_EXAM)
                 self.assertEqual(messages[0]["content"], MARKDOWN_SPLIT_SYSTEM)
             elif index == 1:
-                self.assertEqual(messages[0]["content"], MARKDOWN_DIAGRAM_GROUP_SYSTEM)
+                self.assertEqual(messages[0]["content"], INHERITED_SYSTEM)
             else:
                 question = json.loads(messages[1]["content"])
                 self.assertIn(question["question_id"], ("md_1_q_1", "md_2_q_1"))
@@ -147,7 +148,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                     self.assertEqual(question["answer_labels"], ["a", "b"])
                 self.assertNotIn(DEMO_EXAM, messages[1]["content"])
             self.assertNotIn("SYNTHETIC-PRIVATE-MANUAL-FEEDBACK", json.dumps(messages))
-            self.assertEqual(budget, None if messages[0]["content"] == MARKDOWN_DIAGRAM_GROUP_SYSTEM else 16384)
+            self.assertEqual(budget, None if messages[0]["content"] == INHERITED_SYSTEM else 16384)
         self.assertEqual(len(self.app.exam_detail(self.exam_id)["runs"]), 2)
         self.assertEqual(record["execution_mode"], "markdown_subquestions")
         self.assertEqual([(item["problem"], item["subproblem"]) for item in record["answers"]],
@@ -189,7 +190,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 with patch("eth_harness.__main__.make_client", return_value=client):
                     job = self.finish(self.app, self.app.start_exam_run(self.exam_payload(budget=budget)))
                 self.assertEqual(len(client.calls), 4 if index == 0 else 2)
-                self.assertTrue(all(request_budget == (None if messages[0]["content"] == MARKDOWN_DIAGRAM_GROUP_SYSTEM else budget)
+                self.assertTrue(all(request_budget == (None if messages[0]["content"] == INHERITED_SYSTEM else budget)
                                     for messages, request_budget in client.calls))
                 reopened = UIApp(self.root, exam_output=self.output)
                 self.assertEqual(reopened.exam_run_detail(job["run_id"])["budget"], budget)
@@ -293,10 +294,10 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(record["markdown_split"], legacy["markdown_split"])
         self.assertEqual(record["split_reused_from"], legacy_id)
         self.assertEqual(record["question_preparation"]["source"], "cached")
-        self.assertEqual(record["subquestion_plan"]["policy"], DIAGRAM_POLICY)
+        self.assertEqual(record["subquestion_plan"]["policy"], INHERITED_DIAGRAM_POLICY)
         self.assertNotEqual(record["subquestion_plan"]["policy"], legacy["subquestion_plan"]["policy"])
         self.assertEqual(len(structurer.calls), 1)
-        self.assertEqual(structurer.calls[0][0][0]["content"], MARKDOWN_DIAGRAM_GROUP_SYSTEM)
+        self.assertEqual(structurer.calls[0][0][0]["content"], INHERITED_SYSTEM)
         self.assertEqual(len(solver.calls), 2)
         self.assertEqual(len(record["answers"]), 3)
         self.assertTrue(all(messages[0]["content"] == CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM and budget is None

@@ -112,3 +112,37 @@ test("legacy plans keep existing grouping and no inferred description context", 
   assert.equal(b.diagramContextOverview(legacy), null);
   assert.equal(b.attachedDiagramContext(legacy, question), null);
 });
+
+test("v3 solution exclusions are informational while uncertain boundaries stop solving", () => {
+  const b = browser(), prepared = {...plan(), policy: "markdown-numbered-groups-diagrams-v3",
+    source_selection: {status: "complete", excluded_ranges: [{start_line: 20, end_line: 25}], review_ranges: []}};
+  assert.equal(b.numberedGroups({subquestion_plan: prepared}), true);
+  let panel = b.diagramContextOverview(prepared);
+  assert.match(content(panel), /1 identified solution region was excluded, including its text and linked images/);
+  assert.doesNotMatch(content(panel), /Solving has not started/);
+  assert.equal(descendants(b.attachedDiagramContext(prepared, question)).filter((node) => node.tagName === "pre").length, 1);
+  prepared.source_selection.status = "blocked";
+  prepared.source_selection.review_ranges = [{start_line: 30, end_line: 35}];
+  panel = b.diagramContextOverview(prepared);
+  assert.match(content(panel), /question and solution boundaries need review/);
+  assert.doesNotMatch(content(panel), /Repair the linked image/);
+});
+
+test("v4 shows inheritance, evidence for a restriction, and nonblocking outside ranges", () => {
+  const b = browser(), prepared = {...plan(), policy: "markdown-numbered-groups-diagrams-v4",
+    source_selection: {status: "complete", excluded_ranges: []},
+    figure_exceptions: [{figure_line: 12, parent_id: "md_1", subproblems: ["1.1"], evidence_line: 11}]};
+  prepared.questions.push({...question, id: "md_1_q_2", subproblem: "1.2", diagram_refs: []});
+  prepared.diagram_coverage.outside_refs = ["diagram_31_34"];
+  assert.equal(b.numberedGroups({subquestion_plan: prepared}), true);
+  const overview = content(b.diagramContextOverview(prepared));
+  assert.match(overview, /shared context that applies to that problem/);
+  assert.match(overview, /without numbered subquestions stays together/);
+  assert.match(overview, /Figure line 12 · Parent 1 · Only 1\.1 · Evidence line 11/);
+  assert.match(overview, /diagram_31_34 · Source lines 31–34/);
+  assert.doesNotMatch(overview, /Solving has not started/);
+  assert.match(content(b.attachedDiagramContext(prepared, question)), /Inherited figure · figure_1/);
+  assert.doesNotMatch(content(b.attachedDiagramContext(prepared, prepared.questions[1])), /figure_1/);
+  prepared.source_selection.status = "blocked";
+  assert.match(content(b.diagramContextOverview(prepared)), /question and solution boundaries need review/);
+});

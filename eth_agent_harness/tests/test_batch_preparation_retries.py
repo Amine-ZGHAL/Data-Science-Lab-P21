@@ -168,6 +168,43 @@ class PreparationRetryTests(unittest.TestCase):
         self.assertEqual(self.app.calls, [])
         self.assertNotIn(fixtures.SECRET, self.current()["error"])
 
+    def test_v3_source_boundary_attention_does_not_claim_missing_images(self):
+        self.run.update(markdown_preflight_error=fixtures.SECRET,
+                        subquestion_plan={"policy": "markdown-numbered-groups-diagrams-v3",
+                            "questions": [{"id": "A"}],
+                            "source_selection": {"status": "blocked"},
+                            "diagram_coverage": {"status": "blocked"}})
+        self.enable()
+        self.assertEqual(self.current()["status"], "failed")
+        self.assertIn("Question and solution boundaries", self.current()["error"])
+        self.assertNotIn("linked image", self.current()["error"])
+        self.assertNotIn(fixtures.SECRET, self.current()["error"])
+        before = deepcopy(self.current())
+        self.enable()
+        self.manager.tick()
+        self.assertEqual(before, self.current())
+        self.assertEqual(self.app.calls, [])
+
+    def test_v3_unmapped_description_reports_mapping_attention(self):
+        self.run.update(markdown_preflight_error=fixtures.SECRET,
+                        subquestion_plan={"policy": "markdown-numbered-groups-diagrams-v3",
+                            "questions": [{"id": "A"}],
+                            "source_selection": {"status": "complete"},
+                            "diagram_coverage": {"status": "blocked"}})
+        self.enable()
+        self.assertIn("Diagram mappings need review", self.current()["error"])
+        self.assertEqual(self.app.calls, [])
+
+    def test_source_review_without_a_plan_is_not_an_automatic_retry(self):
+        self.run.update(markdown_preflight_error=fixtures.SECRET,
+                        markdown_source_review={"code": "source_boundaries_need_review",
+                            "source_selection": {"status": "blocked"}, "target_ranges": []})
+        self.enable()
+        self.assertEqual(self.current()["status"], "failed")
+        self.assertIsNone(self.current()["retry_phase"])
+        self.assertIn("Question and solution boundaries", self.current()["error"])
+        self.assertEqual(self.app.calls, [])
+
     def test_successful_preparation_and_solving_continue_to_official_grading(self):
         self.enable()
         self.due()
@@ -246,10 +283,130 @@ class PreparationRetryTests(unittest.TestCase):
             loaded = BatchManager(self.app, autostart=False)
             self.addCleanup(loaded.close)
             before = deepcopy(loaded._records[self.batch["id"]])
-            with self.assertRaisesRegex(HarnessError, "no finished outcome"):
+            with self.assertRaisesRegex(HarnessError, "not an empty saved checkpoint"):
                 loaded.retry_unfinished_solving({"batch_id": self.batch["id"], "item_ids": [self.item["id"]]})
             self.assertEqual(loaded._records[self.batch["id"]], before)
         self.assertEqual(len(self.app.calls), 1)
+
+    def pending_child(self):
+        child = self.child()
+        child.update(status="running", error=None, api_calls=0, latency_seconds=0,
+                     usage={"input_tokens": 0, "output_tokens": 0},
+                     markdown_split=None, question_preparation=None, structuring_model=None,
+                     subquestion_preparation=None, subquestion_structuring_model=None,
+                     preparation_image_inventory=[])
+        return child
+
+    def restart_and_recover(self, child):
+        later = (datetime.fromisoformat(child["created_at"]) + timedelta(seconds=1)).isoformat()
+        with patch("eth_harness.exam_batches._now", return_value=later):
+            loaded = BatchManager(self.app, autostart=False)
+            self.addCleanup(loaded.close)
+            payload = {"batch_id": self.batch["id"], "item_ids": [self.item["id"]]}
+            result = loaded.retry_unfinished_solving(payload)
+            self.assertEqual(result, loaded.retry_unfinished_solving(payload))
+        return loaded, result
+
+    def test_pristine_interrupted_preparation_requeues_parent_without_new_attempts(self):
+        self.run.update(markdown_split={"questions": [{"id": "original"}]},
+                        subquestion_preparation=request(), preparation_image_inventory=[],
+                        requested_subquestion_policy="markdown-numbered-groups-diagrams-v2")
+        self.enable()
+        self.due()
+        before = deepcopy(self.current())
+        child = self.pending_child()
+        frozen = deepcopy(self.app.exam_store.runs)
+        loaded, result = self.restart_and_recover(child)
+        item = result["items"][0]
+        self.assertEqual((item["status"], item["retry_phase"]), ("queued", "preparation"))
+        self.assertEqual(item["run_id"], self.run["id"])
+        for field in ("attempts", "solver_attempt_counts", "grading_attempt_counts", "solver", "solver_retry_allowances"):
+            self.assertEqual(item[field], before[field])
+        self.assertEqual(self.app.exam_store.runs, frozen)
+        receipt = loaded._records[self.batch["id"]]["items"][0]["_solver_recovery_receipts"][-1]
+        self.assertEqual(receipt["run_id"], child["id"])
+        # A second interruption has a new receipt but still adds no invented calls.
+        self.manager = loaded
+        self.due()
+        next_child = self.pending_child()
+        _, again = self.restart_and_recover(next_child)
+        self.assertEqual(again["items"][0]["attempts"], before["attempts"])
+        self.assertEqual(again["items"][0]["run_id"], self.run["id"])
+        self.assertEqual(len(self.app.calls), 2)
+
+    def test_pending_preparation_recovery_rejects_ambiguity_and_child_active_conflict(self):
+        self.enable()
+        self.due()
+        child = self.pending_child()
+        later = (datetime.fromisoformat(child["created_at"]) + timedelta(seconds=1)).isoformat()
+        with patch("eth_harness.exam_batches._now", return_value=later):
+            loaded = BatchManager(self.app, autostart=False)
+            self.addCleanup(loaded.close)
+        payload = {"batch_id": self.batch["id"], "item_ids": [self.item["id"]]}
+        before = deepcopy(loaded._records[self.batch["id"]])
+        duplicate = deepcopy(child)
+        duplicate["id"] = "run_" + "e" * 32
+        self.app.exam_store.runs[duplicate["id"]] = duplicate
+        with self.assertRaisesRegex(HarnessError, "No unique saved"):
+            loaded.retry_unfinished_solving(payload)
+        del self.app.exam_store.runs[duplicate["id"]]
+        self.app.jobs["foreign"] = {"id": "foreign", "status": "running", "exam_id": fixtures.EXAM_B,
+                                    "model": "other-model", "source_run_id": child["id"]}
+        with self.assertRaisesRegex(HarnessError, "Stop the active"):
+            loaded.retry_unfinished_solving(payload)
+        self.assertEqual(loaded._records[self.batch["id"]], before)
+
+    def test_pristine_deepseek_python_selection_checkpoint_recovers_without_finished_summary(self):
+        from eth_harness.answer_selection import validate_selection_config
+        from eth_harness.exam_batches import PYTHON_GRADER_MODEL, _check_solver_pipeline
+        from eth_harness.python_exam import DEFAULT_SETTINGS
+        from eth_harness.python_solver import DEEPSEEK_SOLVER_MODEL, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL
+        selection = validate_selection_config({"policy": "three-solver-judge-v1", "candidate_count": 3})
+        self.batch = self.manager.create({"name": "Invented DeepSeek preparation", "exam_ids": [fixtures.EXAM_A],
+            "models": [DEEPSEEK_SOLVER_MODEL], "grader_model": PYTHON_GRADER_MODEL,
+            "solver_pipeline": "deepseek_python", "python_settings": dict(DEFAULT_SETTINGS),
+            "answer_selection": selection, "reference_policy": "solution_pdf"})
+        self.record = self.manager._records[self.batch["id"]]
+        self.item = self.record["items"][0]
+        self.run = deepcopy(self.run)
+        self.run.update(id="run_" + "2" * 32, model=DEEPSEEK_SOLVER_MODEL,
+            formatter_model=QWEN_SOLVER_MODEL, solver_pipeline="deepseek_python",
+            python_policy=PYTHON_SOLVER_POLICY, python_settings=dict(DEFAULT_SETTINGS),
+            python_counts=dict.fromkeys(("model_calls", "http_attempts", "python_calls", "python_failures"), 0),
+            answer_selection=selection, answer_selection_results={}, preparation_image_inventory=[],
+            requested_subquestion_policy="markdown-numbered-groups-diagrams-v2",
+            markdown_split={"questions": [{"id": "original"}]}, subquestion_preparation=request())
+        self.app.exam_store.runs[self.run["id"]] = self.run
+        self.item.update(run_id=self.run["id"], exam_sha256=self.run["exam_sha256"], status="failed",
+                         started_at=self.run["created_at"], finished_at=self.run["created_at"])
+        self.manager._record_solver_attempt(self.item, self.run)
+        self.manager._save(self.record)
+        self.enable()
+        self.due()
+        before = deepcopy(self.current())
+        child = self.pending_child()
+        frozen = deepcopy(self.app.exam_store.runs)
+        # Running unprepared children remain invalid *finished* summaries. The
+        # manual transition instead checks the finished parent and frozen child.
+        with self.assertRaisesRegex(HarnessError, "Invalid campaign Python solver provenance"):
+            _check_solver_pipeline(self.record, child)
+        loaded, result = self.restart_and_recover(child)
+        item = result["items"][0]
+        self.assertEqual((item["status"], item["retry_phase"], item["run_id"]),
+                         ("queued", "preparation", self.run["id"]))
+        self.assertEqual(item["solver"], before["solver"])
+        self.assertEqual(item["attempts"], before["attempts"])
+        self.assertEqual(item["solver_attempt_counts"], {})
+        self.assertEqual(self.app.exam_store.runs, frozen)
+        self.assertEqual(result["answer_selection"], selection)
+        self.assertEqual(result["solver_pipeline"], "deepseek_python")
+        # Durable receipt/summary validation survives another coordinator load.
+        restarted = BatchManager(self.app, autostart=False)
+        self.addCleanup(restarted.close)
+        before_reload, after_reload = loaded.get(self.batch["id"]), restarted.get(self.batch["id"])
+        before_reload.pop("updated_at")
+        after_reload.pop("updated_at")
+        self.assertEqual(after_reload, before_reload)
 
     def test_malformed_preparation_phase_is_rejected(self):
         self.enable()

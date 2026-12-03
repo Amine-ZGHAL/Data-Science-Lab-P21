@@ -1039,8 +1039,8 @@ class ExamStore:
                 if solver_input_policy is not None:
                     record["solver_input_policy"] = solver_input_policy
                 if markdown_numbered_groups:
-                    from .markdown_subquestions import DIAGRAM_POLICY
-                    record["requested_subquestion_policy"] = DIAGRAM_POLICY
+                    from .markdown_subquestions import INHERITED_DIAGRAM_POLICY
+                    record["requested_subquestion_policy"] = INHERITED_DIAGRAM_POLICY
                 from .markdown_subquestion_runs import run_subquestions
                 return run_subquestions(self, record, client, preparation_client,
                                         numbered_groups=markdown_numbered_groups,

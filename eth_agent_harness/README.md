@@ -48,14 +48,19 @@ official solutions. Python is available only to the solver.
 
 ### Shared diagram descriptions
 
-New numbered-question plans use `markdown-numbered-groups-diagrams-v2`.
+New numbered-question plans use `markdown-numbered-groups-diagrams-v4`.
 The app identifies extractor `Figure description` blocks and saves their exact
-text with stable IDs, source line ranges and source pages. The existing
-subquestion-planning request assigns `diagram_refs` to each question; there is
-no additional model request to rewrite these descriptions. References are
-separate from `depends_on`, which continues to mean earlier solver answers.
-A description can be shared across relevant subquestions and can appear after
-the question that needs it.
+text with stable IDs, source line ranges and source pages. Each numbered
+subquestion automatically inherits its parent problem’s figures, including
+later figures and those in shared context. A shared range’s `applies_to`
+lists the exact problem labels it covers. An empty list covers all problems.
+Without numbered subquestions, the whole parent stays together in one request.
+
+Only an explicit restriction validated against the source can limit a figure
+to particular subquestions of a parent. Each saved `figure_exceptions` entry
+records the figure line, parent ID, subquestion labels and evidence line.
+The app derives each question’s `diagram_refs` independently of `depends_on`,
+which identifies required earlier solver answers.
 
 Each referenced description appears once in the input to every solver candidate,
 the selection judge when enabled, and the grading context. The saved text is not
@@ -63,11 +68,30 @@ summarized or rewritten. Python remains a solver tool and Qwen still selects
 verbatim answer spans; official solution descriptions are excluded from solver
 context and official solution crops remain grader-only.
 
-Coverage is checked before any solver request. Unmapped or ambiguous question
-descriptions block solving and stay visible for review. In **Numbered subquestion
-responses**, **Shared diagram context** shows coverage, and each question's
+Before planning, a deterministic source pass separates structurally identified
+solution and answer-key sections from question material. It excludes the whole
+section, including prose and linked images, while preserving original source
+line positions. Questions, shared givens, dependencies, candidate inputs, judge
+inputs and grading question context all use the same filtered source. Explicit
+solution exclusions do not themselves block a run. Ordinary prose mentioning
+an answer or solution does not automatically exclude later figures; quoted
+headings keep their own scope.
+
+Coverage is checked before any solver request. Descriptions entirely outside
+the selected problem and shared context ranges appear in
+`diagram_coverage.outside_refs`. They are omitted from solver inputs and do
+not block solving. Unmapped or ambiguous question
+descriptions block solving and stay visible for review. Uncertain question/solution
+boundaries or exclusions that remove a whole question also require review;
+the app does not guess, silently drop questions or repeatedly ask the planner
+to repair a deterministic source issue. In **Numbered subquestion
+responses**, **Shared diagram context** shows coverage, validated restrictions
+and source lines for descriptions outside the selected ranges. Each question's
 **Attached diagram descriptions** shows its exact text and source location.
 Correct the extraction or mapping and start a new run when coverage is blocked.
+Source-boundary, diagram-mapping and unavailable-image failures have distinct
+diagnostics. The Python status command exposes only their fixed categories and
+aggregate counts, not source text or file locations.
 The mapping can still be semantically wrong even when coverage is complete;
 inspect the attached descriptions when a question appears to lack context.
 
@@ -423,7 +447,7 @@ For a real exam:
    1.1 together.** If a problem has no numbered question level, its parts stay
    together. The dedicated `SWISSAI_STRUCTURING_MODEL` first locates whole-problem
    boundaries, then plans the numbered questions, their answer labels, shared
-   givens, dependencies and explicit references to extracted figure descriptions.
+   givens, dependencies and any explicit restrictions on inherited figures.
    Exact source chunks, linked diagrams and verbatim descriptions are saved.
    Description mappings include shared and later figures and are checked before
    solving; missing or ambiguous mappings remain visible for review.
@@ -918,7 +942,7 @@ Code boundaries are deliberately small:
 - `markdown_runs.py`: solves whole Markdown problems concurrently and retries
   individual problems using the saved split.
 - `markdown_subquestions.py`: plans numbered-question ranges, child answer labels,
-  givens, answer dependencies and explicit diagram-description references; caches
+  givens, answer dependencies and inherited figure references. It caches
   plans by source content and preparation policy.
 - `markdown_subquestion_runs.py`: runs numbered questions with their lettered
   parts together and retries dependencies, retaining historical subquestion support.

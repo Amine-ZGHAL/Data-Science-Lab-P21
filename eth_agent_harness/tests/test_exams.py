@@ -14,7 +14,8 @@ from eth_harness.client import ClientError, Completion, EmptyAnswerError
 from eth_harness.exams import ExamStore, EXAM_BASELINE_SYSTEM, parse_exam_answers
 from eth_harness.markdown_runs import MARKDOWN_PROBLEM_SYSTEM
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM
+from eth_harness.inherited_planning import INHERITED_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, MARKDOWN_SEPARATED_DIAGRAM_GROUP_SYSTEM
 from eth_harness.markdown_subquestion_runs import (MARKDOWN_SUBQUESTION_SOLVER_SYSTEM,
     MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM)
 from eth_harness.solver_inputs import (COMPACT_SUBQUESTION_SOLVER_SYSTEM,
@@ -122,7 +123,7 @@ class FakeClient:
                 return Completion(self.content, 123, 45, self.finish_reason)
             matching = [answer for answer in answers if answer["problem"] == question["problem"]]
             return Completion(json.dumps({"answers": matching}), 123, 45, self.finish_reason)
-        if system in (MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM):
+        if system in (MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, MARKDOWN_SEPARATED_DIAGRAM_GROUP_SYSTEM, INHERITED_SYSTEM):
             payload = json.loads(messages[1]["content"])
             targets = []
             for parent in payload["problems"]:

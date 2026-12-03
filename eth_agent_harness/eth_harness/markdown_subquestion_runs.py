@@ -109,12 +109,50 @@ def _questions(record):
 
 def _diagram_inputs(record, question):
     """Project only the new plan's frozen diagram context onto model inputs."""
-    from .markdown_subquestions import DIAGRAM_POLICY
+    from .markdown_subquestions import DIAGRAM_POLICY, SOURCE_POLICIES
     from .diagram_descriptions import attached_diagrams, strip_diagram_descriptions
     plan = record.get("subquestion_plan") or {}
+    if plan.get("policy") in SOURCE_POLICIES:
+        # V3 text is already projected from frozen source positions. Do not
+        # attempt string replacement on partial ranges or prerequisite text.
+        return lambda text: text, attached_diagrams(plan, question)
     if plan.get("policy") != DIAGRAM_POLICY:
         return lambda text: text, []
     return (lambda text: strip_diagram_descriptions(text, plan)), attached_diagrams(plan, question)
+
+
+def _shared_context(record):
+    from .markdown_subquestions import SOURCE_POLICIES
+    plan = record.get("subquestion_plan") or {}
+    return (plan["shared_context"] if plan.get("policy") in SOURCE_POLICIES
+            else record["markdown_split"]["context"])
+
+
+def _input_split(record):
+    """Use the same source-only projection for diagram pixels as for text."""
+    from .markdown_subquestions import SOURCE_POLICIES
+    plan, split = record.get("subquestion_plan") or {}, record["markdown_split"]
+    if plan.get("policy") not in SOURCE_POLICIES:
+        return _scoped_input_split(record)
+    from .diagram_descriptions import attached_diagrams
+    from .diagram_source_separation import source_slice
+    from .markdown_subquestions import _source_inventory
+    selection = plan["source_selection"]
+    _, inventory = _source_inventory(record["exam_markdown"], split, plan["policy"])
+    projected = deepcopy(split)
+    projected["context"] = plan["shared_context"]
+    for parent in projected["questions"]:
+        text = source_slice(record["exam_markdown"], [parent], selection, inventory)
+        scoped = [r for r in split["context_ranges"] if parent["problem"] in r.get("applies_to", [])]
+        if scoped:
+            text = source_slice(record["exam_markdown"], scoped, selection, inventory) + "\n" + text
+        descriptions = {}
+        for question in plan["questions"]:
+            if question["parent_id"] == parent["id"]:
+                for item in attached_diagrams(plan, question):
+                    descriptions.setdefault(item["text"], item["text"])
+        parent["markdown"] = text + "\n" + "\n".join(descriptions)
+    return projected
 
 
 def _answer_targets(question):
@@ -134,7 +172,7 @@ def _target_images(record, question):
     if "answer_labels" not in question:
         return snapshots
     related = [question, *_ancestors(_questions(record), question["id"])]
-    source = record["markdown_split"]["context"] + "\n" + "\n".join(
+    source = _shared_context(record) + "\n" + "\n".join(
         item["context"] + "\n" + item["markdown"] for item in related)
     clean, descriptions = _diagram_inputs(record, question)
     source = clean(source) + "\n" + "\n".join(item["text"] for item in descriptions)
@@ -226,7 +264,7 @@ def _inventory(record):
                 and result.get("error") == FORMATTING_PENDING) else result["status"])
     warnings = [*record["markdown_split"]["warnings"], *plan["warnings"]]
     document = validate_questions({"schema_version": 1, "exam_id": record["exam_id"],
-                                   "review_required": True, "context": clean(record["markdown_split"]["context"]),
+                                   "review_required": True, "context": clean(_shared_context(record)),
                                    "warnings": [*warnings[:199], PLAN_WARNING],
                                    "questions": questions})
     return document, images, groups, statuses
@@ -370,7 +408,7 @@ def _format(client, question, result):
 def _solver_prompt(record, question, context):
     """Build the existing reference-free solver input without dispatching it."""
     data = {"question_id": question["id"], "problem": question["problem"], "subproblem": question["subproblem"],
-            "shared_context": record["markdown_split"]["context"], "context": question["context"],
+            "shared_context": _shared_context(record), "context": question["context"],
             "subquestion_markdown": question["markdown"], "previous_answers": deepcopy(context)}
     clean, descriptions = _diagram_inputs(record, question)
     for field in ("shared_context", "context", "subquestion_markdown"):
@@ -704,11 +742,24 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
                   subquestion_plan=None, subquestion_preparation=None, subquestion_structuring_model=None,
                   raw_response="", answers=[], api_calls=0, usage={"input_tokens": 0, "output_tokens": 0})
     record.pop("subquestions_reused_from", None)
+    record.pop("markdown_source_review", None)
+    record.pop("markdown_preflight_error", None)
     record.update(_totals(record))
     if split is None:
         record.update(status="failed", error=preparation["error"], latency_seconds=round(time.monotonic() - started, 4))
         store._write(record)
         return record["id"]
+    from .markdown_subquestions import SOURCE_POLICIES, SOURCE_REVIEW_ERROR
+    if planning_policy in SOURCE_POLICIES:
+        from .markdown_subquestions import _source_inventory
+        selection, _ = _source_inventory(record["exam_markdown"], split, record["requested_subquestion_policy"])
+        if selection["status"] == "blocked":
+            record.update(markdown_source_review={"source_selection": selection,
+                                                  "code": "source_boundaries_need_review", "target_ranges": []},
+                          markdown_preflight_error=SOURCE_REVIEW_ERROR, status="failed", error=SOURCE_REVIEW_ERROR,
+                          latency_seconds=round(time.monotonic() - started, 4))
+            store._write(record)
+            return record["id"]
     planned = prepare_subquestions(store.root, record["exam_markdown"], split, client_factory=structuring_client,
                                    origin_run_id=record["id"], progress=progress,
                                    policy=planning_policy)
@@ -718,6 +769,9 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         record["subquestions_reused_from"] = planned["origin_run_id"]
     record.update(_totals(record))
     if planned["plan"] is None:
+        if planned.get("source_review") is not None:
+            record.update(markdown_source_review=deepcopy(planned["source_review"]),
+                          markdown_preflight_error=SOURCE_REVIEW_ERROR)
         record.update(status="failed", error=planned["preparation"]["error"],
                       latency_seconds=round(time.monotonic() - started, 4))
         store._write(record)
@@ -732,7 +786,7 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         store._write(record)
         return record["id"]
     try:
-        record["markdown_question_images"] = _linked_images(_scoped_input_split(record), available)
+        record["markdown_question_images"] = _linked_images(_input_split(record), available)
     except HarnessError:
         error = "The linked problem diagrams could not be prepared. The subquestion plan was saved; no solver requests were sent. Adjust the diagrams and start a new run."
         record.update(markdown_question_images={group["id"]: [] for group in split["questions"]},
@@ -751,6 +805,8 @@ def retry_subquestion(store, record, client, *, question_id, progress=None,
                       formatter_client=None, formatter_factory=None, judge_client=None, judge_factory=None):
     """Recompute one failed target and descendants, retaining independent work."""
     if record.get("markdown_preflight_error"):
+        if record.get("markdown_source_review") is not None:
+            raise HarnessError("Review this exam's selected question source and prepare a new run before retrying it.")
         raise HarnessError("Adjust this exam's diagrams and start a new run before retrying it.")
     validate_subquestion_run(record)
     if is_python_pipeline(record.get("solver_pipeline")):
@@ -860,6 +916,45 @@ def _validate_formatted_result(record, question, result, context):
             raise HarnessError("Saved grading answers differ from the verbatim solver excerpts.")
 
 
+def _validate_source_review(record, split, plan):
+    review = record.get("markdown_source_review")
+    if review is None:
+        return False
+    from .markdown_subquestions import (SOURCE_POLICIES, SOURCE_REVIEW_ERROR,
+                                        SourceReviewRequired, materialize_metadata)
+    from .markdown_subquestions import _source_inventory
+    if (record.get("requested_subquestion_policy") not in SOURCE_POLICIES or split is None
+            or plan is not None or not isinstance(review, dict)
+            or set(review) != {"source_selection", "code", "target_ranges"}
+            or record.get("markdown_preflight_error") != SOURCE_REVIEW_ERROR
+            or record.get("error") != SOURCE_REVIEW_ERROR or record.get("status") != "failed"):
+        raise HarnessError("Invalid saved source-review preflight.")
+    selection, _ = _source_inventory(record["exam_markdown"], split, record["requested_subquestion_policy"])
+    if review["source_selection"] != selection:
+        raise HarnessError("The saved source review differs from frozen source positions.")
+    if review["code"] == "source_boundaries_need_review":
+        if (selection["status"] != "blocked" or review["target_ranges"] != []
+                or record.get("subquestion_preparation") is not None):
+            raise HarnessError("Invalid local source-review evidence.")
+    elif review["code"] == "empty_selected_target":
+        preparation = record.get("subquestion_preparation")
+        if (selection["status"] != "complete" or not isinstance(preparation, dict)
+                or preparation.get("status") != "invalid_output"
+                or preparation.get("error") != SOURCE_REVIEW_ERROR):
+            raise HarnessError("Invalid empty-target preparation evidence.")
+        try:
+            materialize_metadata(record["exam_markdown"], split, _object(preparation["raw_response"]),
+                                 policy=record["requested_subquestion_policy"])
+        except SourceReviewRequired as exc:
+            if review != exc.review:
+                raise HarnessError("The saved empty-target review differs from its source ranges.")
+        else:
+            raise HarnessError("The saved target is not empty after source separation.")
+    else:
+        raise HarnessError("Unknown source-review evidence.")
+    return True
+
+
 def validate_subquestion_run(record):
     """Validate exact source plans, dependency histories and derived inventories."""
     from .exams import _validate_answers
@@ -907,6 +1002,7 @@ def validate_subquestion_run(record):
     elif plan is not None or record.get("subquestion_preparation") is not None:
         raise HarnessError("Subquestions require a saved whole-problem split.")
     preflight = record.get("markdown_preflight_error")
+    source_review = _validate_source_review(record, split, plan)
     requested = record.get("requested_subquestion_policy")
     if requested is not None:
         from .markdown_subquestions import NUMBERED_POLICIES
@@ -914,7 +1010,7 @@ def validate_subquestion_run(record):
             raise HarnessError("The saved plan differs from its requested preparation policy.")
     if plan is None:
         if (results or selection_checkpoints or record["answers"] or record.get("markdown_question_images") != {}
-                or record.get("question_images") not in (None, {}) or preflight is not None
+                or record.get("question_images") not in (None, {}) or (preflight is not None and not source_review)
                 or any(key in record for key in ("solver_questions", "markdown_answer_questions", "markdown_question_statuses"))):
             raise HarnessError("An unprepared subquestion plan cannot contain solver results.")
         if record["status"] != ("running" if record.get("question_preparation") is None else "failed"):
@@ -932,9 +1028,10 @@ def validate_subquestion_run(record):
         images = record.get("markdown_question_images")
         if not isinstance(images, dict) or set(images) != {group["id"] for group in split["questions"]}:
             raise HarnessError("Missing parent problem diagram snapshots.")
-        for group in _scoped_input_split(record)["questions"]:
+        projected = _input_split(record)
+        for group in projected["questions"]:
             for image in validate_image_snapshots(images[group["id"]]):
-                if "](" + image["path"] + ")" not in split["context"] + "\n" + group["markdown"]:
+                if "](" + image["path"] + ")" not in projected["context"] + "\n" + group["markdown"]:
                     raise HarnessError("A diagram is not linked to its saved parent problem.")
         indexed = {question["id"]: (index, question) for index, question in enumerate(questions)}
         by_id = {item.get("question_id"): item for item in results if isinstance(item, dict)}

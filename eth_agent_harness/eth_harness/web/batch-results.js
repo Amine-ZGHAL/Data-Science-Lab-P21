@@ -42,7 +42,7 @@
   }
   function itemLabel(item) {
     if (item?.retry_phase && !TERMINAL.has(item.status)) {
-      const phase = item.retry_phase === "solver" ? "solver" : "grading";
+      const phase = item.retry_phase === "preparation" ? "preparation" : item.retry_phase === "solver" ? "solver" : "grading";
       return ["queued", "queued_grading"].includes(item.status) ? `Waiting to retry ${phase}` : `Retrying ${phase}`;
     }
     return label(item?.status);

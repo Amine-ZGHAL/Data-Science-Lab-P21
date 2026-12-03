@@ -10,7 +10,8 @@ from unittest.mock import patch
 from eth_harness.client import ClientError, Completion
 from eth_harness.exams import _run_summary
 from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM
-from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, NUMBERED_POLICY
+from eth_harness.inherited_planning import INHERITED_SYSTEM
+from eth_harness.markdown_subquestions import MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, MARKDOWN_SEPARATED_DIAGRAM_GROUP_SYSTEM, NUMBERED_POLICY
 from eth_harness.markdown_subquestion_runs import (
     MARKDOWN_NUMBERED_GROUP_SOLVER_SYSTEM, hydrate_subquestion_run,
     retry_affected_answer_ids, run_subquestions, validate_subquestion_run)
@@ -57,7 +58,7 @@ class NumberedStructurer:
         self.calls.append((deepcopy(messages), max_tokens))
         if messages[0]["content"] == MARKDOWN_SPLIT_SYSTEM:
             response = self.whole
-        elif messages[0]["content"] in (MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM):
+        elif messages[0]["content"] in (MARKDOWN_NUMBERED_GROUP_SYSTEM, MARKDOWN_DIAGRAM_GROUP_SYSTEM, MARKDOWN_SEPARATED_DIAGRAM_GROUP_SYSTEM, INHERITED_SYSTEM):
             response = self.targets
         else:
             raise AssertionError("Unexpected structuring prompt")

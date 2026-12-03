@@ -1345,12 +1345,31 @@ class BatchManager:
                 if len(matches) != 1:
                     raise HarnessError("No unique saved solver checkpoint matches this interrupted launch.")
                 run = self.app.exam_store.run(matches[0])
+                if any(job.get("run_id") == run["id"] or job.get("source_run_id") == run["id"] for job in active):
+                    raise HarnessError("Stop the active solver job before recovering its checkpoint.")
+                if preparation:
+                    parent = self._run(item)
+                    if run.get("status") == "running" and run.get("subquestion_plan") is None:
+                        from .preparation_recovery import validate_unfinished_preparation
+                        # A pending Python child has no finished summary yet.
+                        # Check its finished parent against the campaign, then
+                        # bind the pristine child's exact settings and counters.
+                        _check_solver_pipeline(record, parent)
+                        validate_unfinished_preparation(parent, run)
+                        # The pending child contains no returned model work. Keep
+                        # it and every counter unchanged, receipt its interruption,
+                        # and continue from the finished parent (including its
+                        # successful coarse split) through the ordinary retry.
+                        item.update(job_id=None, error=None, finished_at=None)
+                        receipts.append({"run_id": run["id"], "phase_started_at": phase})
+                        if not self._queue_preparation_retry(record, item, parent):
+                            raise HarnessError("The saved preparation does not have a safe recovery transition.")
+                        changed = True
+                        continue
                 _check_solver_pipeline(record, run)
                 if preparation:
-                    self._check_preparation_child(self._run(item), run)
+                    self._check_preparation_child(parent, run)
                     if run.get("subquestion_plan") is None:
-                        if run["status"] == "running":
-                            raise HarnessError("The interrupted preparation has no finished outcome or valid solver plan; inspect its preparation diagnostics before another attempt.")
                         if not any(attempt["run_id"] == run["id"] for attempt in item["attempts"]["solver"]):
                             self._record_solver_attempt(item, run, new_part_ids=set())
                         else:
@@ -1564,8 +1583,12 @@ class BatchManager:
         if not diagnostic.get("retryable"):
             message = ("Exam preparation stopped after confirmed HTTP 504; this policy does not retry it."
                        if diagnostic.get("http_status") == 504 else
+                       "Question and solution boundaries need review. No solver requests were sent; prepare a new run after correcting the source boundaries."
+                       if diagnostic.get("code") == "source_boundaries_need_review" else
+                       "Diagram mappings need review. No solver requests were sent; prepare a new run after correcting missing or ambiguous references."
+                       if diagnostic.get("code") == "diagram_mapping_incomplete" else
                        "Exam diagrams could not be prepared. Repair the linked image inputs before restarting; no solver requests were sent."
-                       if diagnostic.get("code") == "invalid_diagrams" else
+                       if diagnostic.get("code") in {"invalid_diagrams", "diagram_assets_unavailable"} else
                        "Exam preparation needs attention. Check the source, linked diagrams and preparation diagnostics; no solver answers were changed.")
             if item["status"] == "failed" and item["retry_phase"] is None and item["error"] == message:
                 return False

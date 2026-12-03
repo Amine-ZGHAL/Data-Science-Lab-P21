@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 from eth_harness.client import ClientError, Completion
 from eth_harness.markdown_subquestion_runs import run_subquestions
-from eth_harness.preparation_recovery import validate_preparation_ancestry
+from eth_harness.preparation_diagnostics import preparation_status
+from eth_harness.preparation_recovery import validate_preparation_ancestry, validate_unfinished_preparation
 from eth_harness.python_exam import DEFAULT_SETTINGS, make_python_exam_client
 from eth_harness.python_solver import PYTHON_SOLVER_POLICY
 from eth_harness.storage import HarnessError
@@ -80,6 +81,64 @@ class PreparationRecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(preparation.calls))
         self.assertEqual(0, child["question_preparation"]["api_calls"])
         self.assertEqual("cached", child["question_preparation"]["source"])
+
+    def test_pristine_interrupted_child_retains_parent_split_and_can_continue_as_sibling(self):
+        from eth_harness.markdown_subquestions import DIAGRAM_POLICY
+        parent, whole, targets = self.failed("subquestion_plan", http=None, python=True, selection=True)
+        parent["requested_subquestion_policy"] = DIAGRAM_POLICY
+        parent["preparation_image_inventory"] = []
+        self.store._write(parent)
+        parent = self.store.run(parent["id"])
+        before = self.store._record_path(parent["id"]).read_bytes()
+
+        class Interrupted(BaseException):
+            pass
+
+        class WaitingStructurer:
+            model = NumberedStructurer.model
+            def complete(self, messages, max_tokens=None):
+                raise Interrupted()
+
+        transport = PythonSolver()
+        transport.temperature = .7
+        with self.assertRaises(Interrupted):
+            self.store.retry_preparation(parent["id"], make_python_exam_client(transport, Tool()),
+                preparation_factory=WaitingStructurer, formatter_factory=Formatter, judge_factory=Judge)
+        pending = self.store.run(self.store.snapshots[-1]["id"])
+        pending_bytes = self.store._record_path(pending["id"]).read_bytes()
+        self.assertEqual(pending["status"], "running")
+        self.assertIsNone(pending["markdown_split"])
+        self.assertIsNone(pending["question_preparation"])
+        validate_unfinished_preparation(parent, pending)
+        self.assertFalse(preparation_status(pending)["retryable"])
+        with self.assertRaises(HarnessError):
+            self.store.retryable_preparation(pending["id"])
+        with patch("eth_harness.markdown_split_store.MarkdownSplitStore.resolve", side_effect=AssertionError("reuse parent split")):
+            sibling, preparation, _ = self.retry(parent, whole, targets)
+        self.assertEqual(sibling["status"], "ok")
+        self.assertEqual(sibling["preparation_parent_id"], parent["id"])
+        self.assertEqual(sibling["requested_subquestion_policy"], DIAGRAM_POLICY)
+        self.assertEqual(sibling["markdown_split"], parent["markdown_split"])
+        self.assertEqual(len(preparation.calls), 1)
+        self.assertEqual(self.store._record_path(parent["id"]).read_bytes(), before)
+        self.assertEqual(self.store._record_path(pending["id"]).read_bytes(), pending_bytes)
+
+        for field, value in (("api_calls", 1), ("latency_seconds", 1), ("usage", {"input_tokens": 1, "output_tokens": 0}),
+                             ("subquestion_preparation", {"status": "failed"}),
+                             ("question_preparation", parent["question_preparation"]),
+                             ("markdown_split", parent["markdown_split"]),
+                             ("answers", [{"id": "invented"}]), ("markdown_results", [{"question_id": "invented"}]),
+                             ("answer_selection_results", {"invented": {}}),
+                             ("subquestion_plan", {"questions": []}),
+                             ("preparation_image_inventory", [{"changed": True}]),
+                             ("requested_subquestion_policy", "markdown-numbered-groups-v1")):
+            with self.subTest(field=field), self.assertRaises(HarnessError):
+                validate_unfinished_preparation(parent, {**deepcopy(pending), field: value})
+        excluded = deepcopy(parent)
+        excluded["subquestion_preparation"]["status"] = "failed"
+        excluded["subquestion_preparation"]["error"] = "API request failed (HTTP 504); no retry was attempted."
+        with self.assertRaises(HarnessError):
+            validate_unfinished_preparation(excluded, pending)
 
     def test_changed_source_and_confirmed_504_are_rejected_before_requests(self):
         parent, whole, targets = self.failed(http=504)

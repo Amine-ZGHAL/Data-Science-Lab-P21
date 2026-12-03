@@ -26,7 +26,12 @@ from .storage import HarnessError, strict_json
 POLICY = "markdown-subquestions-v1"
 NUMBERED_POLICY = "markdown-numbered-groups-v1"
 DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v2"
-NUMBERED_POLICIES = (NUMBERED_POLICY, DIAGRAM_POLICY)
+SEPARATED_DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v3"
+INHERITED_DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v4"
+SOURCE_POLICIES = (SEPARATED_DIAGRAM_POLICY, INHERITED_DIAGRAM_POLICY)
+DIAGRAM_POLICIES = (DIAGRAM_POLICY, *SOURCE_POLICIES)
+NUMBERED_POLICIES = (NUMBERED_POLICY, *DIAGRAM_POLICIES)
+SOURCE_REVIEW_ERROR = "The selected question source needs review before preparation can continue; no solver requests were sent."
 SCHEMA_VERSION = 1
 _RANGE_FIELDS = {"start_line", "end_line"}
 _METADATA_FIELDS = {"parent_id", "subproblem", "context_ranges", "depends_on"} | _RANGE_FIELDS
@@ -130,6 +135,28 @@ and ambiguous_diagram_refs only.
 """
 
 
+MARKDOWN_SEPARATED_DIAGRAM_GROUP_SYSTEM = MARKDOWN_DIAGRAM_GROUP_SYSTEM.replace(
+    "Never cut through a description block with target/context range boundaries:\n"
+    "include the whole block or exclude the whole block and use diagram_refs.\n",
+    "Description lines are removed locally from target/context ranges and attached\n"
+    "only through diagram_refs; boundaries may cross those source positions.\n"
+) + """
+Known solution sections have already been removed from the supplied lines.
+Missing line numbers retain their original positions: never invent text for them.
+The saved parent ranges are envelopes, not evidence that every enclosed line is
+question material. Select boundaries using only the supplied non-solution text.
+Do not classify an intentionally excluded solution as an uncertain diagram.
+"""
+
+
+class SourceReviewRequired(HarnessError):
+    """Fixed source-only evidence when a selected target has no usable text."""
+    def __init__(self, selection, bounds):
+        super().__init__(SOURCE_REVIEW_ERROR)
+        self.review = {"source_selection": deepcopy(selection), "code": "empty_selected_target",
+                       "target_ranges": [deepcopy(bounds)]}
+
+
 def _fail(reason):
     raise HarnessError("Markdown subquestion planning failed: " + reason + " No solving requests were sent.")
 
@@ -196,18 +223,36 @@ def _subpart(value):
     return str(int(label)) if label.isdecimal() else label
 
 
+def _source_inventory(markdown, split, policy):
+    if policy == INHERITED_DIAGRAM_POLICY:
+        from .inherited_planning import inherited_source
+        return inherited_source(markdown, split)
+    from .diagram_source_separation import source_projection, v3_description_inventory
+    selection = source_projection(markdown, split)
+    return selection, v3_description_inventory(markdown, split, selection)
+
+
 def _materialize(markdown, split, metadata, *, policy=POLICY):
     policy = _policy(policy)
+    inherited = policy == INHERITED_DIAGRAM_POLICY
     fields = _METADATA_FIELDS | ({"answer_labels"} if policy in NUMBERED_POLICIES else set())
-    if policy == DIAGRAM_POLICY:
+    if policy in DIAGRAM_POLICIES and not inherited:
         fields |= {"diagram_refs"}
-    diagrams = description_inventory(markdown, split) if policy == DIAGRAM_POLICY else None
+    source_selection = None
+    if policy in SOURCE_POLICIES:
+        source_selection, diagrams = _source_inventory(markdown, split, policy)
+    else:
+        diagrams = description_inventory(markdown, split) if policy == DIAGRAM_POLICY else None
     diagram_by_id = {item["id"]: item for item in diagrams["descriptions"]} if diagrams else {}
     scoped_diagrams = {ref: set(item["parent_ids"]) for ref, item in diagram_by_id.items()
                        if item.get("applies_to")}
-    if policy == DIAGRAM_POLICY and isinstance(metadata, dict) and "ambiguous_diagram_refs" not in metadata:
+    if inherited and isinstance(metadata, dict):
+        metadata = {"figure_exceptions": [], **metadata}
+    elif policy in DIAGRAM_POLICIES and isinstance(metadata, dict) and "ambiguous_diagram_refs" not in metadata:
         metadata = {**metadata, "ambiguous_diagram_refs": []}
-    expected_metadata = {"questions", "warnings"} | ({"ambiguous_diagram_refs"} if diagrams is not None else set())
+    expected_metadata = {"questions", "warnings"}
+    if diagrams is not None:
+        expected_metadata.add("figure_exceptions" if inherited else "ambiguous_diagram_refs")
     if not isinstance(metadata, dict) or set(metadata) != expected_metadata:
         _fail("boundary metadata has missing or unexpected fields.")
     items, warnings = metadata["questions"], metadata["warnings"]
@@ -216,9 +261,14 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
     if not isinstance(warnings, list) or any(not bounded_text(value, None) for value in warnings):
         _fail("warnings must be nonempty text entries.")
     lines = _lines(markdown)
+    def source_text(ranges):
+        if source_selection is not None:
+            from .diagram_source_separation import source_slice
+            return source_slice(markdown, ranges, source_selection, diagrams)
+        return "".join("".join(lines[value["start_line"] - 1:value["end_line"]]) for value in ranges)
     parents = {parent["id"]: parent for parent in split["questions"]}
     ambiguous_diagram_refs = []
-    if diagrams is not None:
+    if diagrams is not None and not inherited:
         refs = metadata["ambiguous_diagram_refs"]
         if (not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in diagram_by_id for ref in refs)
                 or len(set(refs)) != len(refs)):
@@ -229,7 +279,7 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
                                         key=lambda ref: diagram_by_id[ref]["start_line"])
     by_parent, questions, previous_end = {}, [], 0
     for item in items:
-        if (policy == DIAGRAM_POLICY and isinstance(item, dict)
+        if (policy in DIAGRAM_POLICIES and not inherited and isinstance(item, dict)
                 and "diagram_refs" not in item and not diagram_by_id):
             item = {**item, "diagram_refs": []}
         if not isinstance(item, dict) or set(item) != fields:
@@ -239,7 +289,7 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
             _fail("a subquestion refers to an unknown parent problem.")
         parent = parents[parent_id]
         diagram_refs = []
-        if diagrams is not None:
+        if diagrams is not None and not inherited:
             refs = item["diagram_refs"]
             if (not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in diagram_by_id for ref in refs)
                     or len(set(refs)) != len(refs)
@@ -251,6 +301,11 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
         bounds = _range({field: item[field] for field in _RANGE_FIELDS}, len(lines))
         if not parent["start_line"] <= bounds["start_line"] <= bounds["end_line"] <= parent["end_line"]:
             _fail("a subquestion range falls outside its parent problem.")
+        if inherited and isinstance(item["subproblem"], str) and not item["subproblem"].strip():
+            # With no numbered children, use the original whole-problem envelope.
+            # Parent-local context is already inside it. Source masking still applies.
+            bounds = {key: parent[key] for key in _RANGE_FIELDS}
+            item = {**item, "context_ranges": []}
         if bounds["start_line"] <= previous_end:
             _fail("subquestion ranges overlap or are out of source order.")
         label = (_numbered_label(item["subproblem"], parent) if policy in NUMBERED_POLICIES
@@ -289,15 +344,25 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
                 _fail("dependencies must be distinct earlier subparts of the same parent.")
             depends_on.append(prior[dependency_label])
             seen_dependencies.add(dependency_label)
-        text = "".join(lines[bounds["start_line"] - 1:bounds["end_line"]])
-        if not text.strip():
+        text = source_text([bounds])
+        removed_body = False
+        if source_selection is not None:
+            from .diagram_source_separation import has_source_body
+            intersects_exclusion = any(bounds["start_line"] <= item["end_line"]
+                                       and item["start_line"] <= bounds["end_line"]
+                                       for item in [*source_selection["excluded_ranges"],
+                                                    *source_selection["review_ranges"]])
+            removed_body = intersects_exclusion and not has_source_body(text)
+        if not text.strip() or removed_body:
+            if source_selection is not None:
+                raise SourceReviewRequired(source_selection, bounds)
             _fail("a selected subquestion contains no text.")
         # Keep planner ranges parent-local for raw-response reconstruction.
         # Shared ranges come exclusively from the validated coarse split.
         scoped_ranges = [value for value in split["context_ranges"]
                          if parent["problem"] in value.get("applies_to", ())]
         combined_ranges = sorted(scoped_ranges + context_ranges, key=lambda value: value["start_line"])
-        context = "".join("".join(lines[value["start_line"] - 1:value["end_line"]]) for value in combined_ranges)
+        context = source_text(combined_ranges)
         pages = set(_source_pages(lines, bounds["start_line"], bounds["end_line"]))
         for value in combined_ranges:
             pages.update(_source_pages(lines, value["start_line"], value["end_line"]))
@@ -317,14 +382,29 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
     if set(by_parent) != set(parents):
         _fail("every whole problem needs at least one target.")
     plan = {"policy": policy, "questions": questions, "warnings": list(warnings)}
+    if inherited:
+        from .diagram_inheritance import resolve_inheritance
+        exceptions, notices = resolve_inheritance(
+            markdown, split, diagrams, questions, metadata["figure_exceptions"], source_selection)
+        plan["figure_exceptions"] = exceptions
+        plan["warnings"].extend(message for message in notices if message not in plan["warnings"])
     if diagrams is not None:
-        coverage = diagram_coverage(diagrams, questions, ambiguous_diagram_refs)
+        if source_selection is not None:
+            from .diagram_source_separation import v3_diagram_coverage
+            coverage = v3_diagram_coverage(diagrams, questions, ambiguous_diagram_refs)
+        else:
+            coverage = diagram_coverage(diagrams, questions, ambiguous_diagram_refs)
+        if inherited:
+            coverage["outside_refs"] = diagrams["outside_refs"]
         plan.update(diagram_descriptions=diagrams["descriptions"], diagram_coverage=coverage,
                     ambiguous_diagram_refs=ambiguous_diagram_refs)
         if coverage["status"] == "blocked":
             warning = "Shared diagram context needs review: unmapped or ambiguous descriptions must be resolved before solving."
             if warning not in plan["warnings"]:
                 plan["warnings"].append(warning)
+    if source_selection is not None:
+        global_ranges = [value for value in split["context_ranges"] if not value.get("applies_to")]
+        plan.update(source_selection=source_selection, shared_context=source_text(global_ranges))
     return plan
 
 
@@ -333,13 +413,17 @@ def metadata_from_plan(plan):
     if not isinstance(plan, dict):
         _fail("a saved plan must be an object.")
     expected = {"policy", "questions", "warnings"}
-    if plan.get("policy") == DIAGRAM_POLICY:
+    if plan.get("policy") in DIAGRAM_POLICIES:
         expected |= {"diagram_descriptions", "diagram_coverage", "ambiguous_diagram_refs"}
+    if plan.get("policy") in SOURCE_POLICIES:
+        expected |= {"source_selection", "shared_context"}
+    if plan.get("policy") == INHERITED_DIAGRAM_POLICY:
+        expected.add("figure_exceptions")
     if set(plan) != expected:
         _fail("a saved plan has missing or unexpected fields.")
     policy = _policy(plan["policy"])
     fields = _QUESTION_FIELDS | ({"answer_labels"} if policy in NUMBERED_POLICIES else set())
-    if policy == DIAGRAM_POLICY:
+    if policy in DIAGRAM_POLICIES:
         fields |= {"diagram_refs"}
     if not isinstance(plan["questions"], list):
         _fail("a saved plan requires a question list.")
@@ -357,11 +441,13 @@ def metadata_from_plan(plan):
         result[-1]["depends_on"] = [labels[value] for value in item["depends_on"]]
         if policy in NUMBERED_POLICIES:
             result[-1]["answer_labels"] = deepcopy(item["answer_labels"])
-        if policy == DIAGRAM_POLICY:
+        if policy in DIAGRAM_POLICIES and policy != INHERITED_DIAGRAM_POLICY:
             result[-1]["diagram_refs"] = deepcopy(item["diagram_refs"])
         labels[item["id"]] = item["subproblem"]
     metadata = {"questions": result, "warnings": deepcopy(plan["warnings"])}
-    if policy == DIAGRAM_POLICY:
+    if policy == INHERITED_DIAGRAM_POLICY:
+        metadata["figure_exceptions"] = deepcopy(plan["figure_exceptions"])
+    elif policy in DIAGRAM_POLICIES:
         metadata["ambiguous_diagram_refs"] = deepcopy(plan["ambiguous_diagram_refs"])
     return metadata
 
@@ -475,6 +561,48 @@ class MarkdownSubquestionStore(MarkdownSplitStore):
             raise HarnessError("Cannot safely read or save shared Markdown subquestions locally.") from None
 
 
+def _planning_request(markdown, split, policy):
+    if policy == INHERITED_DIAGRAM_POLICY:
+        from .inherited_planning import inherited_request
+        selection, inventory = _source_inventory(markdown, split, policy)
+        return inherited_request(markdown, split, selection, inventory)
+    lines = _lines(markdown)
+    # Only already-selected question ranges cross this boundary. Other source
+    # lines can contain solutions or rubrics and are deliberately omitted.
+    data = {"problems": [{field: parent[field] for field in ("id", "problem", "start_line", "end_line")}
+                          for parent in split["questions"]],
+            "lines": [{"line_number": index, "text": line} for index, line in enumerate(lines, 1)
+                      if any(parent["start_line"] <= index <= parent["end_line"] for parent in split["questions"])]}
+    system = MARKDOWN_NUMBERED_GROUP_SYSTEM if policy in NUMBERED_POLICIES else MARKDOWN_SUBQUESTION_SYSTEM
+    if policy == SEPARATED_DIAGRAM_POLICY:
+        from .diagram_source_separation import source_projection, v3_description_inventory, source_slice
+        selection = source_projection(markdown, split)
+        diagrams = v3_description_inventory(markdown, split, selection)
+        data["diagram_descriptions"] = diagrams["descriptions"]
+        visible_lines = source_slice(markdown, [{"start_line": 1, "end_line": len(lines)}],
+                                     selection, diagrams).splitlines(keepends=True)
+        data["lines"] = [{"line_number": line["line_number"],
+                          "text": visible_lines[line["line_number"] - 1]} for line in data["lines"]
+                         if visible_lines[line["line_number"] - 1].strip()]
+        system = MARKDOWN_SEPARATED_DIAGRAM_GROUP_SYSTEM
+    elif policy == DIAGRAM_POLICY:
+        diagrams = description_inventory(markdown, split)
+        data["diagram_descriptions"] = diagrams["descriptions"]
+        # Excluded/ambiguous blocks never cross the planning boundary, even
+        # if an overbroad coarse range accidentally included their lines.
+        from .diagram_descriptions import parse_description_blocks
+        blocked = [item for item in parse_description_blocks(markdown)
+                   if item["solution"] or item["id"] in diagrams["ambiguous_refs"]]
+        data["lines"] = [line for line in data["lines"] if not any(
+            item["start_line"] <= line["line_number"] <= item["end_line"] for item in blocked)]
+        system = MARKDOWN_DIAGRAM_GROUP_SYSTEM
+    if any(item.get("applies_to") for item in data.get("diagram_descriptions", [])):
+        system += ("\nDescriptions with applies_to have a fixed assignment. They are automatically "
+                   "attached to every target of the listed parents only. Leave those IDs out of "
+                   "diagram_refs and ambiguous_diagram_refs. Map all other descriptions as usual.\n")
+    return system, data
+
+
 def prepare_subquestions(root, markdown, split, *, client_factory, origin_run_id, progress=None, policy=POLICY):
     """Make one source-only planning request on a miss; cached plans make none."""
     split = validate_split(markdown, split)
@@ -482,7 +610,10 @@ def prepare_subquestions(root, markdown, split, *, client_factory, origin_run_id
     if not isinstance(origin_run_id, str) or not _RUN_ID.fullmatch(origin_run_id):
         _fail("the preparation requires a valid saved run ID.")
 
+    source_review = None
+
     def create():
+        nonlocal source_review
         client = client_factory()
         model = getattr(client, "model", None)
         if (not bounded_text(model, 512) or any(ord(char) < 32 or ord(char) == 127 for char in model)):
@@ -490,29 +621,7 @@ def prepare_subquestions(root, markdown, split, *, client_factory, origin_run_id
         if progress:
             progress("Planning Markdown numbered groups and their earlier-result dependencies" if policy in NUMBERED_POLICIES
                      else "Planning Markdown subquestions and their earlier-result dependencies")
-        lines = _lines(markdown)
-        # Only already-selected question ranges cross this boundary. Other source
-        # lines can contain solutions or rubrics and are deliberately omitted.
-        data = {"problems": [{field: parent[field] for field in ("id", "problem", "start_line", "end_line")}
-                              for parent in split["questions"]],
-                "lines": [{"line_number": index, "text": line} for index, line in enumerate(lines, 1)
-                          if any(parent["start_line"] <= index <= parent["end_line"] for parent in split["questions"])]}
-        system = MARKDOWN_NUMBERED_GROUP_SYSTEM if policy in NUMBERED_POLICIES else MARKDOWN_SUBQUESTION_SYSTEM
-        if policy == DIAGRAM_POLICY:
-            diagrams = description_inventory(markdown, split)
-            data["diagram_descriptions"] = diagrams["descriptions"]
-            # Excluded/ambiguous blocks never cross the planning boundary, even
-            # if an overbroad coarse range accidentally included their lines.
-            from .diagram_descriptions import parse_description_blocks
-            blocked = [item for item in parse_description_blocks(markdown)
-                       if item["solution"] or item["id"] in diagrams["ambiguous_refs"]]
-            data["lines"] = [line for line in data["lines"] if not any(
-                item["start_line"] <= line["line_number"] <= item["end_line"] for item in blocked)]
-            system = MARKDOWN_DIAGRAM_GROUP_SYSTEM
-        if any(item.get("applies_to") for item in data.get("diagram_descriptions", [])):
-            system += ("\nDescriptions with applies_to have a fixed assignment. They are automatically "
-                       "attached to every target of the listed parents only. Leave those IDs out of "
-                       "diagram_refs and ambiguous_diagram_refs. Map all other descriptions as usual.\n")
+        system, data = _planning_request(markdown, split, policy)
         response = _request(client, [{"role": "system", "content": system},
                                      {"role": "user", "content": json.dumps(data, ensure_ascii=False, allow_nan=False)}], None)
         response["source"] = "model"
@@ -521,15 +630,20 @@ def prepare_subquestions(root, markdown, split, *, client_factory, origin_run_id
             try:
                 plan = _materialize(markdown, split, _object(response["raw_response"]), policy=policy)
             except (HarnessError, ValueError, TypeError) as exc:
+                if isinstance(exc, SourceReviewRequired):
+                    source_review = deepcopy(exc.review)
                 response.update(status="invalid_output", error=(str(exc) if isinstance(exc, HarnessError) else
                                 "Markdown subquestion planning failed: invalid boundary metadata. No solving requests were sent."))
             if response["finish_reason"] != "stop":
+                source_review = None
                 response.update(status="truncated", error="Markdown subquestion planning did not finish normally. No solving requests were sent.")
         return {"plan": plan if response["status"] == "ok" else None, "preparation": response,
                 "structuring_model": model, "origin_run_id": origin_run_id}
 
     entry, reused = MarkdownSubquestionStore(root, policy=policy).resolve(markdown, split, create)
     result = {field: deepcopy(entry[field]) for field in _CREATED_FIELDS}
+    if source_review is not None:
+        result["source_review"] = source_review
     if reused:
         result["preparation"].update(source="cached", status="ok", error=None,
                                      usage={"input_tokens": 0, "output_tokens": 0},

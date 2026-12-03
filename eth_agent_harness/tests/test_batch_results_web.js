@@ -109,6 +109,8 @@ test("retry totals count extra actual attempts per question without counting ini
   assert.deepEqual(retries.solver.map((part) => part.question_id), ["a", "b"]);
   assert.equal(modelSummary(fixture([item]), "Invented/Model").solverRetries, 3);
   assert.equal(itemLabel({status: "queued", retry_phase: "solver"}), "Waiting to retry solver");
+  assert.equal(itemLabel({status: "queued", retry_phase: "preparation"}), "Waiting to retry preparation");
+  assert.equal(itemLabel({status: "solving", retry_phase: "preparation"}), "Retrying preparation");
   assert.equal(itemLabel({status: "grading", retry_phase: "grading"}), "Retrying grading");
   assert.equal(itemLabel({status: "partial", retry_phase: "grading"}), "Incomplete");
 });
@@ -312,7 +314,7 @@ function questionView() {
     assert.ok(declaration, `Missing app constant ${name}`);
     vm.runInContext(declaration[0], context);
   }
-  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "sharedDiagramPlan", "formattingRetry", "executionLabel", "markdownRunPreparation",
+  for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "inheritedFigurePlan", "sharedDiagramPlan", "formattingRetry", "executionLabel", "markdownRunPreparation",
     "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderContextScopes", "diagramDescriptionDetails", "diagramContextOverview", "attachedDiagramContext", "renderMarkdownSubquestionResults", "refreshState"]) {
     const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
     assert.ok(start >= 0, `Missing app function ${name}`);

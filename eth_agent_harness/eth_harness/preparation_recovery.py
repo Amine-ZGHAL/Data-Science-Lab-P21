@@ -33,6 +33,34 @@ def validate_preparation_ancestry(parent, child):
             raise HarnessError("Preparation recovery must reuse the saved whole-problem preparation.")
 
 
+def validate_unfinished_preparation(parent, child):
+    """Recognize only the pristine checkpoint written before preparation calls.
+
+    A manual interrupted-launch receipt may continue from its finished parent.
+    The child remains unchanged: no returned outcome or request count is invented,
+    and a successful whole-problem preparation is reused from the parent.
+    """
+    if (child.get("status") != "running"
+            or child.get("execution_mode") != "markdown_subquestions"
+            or any(child.get(field) is not None for field in
+                   ("markdown_split", "question_preparation", "structuring_model",
+                    "subquestion_plan", "subquestion_preparation", "subquestion_structuring_model"))
+            or any(child.get(field) for field in
+                   ("answers", "markdown_results", "answer_selection_results", "grade_history",
+                    "markdown_question_images", "question_images", "markdown_preflight_error"))
+            or any(field in child for field in
+                   ("solver_questions", "markdown_answer_questions", "markdown_question_statuses"))
+            or child.get("grading", {}).get("items") or child.get("grading", {}).get("finalized")
+            or child.get("raw_response") != "" or child.get("error") is not None
+            or child.get("api_calls") != 0
+            or child.get("usage") != {"input_tokens": 0, "output_tokens": 0}
+            or child.get("latency_seconds") != 0
+            or any(child.get("python_counts", {}).values())
+            or "preparation_image_inventory" not in child):
+        raise HarnessError("The interrupted preparation is not an empty saved checkpoint; inspect its returned outcome before another attempt.")
+    validate_preparation_ancestry(parent, child)
+
+
 def retryable_preparation(store, run_id):
     parent = store.run(run_id)
     if not preparation_status(parent)["retryable"] or parent.get("grading", {}).get("items"):

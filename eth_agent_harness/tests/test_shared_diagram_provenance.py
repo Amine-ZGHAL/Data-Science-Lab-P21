@@ -4,7 +4,7 @@ import json
 import unittest
 
 from eth_harness.exam_batches import BatchManager, _solver_summary, _validate_python_summary
-from eth_harness.markdown_subquestions import NUMBERED_POLICIES, NUMBERED_POLICY
+from eth_harness.markdown_subquestions import NUMBERED_POLICIES, NUMBERED_POLICY, SEPARATED_DIAGRAM_POLICY
 from eth_harness.python_exam import validate_python_configuration
 from eth_harness.solver_mode_comparison import _public
 from eth_harness.storage import HarnessError
@@ -13,9 +13,8 @@ import test_solver_mode_comparison as probe_fixtures
 
 
 def diagram_policy():
-    choices = set(NUMBERED_POLICIES) - {NUMBERED_POLICY}
-    assert len(choices) == 1
-    return next(iter(choices))
+    assert SEPARATED_DIAGRAM_POLICY in NUMBERED_POLICIES
+    return SEPARATED_DIAGRAM_POLICY
 
 
 class SharedDiagramBatchProvenanceTests(unittest.TestCase):

@@ -82,8 +82,9 @@
   function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
   function assessmentConcurrencyLabel(assessment) { const units = gradingUnitLabel(assessment?.exam_score, "answers"); return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} ${units} graded simultaneously` : `${units === "answers" ? "Answers" : "Grading units"} graded sequentially`; }
-  function numberedGroups(run) { return ["markdown-numbered-groups-v1", "markdown-numbered-groups-diagrams-v2"].includes(run?.subquestion_plan?.policy); }
-  function sharedDiagramPlan(plan) { return plan?.policy === "markdown-numbered-groups-diagrams-v2"; }
+  function numberedGroups(run) { return run?.subquestion_plan?.policy === "markdown-numbered-groups-v1" || sharedDiagramPlan(run?.subquestion_plan); }
+  function inheritedFigurePlan(plan) { return plan?.policy === "markdown-numbered-groups-diagrams-v4"; }
+  function sharedDiagramPlan(plan) { return inheritedFigurePlan(plan) || ["markdown-numbered-groups-diagrams-v2", "markdown-numbered-groups-diagrams-v3"].includes(plan?.policy); }
   function pythonPipeline(pipeline) { return Object.hasOwn(PYTHON_MODELS, pipeline); }
   function pythonSelected() { return pythonPipeline($("solver-pipeline").value); }
   function pythonLabel(pipeline = $("solver-pipeline").value) { return PYTHON_LABELS[pipeline] || "Python"; }
@@ -1663,15 +1664,44 @@
     const coverage = plan.diagram_coverage || {};
     const unmapped = Array.isArray(coverage.unmapped_refs) ? [...new Set(coverage.unmapped_refs)] : [];
     const ambiguous = Array.isArray(coverage.ambiguous_refs) ? [...new Set(coverage.ambiguous_refs)] : [];
+    const inherited = inheritedFigurePlan(plan);
+    const selection = inherited || plan.policy === "markdown-numbered-groups-diagrams-v3" ? plan.source_selection : null;
+    const sourceBlocked = selection?.status === "blocked";
     const blocked = coverage.status === "blocked" || unmapped.length || ambiguous.length;
     section.append(element("h4", "", "Shared diagram context"));
-    section.append(element("p", blocked ? "inline-error" : "field-hint", blocked
+    section.append(element("p", blocked || sourceBlocked ? "inline-error" : "field-hint", sourceBlocked
+      ? "Solving has not started: question and solution boundaries need review. Uncertain material is withheld from solver inputs."
+      : blocked
       ? `Solving has not started: diagram mappings need review. ${unmapped.length} unmapped · ${ambiguous.length} ambiguous.`
       : descriptions.length ? `${descriptions.length} question ${descriptions.length === 1 ? "description is" : "descriptions are"} mapped to the saved subquestions.`
         : "No figure-description blocks were found in the question text."));
     if (Number.isInteger(coverage.excluded_count) && coverage.excluded_count > 0)
       section.append(element("p", "field-hint", `${coverage.excluded_count} solution ${coverage.excluded_count === 1 ? "description was" : "descriptions were"} excluded from solver context.`));
-    section.append(element("p", "field-hint", "Descriptions are copied verbatim from the question extraction. Shared and later figures can be attached to several subquestions, independently of earlier-answer dependencies."));
+    const exclusions = Array.isArray(selection?.excluded_ranges) ? selection.excluded_ranges.length : 0;
+    if (exclusions) section.append(element("p", "field-hint", `${exclusions} identified solution ${exclusions === 1 ? "region was" : "regions were"} excluded, including its text and linked images. These exclusions do not by themselves block solving.`));
+    section.append(element("p", "field-hint", inherited
+      ? "Each numbered subquestion inherits the figures in its parent problem and in shared context that applies to that problem. Only an explicit restriction validated against the source can narrow this scope. A problem without numbered subquestions stays together."
+      : "Descriptions are copied verbatim from the question extraction. Shared and later figures can be attached to several subquestions, independently of earlier-answer dependencies."));
+    if (inherited && plan.figure_exceptions?.length) {
+      const panel = element("details", "assessment-reference");
+      panel.append(element("summary", "", `Validated figure restrictions · ${plan.figure_exceptions.length}`));
+      for (const rule of plan.figure_exceptions) {
+        const parent = plan.questions?.find((q) => q.parent_id === rule.parent_id);
+        panel.append(element("p", "field-hint",
+          `Figure line ${rule.figure_line} · Parent ${parent?.problem || rule.parent_id} · Only ${rule.subproblems.join(", ")} · Evidence line ${rule.evidence_line}`));
+      }
+      section.append(panel);
+    }
+    if (inherited && coverage.outside_refs?.length) {
+      const panel = element("details", "assessment-reference");
+      panel.append(element("summary", "", `Descriptions outside selected ranges · ${coverage.outside_refs.length}`),
+        element("p", "field-hint", "These descriptions fall outside all problem and shared context ranges. They are omitted from solver inputs and do not block solving."));
+      for (const id of coverage.outside_refs) {
+        const lines = /^diagram_(\d+)_(\d+)$/.exec(id);
+        panel.append(element("p", "field-hint", lines ? `${id} · Source lines ${lines[1]}–${lines[2]}` : id));
+      }
+      section.append(panel);
+    }
     const byId = new Map(descriptions.map((description) => [description.id, description]));
     [...new Set([...unmapped, ...ambiguous])].forEach((id) => {
       const description = byId.get(id);
@@ -1689,7 +1719,8 @@
     if (!refs.length) section.append(element("p", "field-hint", "No diagram descriptions are attached to this subquestion."));
     refs.forEach((id) => {
       const description = byId.get(id);
-      if (description) section.append(diagramDescriptionDetails(description, `Diagram description · ${id}`));
+      if (description) section.append(diagramDescriptionDetails(description,
+        `${inheritedFigurePlan(plan) ? "Inherited figure" : "Diagram description"} · ${id}`));
       else section.append(element("p", "inline-error", "An attached diagram description is missing from this saved plan."));
     });
     if (refs.length) section.append(element("p", "field-hint", "Each referenced description is included once in each candidate’s input, the selection judge’s input when used, and the grader’s context. Python and answer formatting keep their existing roles."));
