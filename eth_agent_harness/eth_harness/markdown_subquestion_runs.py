@@ -19,7 +19,7 @@ from threading import Event
 
 from .grading_contracts import bounded_text
 from .image_assets import multimodal_content, validate_image_snapshots
-from .markdown_runs import MAX_SOLVER_CONCURRENCY, _label, _linked_images, _validated_images
+from .markdown_runs import MAX_SOLVER_CONCURRENCY, _label, _linked_images, _scoped_input_split, _validated_images
 from .question_solver import (PREPARATION_FIELDS, REQUEST_FIELDS, _object, _request,
                               request_totals, validate_request_record)
 from .storage import HarnessError
@@ -732,7 +732,7 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         store._write(record)
         return record["id"]
     try:
-        record["markdown_question_images"] = _linked_images(split, available)
+        record["markdown_question_images"] = _linked_images(_scoped_input_split(record), available)
     except HarnessError:
         error = "The linked problem diagrams could not be prepared. The subquestion plan was saved; no solver requests were sent. Adjust the diagrams and start a new run."
         record.update(markdown_question_images={group["id"]: [] for group in split["questions"]},
@@ -863,7 +863,7 @@ def _validate_formatted_result(record, question, result, context):
 def validate_subquestion_run(record):
     """Validate exact source plans, dependency histories and derived inventories."""
     from .exams import _validate_answers
-    from .markdown_splitter import validate_split
+    from .markdown_splitter import validate_split_metadata
     from .markdown_subquestions import materialize_metadata, validate_plan
     from .python_exam import python_counts, validate_python_configuration
     python_mode = validate_python_configuration(record, allow_unprepared=True)
@@ -902,12 +902,8 @@ def validate_subquestion_run(record):
     _validate_preparation(record.get("subquestion_preparation"), plan, record.get("subquestion_structuring_model"),
                           record.get("subquestions_reused_from"), record["id"])
     if split is not None:
-        validate_split(record["exam_markdown"], split)
-        expected = {"questions": [{key: question[key] for key in ("problem", "start_line", "end_line")}
-                                  for question in split["questions"]],
-                    "context_ranges": split["context_ranges"], "warnings": split["warnings"]}
-        if _object(record["question_preparation"]["raw_response"]) != expected:
-            raise HarnessError("The whole-problem split differs from its saved model response.")
+        validate_split_metadata(record["exam_markdown"], split,
+                                _object(record["question_preparation"]["raw_response"]))
     elif plan is not None or record.get("subquestion_preparation") is not None:
         raise HarnessError("Subquestions require a saved whole-problem split.")
     preflight = record.get("markdown_preflight_error")
@@ -936,7 +932,7 @@ def validate_subquestion_run(record):
         images = record.get("markdown_question_images")
         if not isinstance(images, dict) or set(images) != {group["id"] for group in split["questions"]}:
             raise HarnessError("Missing parent problem diagram snapshots.")
-        for group in split["questions"]:
+        for group in _scoped_input_split(record)["questions"]:
             for image in validate_image_snapshots(images[group["id"]]):
                 if "](" + image["path"] + ")" not in split["context"] + "\n" + group["markdown"]:
                     raise HarnessError("A diagram is not linked to its saved parent problem.")

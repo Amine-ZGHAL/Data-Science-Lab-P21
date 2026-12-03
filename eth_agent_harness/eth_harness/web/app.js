@@ -1569,6 +1569,7 @@
     panel.querySelector("summary>span").replaceChildren(document.createTextNode("Markdown problem responses "), element("small", "", pdfConcurrencyLabel(run)));
     const container = $("question-results"); container.replaceChildren();
     const split = run.markdown_split || {};
+    renderContextScopes(container, split);
     const preparation = run.question_preparation;
     const reused = preparation?.source === "cached";
     const questions = Array.isArray(split.questions) ? split.questions : [];
@@ -1632,6 +1633,16 @@
     record.append(element("pre", "markdown-source", preparation.raw_response || "No preparation response was saved."));
     return record;
   }
+  function renderContextScopes(container, split) {
+    if (!split.context_ranges?.length) return;
+    const panel = element("details", "assessment-reference");
+    panel.append(element("summary", "", "Questions sharing context and figures"));
+    for (const range of split.context_ranges) {
+      const scope = range.applies_to?.length ? range.applies_to.join(", ") : "All questions";
+      panel.append(element("p", "field-hint", `Lines ${range.start_line}–${range.end_line} · ${scope}`));
+    }
+    container.append(panel);
+  }
   function diagramDescriptionDetails(description, title = "Saved diagram description") {
     const details = element("details", "assessment-reference diagram-description");
     const location = [Number.isInteger(description.start_line) && Number.isInteger(description.end_line)
@@ -1640,6 +1651,8 @@
         ? `Source pages ${description.source_pages.join(", ")}` : null].filter(Boolean);
     details.append(element("summary", "", title));
     if (location.length) details.append(element("p", "field-hint", location.join(" · ")));
+    if (description.applies_to?.length) details.append(element("p", "field-hint",
+      `Shared by ${description.applies_to.join(", ")}`));
     details.append(element("pre", "markdown-source", description.text || "No description text was saved."));
     return details;
   }
@@ -1688,6 +1701,7 @@
     panel.querySelector("summary>span").replaceChildren(document.createTextNode(grouped ? "Numbered subquestion responses " : "Markdown subquestion responses "), element("small", "", pdfConcurrencyLabel(run)));
     const container = $("question-results"); container.replaceChildren();
     const plan = run.subquestion_plan || {}; const split = run.markdown_split || {};
+    renderContextScopes(container, split);
     const questions = Array.isArray(plan.questions) ? plan.questions : [];
     const byQuestion = new Map(questions.map((question) => [question.id, question]));
     const byResult = new Map((run.markdown_results || []).map((item) => [item.question_id, item]));

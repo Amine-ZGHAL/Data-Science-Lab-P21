@@ -5,7 +5,9 @@ import json
 import unittest
 
 from eth_harness.client import ClientError, Completion, EmptyAnswerError
-from eth_harness.markdown_splitter import MARKDOWN_SPLIT_SYSTEM, split_markdown, validate_split
+from eth_harness.markdown_splitter import (
+    MARKDOWN_SPLIT_SYSTEM, scope_split, split_markdown, validate_split, validate_split_metadata,
+)
 from eth_harness.question_solver import PREPARATION_FIELDS, validate_request_record
 from eth_harness.storage import HarnessError
 
@@ -113,6 +115,76 @@ class MarkdownSplitterTests(unittest.TestCase):
         split, record = split_markdown(FakeClient(completion(fence=True)), MARKDOWN)
         self.assertIsNotNone(split)
         self.assertEqual(record["status"], "ok")
+
+    def test_explicit_context_scopes_are_exact_and_detached(self):
+        data = metadata()
+        data["context_ranges"] = [{"start_line": 2, "end_line": 2, "applies_to": []},
+                                  {"start_line": 3, "end_line": 3, "applies_to": ["2"]}]
+        split, _ = split_markdown(FakeClient(completion(data)), MARKDOWN)
+        self.assertEqual(split["context"], LINES[1])
+        self.assertEqual(split["context_ranges"], data["context_ranges"])
+        checked = validate_split_metadata(MARKDOWN, split, data)
+        checked["context_ranges"][1]["applies_to"].append("1")
+        self.assertEqual(split["context_ranges"][1]["applies_to"], ["2"])
+        with self.assertRaises(HarnessError):
+            validate_split_metadata(MARKDOWN, checked, data)
+
+    def test_invalid_context_scopes_fail_without_echoing_labels(self):
+        for invalid in (None, "1", [1], [[]], ["1", "1"], ["Question 1"], ["PRIVATE_LABEL"]):
+            with self.subTest(invalid=invalid):
+                data = metadata()
+                data["context_ranges"][0]["applies_to"] = invalid
+                split, record = split_markdown(FakeClient(completion(data)), MARKDOWN)
+                self.assertIsNone(split)
+                self.assertIn("applies_to", record["error"])
+                self.assertNotIn("PRIVATE_LABEL", record["error"])
+
+    def test_numbered_group_heading_rejects_conflicting_assignments(self):
+        source = "**Section 3: Questions 24, 25**\nA toy box.\nQ24\nQ25\nQ26"
+        data = {"questions": [{"problem": str(i + 21), "start_line": i, "end_line": i}
+                              for i in range(3, 6)],
+                "context_ranges": [{"start_line": 1, "end_line": 2}], "warnings": []}
+        inferred, _ = split_markdown(FakeClient(completion(data)), source)
+        self.assertEqual(inferred["context_ranges"][0]["applies_to"], ["24", "25"])
+        self.assertEqual(inferred["context"], "")
+        for targets in (["24"], ["24", "26"], ["24", "25", "26"]):
+            data["context_ranges"][0]["applies_to"] = targets
+            split, record = split_markdown(FakeClient(completion(data)), source)
+            self.assertIsNone(split)
+            self.assertIn("conflicts", record["error"])
+            with self.assertRaisesRegex(HarnessError, "conflicts"):
+                validate_split(source, {**inferred, "context_ranges": data["context_ranges"]})
+        data["context_ranges"][0]["applies_to"] = ["25", "24"]
+        explicit, _ = split_markdown(FakeClient(completion(data)), source)
+        self.assertEqual(explicit["context_ranges"], data["context_ranges"])
+
+    def test_group_headings_scope_new_splits_without_rewriting_old_snapshots(self):
+        lines = ["Use meters.\r\n", "## **Questions 24 and 25**\r\n", "A box is red.\r\n",
+                 "For questions 6–7 use this table.\r\n", "|x|y|\r\n"]
+        labels = ["6", "Question 7", "Problem 24", "25", "26"]
+        source = "".join(lines) + "\n".join(labels)
+        data = {"questions": [{"problem": label, "start_line": i, "end_line": i}
+                              for i, label in enumerate(labels, 6)],
+                "context_ranges": [{"start_line": 1, "end_line": 5}], "warnings": []}
+        split, record = split_markdown(FakeClient(completion(data)), source)
+        self.assertEqual(json.loads(record["raw_response"]), data)
+        self.assertEqual(split["context"], lines[0])
+        self.assertEqual(split["context_ranges"], [
+            {"start_line": 1, "end_line": 1},
+            {"start_line": 2, "end_line": 3, "applies_to": ["Problem 24", "25"]},
+            {"start_line": 4, "end_line": 5, "applies_to": ["6", "Question 7"]},
+        ])
+        legacy = {**split, "context_ranges": data["context_ranges"], "context": "".join(lines)}
+        self.assertEqual(validate_split(source, legacy), legacy)
+        self.assertEqual(validate_split_metadata(source, legacy, data), legacy)
+        self.assertEqual(validate_split_metadata(source, split, data), split)
+        self.assertEqual(scope_split(source, legacy), split)
+        self.assertEqual(scope_split(source, split), split)
+        self.assertEqual(legacy["context_ranges"], [{"start_line": 1, "end_line": 5}])
+        data["context_ranges"][0]["applies_to"] = []
+        mislabeled, _ = split_markdown(FakeClient(completion(data)), source)
+        self.assertEqual(mislabeled["context"], lines[0])
+        self.assertEqual(mislabeled["context_ranges"][1:], split["context_ranges"][1:])
 
     def test_invalid_metadata_categories_do_not_leak_source_or_model_values(self):
         cases = []

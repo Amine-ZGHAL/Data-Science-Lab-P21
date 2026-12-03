@@ -203,6 +203,8 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
         fields |= {"diagram_refs"}
     diagrams = description_inventory(markdown, split) if policy == DIAGRAM_POLICY else None
     diagram_by_id = {item["id"]: item for item in diagrams["descriptions"]} if diagrams else {}
+    scoped_diagrams = {ref: set(item["parent_ids"]) for ref, item in diagram_by_id.items()
+                       if item.get("applies_to")}
     if policy == DIAGRAM_POLICY and isinstance(metadata, dict) and "ambiguous_diagram_refs" not in metadata:
         metadata = {**metadata, "ambiguous_diagram_refs": []}
     expected_metadata = {"questions", "warnings"} | ({"ambiguous_diagram_refs"} if diagrams is not None else set())
@@ -221,7 +223,10 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
         if (not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in diagram_by_id for ref in refs)
                 or len(set(refs)) != len(refs)):
             _fail("ambiguous_diagram_refs must contain distinct approved description IDs.")
-        ambiguous_diagram_refs = sorted(refs, key=lambda ref: diagram_by_id[ref]["start_line"])
+        # Frozen scope resolves target mapping only. Source-review blockers
+        # remain in the inventory and cannot be overridden by planner output.
+        ambiguous_diagram_refs = sorted(set(refs).difference(scoped_diagrams),
+                                        key=lambda ref: diagram_by_id[ref]["start_line"])
     by_parent, questions, previous_end = {}, [], 0
     for item in items:
         if (policy == DIAGRAM_POLICY and isinstance(item, dict)
@@ -240,7 +245,9 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
                     or len(set(refs)) != len(refs)
                     or any(ref in ambiguous_diagram_refs for ref in refs)):
                 _fail("diagram_refs must be distinct approved description IDs.")
-            diagram_refs = sorted(refs, key=lambda ref: diagram_by_id[ref]["start_line"])
+            assigned = set(refs).difference(scoped_diagrams)
+            assigned.update(ref for ref, owners in scoped_diagrams.items() if parent_id in owners)
+            diagram_refs = sorted(assigned, key=lambda ref: diagram_by_id[ref]["start_line"])
         bounds = _range({field: item[field] for field in _RANGE_FIELDS}, len(lines))
         if not parent["start_line"] <= bounds["start_line"] <= bounds["end_line"] <= parent["end_line"]:
             _fail("a subquestion range falls outside its parent problem.")
@@ -285,9 +292,14 @@ def _materialize(markdown, split, metadata, *, policy=POLICY):
         text = "".join(lines[bounds["start_line"] - 1:bounds["end_line"]])
         if not text.strip():
             _fail("a selected subquestion contains no text.")
-        context = "".join("".join(lines[value["start_line"] - 1:value["end_line"]]) for value in context_ranges)
+        # Keep planner ranges parent-local for raw-response reconstruction.
+        # Shared ranges come exclusively from the validated coarse split.
+        scoped_ranges = [value for value in split["context_ranges"]
+                         if parent["problem"] in value.get("applies_to", ())]
+        combined_ranges = sorted(scoped_ranges + context_ranges, key=lambda value: value["start_line"])
+        context = "".join("".join(lines[value["start_line"] - 1:value["end_line"]]) for value in combined_ranges)
         pages = set(_source_pages(lines, bounds["start_line"], bounds["end_line"]))
-        for value in context_ranges:
+        for value in combined_ranges:
             pages.update(_source_pages(lines, value["start_line"], value["end_line"]))
         for ref in diagram_refs:
             pages.update(diagram_by_id[ref]["source_pages"])
@@ -497,6 +509,10 @@ def prepare_subquestions(root, markdown, split, *, client_factory, origin_run_id
             data["lines"] = [line for line in data["lines"] if not any(
                 item["start_line"] <= line["line_number"] <= item["end_line"] for item in blocked)]
             system = MARKDOWN_DIAGRAM_GROUP_SYSTEM
+        if any(item.get("applies_to") for item in data.get("diagram_descriptions", [])):
+            system += ("\nDescriptions with applies_to have a fixed assignment. They are automatically "
+                       "attached to every target of the listed parents only. Leave those IDs out of "
+                       "diagram_refs and ambiguous_diagram_refs. Map all other descriptions as usual.\n")
         response = _request(client, [{"role": "system", "content": system},
                                      {"role": "user", "content": json.dumps(data, ensure_ascii=False, allow_nan=False)}], None)
         response["source"] = "model"

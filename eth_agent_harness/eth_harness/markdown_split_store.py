@@ -16,7 +16,7 @@ import threading
 import uuid
 
 from .grading_contracts import bounded_text
-from .markdown_splitter import validate_split
+from .markdown_splitter import scope_split, validate_split_metadata
 from .question_solver import PREPARATION_FIELDS, _object, validate_request_record
 from .storage import HarnessError, strict_json
 
@@ -54,12 +54,7 @@ def _validate_created(markdown, value):
         return deepcopy(value)
     if preparation["status"] != "ok" or preparation["finish_reason"] != "stop":
         raise HarnessError("Only successful Markdown boundaries can be reused.")
-    split = validate_split(markdown, value["split"])
-    metadata = {"questions": [{key: question[key] for key in ("problem", "start_line", "end_line")}
-                              for question in split["questions"]],
-                "context_ranges": split["context_ranges"], "warnings": split["warnings"]}
-    if _object(preparation["raw_response"]) != metadata:
-        raise HarnessError("The Markdown boundary request does not match its saved split.")
+    split = validate_split_metadata(markdown, value["split"], _object(preparation["raw_response"]))
     return {**deepcopy(value), "split": split}
 
 
@@ -187,13 +182,14 @@ class MarkdownSplitStore:
             with self._locked(source_hash) as directory:
                 saved = self._read(directory, name, markdown, source_hash)
                 if saved is not None:
-                    return deepcopy(saved), True
+                    return {**deepcopy(saved), "split": scope_split(markdown, saved["split"])}, True
                 created = _validate_created(markdown, create())
                 entry = {**created, "schema_version": SCHEMA_VERSION, "policy": POLICY,
                          "source_sha256": source_hash,
                          "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds")}
                 if entry["split"] is not None:
                     self._write(directory, name, entry)
+                    entry["split"] = scope_split(markdown, entry["split"])
                 return deepcopy(entry), False
         except OSError:
             raise HarnessError("Cannot safely read or save shared Markdown boundaries locally.") from None

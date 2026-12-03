@@ -81,6 +81,19 @@ def parse_description_blocks(markdown):
     return result
 
 
+def description_ownership(start, end, parents, shared):
+    """Only an explicitly scoped shared range prescribes target assignments."""
+    for item in shared:
+        if item["start_line"] <= start <= end <= item["end_line"]:
+            labels = item.get("applies_to")
+            if labels:
+                return {"parent_ids": [parent["id"] for parent in parents if parent["problem"] in labels],
+                        "applies_to": list(labels)}
+            return {"parent_ids": [parent["id"] for parent in parents]}
+    return {"parent_ids": [item["id"] for item in parents
+                           if item["start_line"] <= start <= end <= item["end_line"]]}
+
+
 def description_inventory(markdown, split):
     """Keep only whole nonsolution blocks in the approved coarse split."""
     parents, shared = split["questions"], split["context_ranges"]
@@ -94,16 +107,14 @@ def description_inventory(markdown, split):
             if overlap:
                 ambiguous.append(block["id"])
             continue
-        owners = [item["id"] for item in parents if item["start_line"] <= start <= end <= item["end_line"]]
-        if any(item["start_line"] <= start <= end <= item["end_line"] for item in shared):
-            owners = [item["id"] for item in parents]
-        if not owners:
+        ownership = description_ownership(start, end, parents, shared)
+        if not ownership["parent_ids"]:
             # Unselected text might be missing context or a private solution.
             # Report its location without importing it into the model prompt.
             ambiguous.append(block["id"])
             continue
         descriptions.append({key: deepcopy(value) for key, value in block.items() if key != "solution"})
-        descriptions[-1]["parent_ids"] = owners
+        descriptions[-1].update(ownership)
     return {"descriptions": descriptions, "ambiguous_refs": ambiguous, "excluded_count": excluded}
 
 

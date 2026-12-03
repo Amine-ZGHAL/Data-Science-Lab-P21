@@ -14,7 +14,8 @@ from unittest.mock import Mock
 
 from eth_harness.client import ClientError, Completion
 from eth_harness.markdown_splitter import split_markdown
-from eth_harness.markdown_subquestions import (MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM,
+from eth_harness.markdown_subquestions import (DIAGRAM_POLICY,
+                                              MARKDOWN_SUBQUESTION_SYSTEM, MARKDOWN_NUMBERED_GROUP_SYSTEM,
                                               POLICY, NUMBERED_POLICY, MarkdownSubquestionStore,
                                               materialize_metadata, metadata_from_plan, prepare_subquestions,
                                               validate_plan)
@@ -76,6 +77,38 @@ class MarkdownSubquestionTests(unittest.TestCase):
         client = client or Client()
         return prepare_subquestions(self.root, markdown, self.split if split is None else split,
                                     client_factory=lambda: client, origin_run_id=run)
+
+    def test_scoped_figure_and_givens_follow_every_target_of_only_the_named_parents(self):
+        markdown = ("Use SI units.\n<!-- PDF page 1 -->\n1.1 Count.\n1.2 Sum.\n"
+                    "2.1 Compare.\n3.1 Subtract.\n<!-- PDF page 2 -->\nUse n = 7.\n"
+                    "> Figure description: A square.\n")
+        boundaries = {"questions": [{"problem": "1", "start_line": 2, "end_line": 4},
+                                    {"problem": "2", "start_line": 5, "end_line": 5},
+                                    {"problem": "3", "start_line": 6, "end_line": 6}],
+                      "context_ranges": [{"start_line": 1, "end_line": 1, "applies_to": []},
+                                         {"start_line": 7, "end_line": 9, "applies_to": ["1", "3"]}],
+                      "warnings": []}
+        split = split_markdown(Client(boundaries), markdown)[0]
+        ref = "diagram_9_9"
+        # Deliberately assign the figure only to the unrelated parent.
+        raw = {"questions": [
+            {"parent_id": "md_" + label[0], "subproblem": label, "answer_labels": [""],
+             "start_line": line, "end_line": line, "context_ranges": [], "depends_on": [],
+             "diagram_refs": [ref] if label == "2.1" else []}
+            for line, label in enumerate(("1.1", "1.2", "2.1", "3.1"), 3)], "warnings": []}
+        plan = materialize_metadata(markdown, split, raw, policy=DIAGRAM_POLICY)
+        self.assertEqual(split["context"], "Use SI units.\n")
+        self.assertEqual(plan["diagram_descriptions"][0]["parent_ids"], ["md_1", "md_3"])
+        self.assertEqual(plan["diagram_coverage"]["status"], "complete")
+        for question in plan["questions"]:
+            scoped = question["problem"] in ("1", "3")
+            self.assertEqual("Use n = 7." in question["context"], scoped)
+            self.assertEqual(question["diagram_refs"], [ref] if scoped else [])
+            self.assertEqual(question["source_pages"], [1, 2] if scoped else [1])
+        self.assertEqual(validate_plan(markdown, split, plan), plan)
+        plan["questions"][0]["diagram_refs"] = []
+        with self.assertRaises(HarnessError):
+            validate_plan(markdown, split, plan)
 
     def test_one_numbered_source_only_request_materializes_exact_subparts_and_dependencies(self):
         client = Client()

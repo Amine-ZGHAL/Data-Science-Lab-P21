@@ -68,6 +68,22 @@ def _validated_images(image_inventory):
     return available
 
 
+def _scoped_input_split(record):
+    """Attach restricted context to its named problems without changing saved boundaries."""
+    split = record["markdown_split"]
+    scoped = [r for r in split["context_ranges"] if r.get("applies_to")]
+    if not scoped:
+        return split
+    lines = record["exam_markdown"].splitlines(keepends=True)
+    projected = deepcopy(split)
+    for group in projected["questions"]:
+        parts = ["".join(lines[r["start_line"] - 1:r["end_line"]])
+                 for r in scoped if group["problem"] in r["applies_to"]]
+        if parts:
+            group["markdown"] = "\n".join([*parts, group["markdown"]])
+    return projected
+
+
 def _linked_images(split, available):
     """Select only inventory-backed links retained in this problem/shared text."""
     return {question["id"]: validate_image_snapshots([
@@ -77,7 +93,7 @@ def _linked_images(split, available):
 
 
 def _inventory(record):
-    split = record["markdown_split"]
+    split = _scoped_input_split(record)
     by_id = {item["question_id"]: item for item in record["markdown_results"]}
     questions, images, groups, statuses = [], {}, {}, {}
     for group in split["questions"]:
@@ -244,7 +260,8 @@ def run_markdown(store, record, solver_client, splitter_client=None, *, preparat
     workers = min(concurrency, len(split["questions"]))
     record["solver_concurrency"] = workers
     try:
-        record["markdown_question_images"] = _linked_images(split, available_images)
+        inputs = _scoped_input_split(record)
+        record["markdown_question_images"] = _linked_images(inputs, available_images)
     except HarnessError:
         # Aggregate image limits are per problem, so they can only be checked
         # after boundaries exist. Keep the exact split as a readable failed run.
@@ -272,7 +289,7 @@ def run_markdown(store, record, solver_client, splitter_client=None, *, preparat
         def fill_slots():
             nonlocal next_index
             while len(pending) < workers and next_index < len(split["questions"]):
-                group = split["questions"][next_index]
+                group = inputs["questions"][next_index]
                 future = executor.submit(_solve, solver_client, split, group,
                                          record["markdown_question_images"][group["id"]], record.get("budget"))
                 pending[future] = next_index
@@ -307,7 +324,7 @@ def retry_markdown_question(store, record, client, *, question_id, progress=None
     """Replace one saved whole-problem request; retain all other answers/marks."""
     if record.get("markdown_preflight_error") is not None:
         raise HarnessError("This saved Markdown split has incomplete diagram preparation. Adjust the diagrams and start a new run before solving.")
-    group = next((item for item in record["markdown_split"]["questions"] if item["id"] == question_id), None)
+    group = next((item for item in _scoped_input_split(record)["questions"] if item["id"] == question_id), None)
     if group is None:
         raise HarnessError("Select a problem from this saved Markdown split.")
     previous_items = deepcopy(record["grading"]["items"])
@@ -399,7 +416,7 @@ def validate_markdown_run(record):
         mapping = record.get("markdown_question_images")
         if not isinstance(mapping, dict) or set(mapping) != {group["id"] for group in groups}:
             raise HarnessError("Missing Markdown problem diagram snapshots.")
-        for group in groups:
+        for group in _scoped_input_split(record)["questions"]:
             images = validate_image_snapshots(mapping[group["id"]])
             if any("](" + image["path"] + ")" not in split["context"] + "\n" + group["markdown"] for image in images):
                 raise HarnessError("A saved diagram is not linked to its Markdown problem.")

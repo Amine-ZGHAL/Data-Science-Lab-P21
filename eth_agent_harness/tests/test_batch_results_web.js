@@ -313,7 +313,7 @@ function questionView() {
     vm.runInContext(declaration[0], context);
   }
   for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "sharedDiagramPlan", "formattingRetry", "executionLabel", "markdownRunPreparation",
-    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "diagramDescriptionDetails", "diagramContextOverview", "attachedDiagramContext", "renderMarkdownSubquestionResults", "refreshState"]) {
+    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderContextScopes", "diagramDescriptionDetails", "diagramContextOverview", "attachedDiagramContext", "renderMarkdownSubquestionResults", "refreshState"]) {
     const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
     assert.ok(start >= 0, `Missing app function ${name}`);
     const rest = source.slice(start + 1);
