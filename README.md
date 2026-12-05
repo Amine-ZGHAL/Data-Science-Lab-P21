@@ -54,17 +54,28 @@ that a provider request will avoid timing out. Requests have no local socket tim
 or response-size cap. HTTP 429 cooldowns are handled by the shared request gate;
 non-429 failures follow the selected run or batch retry policy.
 
-All input formats share the same grading preparation: the grader first reads
-printed subpart maxima and marking instructions from saved question text/images
-and any available official solution text/pages, including solution PDFs attached
-after solving. This adds one grader request per problem, sequentially before
-parallel answer grading starts. Explicit maxima
-become numeric grading criteria; your existing rubrics are preserved. If no official
+Numbered Markdown runs with a matching official solution PDF
+use **one preparation request per exam**. The structuring model sees the
+question labels and source material, compact images of all solution pages and
+any solution boundaries Python could identify from printed headings. Those
+boundaries stay fixed. The model supplies the other crop coordinates, printed
+points and scoring instructions by subquestion ID. Python locates rules on
+separate pages by matching the quoted instructions to the PDF text where
+possible. It crops the original pages and attaches each rule only to the
+labels it covers. The structuring model sees no solver answers.
+Python saves the crops with the points. A matching cached result needs **zero preparation requests**.
+The three grading votes per question are separate. Check the crop boundaries
+and point evidence when accuracy matters. Valid coordinates and IDs alone do
+not establish that the content is correct.
+
+Older runs, manually attached pages and runs without automatic solution PDF
+matching keep the existing grader pass to read printed marks by problem.
+Explicit maxima become numeric grading criteria. Supplied rubrics are preserved. If no official
 points are known, provisional equal weighting is available. Partially known point
 allocations keep scores incomplete, and conflicting allocations make them unavailable.
 A problem total is never copied to every subpart. Reading details and warnings are saved with
 the assessment. Start a new assessment to use this on an older run or after
-attaching solution pages; existing assessments and retries keep their frozen materials.
+attaching solution pages. Existing assessments and retries keep their frozen materials.
 
 Optionally preload that folder with `ui --pdf-folder /absolute/path/to/pdfs`.
 

@@ -28,7 +28,7 @@ from .grade_acceptance import accept_grader_score as accept_saved_grader_score
 from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
 from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
-from .grading_preparation import prepare_marking
+from .grading_preparation import apply_joint_marking, prepare_marking
 from .request_limiter import RateLimitedClient, RequestLimiter
 from .shared_request_schedule import SharedRequestSchedule
 from .grading_adapters import apply_test_answers, build_cases
@@ -532,21 +532,34 @@ class UIApp:
                         else "Preparing the selected answers for majority grading")
             client = self._limited_client(make_client(self.root, "grader", model=model.strip() or None), job_id)
             grading_materials, grading_cases = materials, cases
+            marking = None
             if use_solution_pdf:
                 from .solution_pdf_preparation import prepare_run_solution_pdf, apply_run_solution_pdf
-                prepare_run_solution_pdf(
+                combined = run.get("answer_formatting_policy") == ANSWER_FORMATTING_POLICY
+                solution = prepare_run_solution_pdf(
                     self.root, run, self.pdf_library,
                     lambda: self._limited_client(make_client(self.root, "structuring"), job_id),
                     progress=lambda stage: self._stage(job_id, stage),
+                    **({"combined": True} if combined else {}),
                     **({"filename_map": self.solution_filename_map} if self.solution_filename_map else {}))
+                if combined:
+                    from .solution_pdf_preparation import read_joint_marking
+                    marking = read_joint_marking(self.root, run)
+                    if marking is None and not solution["reused"]:
+                        raise HarnessError("The official solution split is missing its printed points.")
                 grading_cases = apply_run_solution_pdf(self.root, run, grading_cases)
                 grading_materials = [{**material, "reference_solution": ""}
                                      for material in grading_materials]
             inventory = plan["inventory"] if plan else None
             metadata = {}
-            prepared = prepare_marking(run, grading_materials, grading_cases, inventory, client,
-                                       questions=bundle["questions"] if bundle else None,
-                                       progress=lambda stage: self._stage(job_id, stage))
+            if marking is not None:
+                prepared = apply_joint_marking(grading_materials, grading_cases, inventory, marking,
+                                               reused=solution["reused"])
+            else:
+                # Question-only materials and frozen crop-only maps retain their original reader.
+                prepared = prepare_marking(run, grading_materials, grading_cases, inventory, client,
+                                           questions=bundle["questions"] if bundle else None,
+                                           progress=lambda stage: self._stage(job_id, stage))
             grading_materials, grading_cases = prepared["materials"], prepared["cases"]
             inventory = prepared["inventory"]
             if prepared["marking"] is not None:

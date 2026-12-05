@@ -651,17 +651,46 @@ an earlier unfinished-answer recovery. It preserves completed grades and frozen
 references, updates the batch results, and retains every answer's existing retry
 allowance. Repeated requests while that recovery is active do not launch duplicates.
 
+### Official solution PDFs and printed points
+
+The app matches the exact `Exam_<id>_sol.pdf` filename or a pair from
+`--solution-map`. A missing or ambiguous match blocks preparation.
+
+For numbered Markdown runs, **one request per exam** goes to
+`SWISSAI_STRUCTURING_MODEL` before the grading votes.
+
+1. Python sends the question IDs, printed labels and question source material,
+   plus compact overview sheets covering all solution PDF pages. It fixes
+   solution boundaries where it can identify the numbered headings reliably.
+   Solver answers are excluded.
+2. The model uses `"regions":"proposal"` for fixed boundaries and supplies
+   PDF page numbers and crop boxes for the remaining problems. It returns each
+   subquestion's printed point limit, evidence and marking instructions.
+   A whole-problem total is recorded separately. For scoring instructions
+   elsewhere in the PDF, including covers and appendices, `grading_context`
+   lists the page and crop, verbatim instruction and targets (`"all"` or
+   specific subquestion IDs).
+3. Python looks for a unique match for each quoted instruction in the
+   normalized PDF text. If it cannot locate the instruction, it uses valid
+   model coordinates and flags the scoring crop for review. Python checks
+   the assignments, coordinates and point limits, then cuts the crops from
+   the original pages rendered at 144 dpi. Each subquestion receives
+   its own point limit, its problem's solution images and any applicable
+   scoring crops, even when no individual point limit is printed. No separate
+   grader call reads the points. Valid boxes and matching IDs cannot prove that
+   the model kept every line, selected the right problem or read the marks correctly.
+
+The app saves crops and points together. Reusing a matching snapshot costs
+**zero preparation requests**. The cache key includes the exam and solution
+hashes, question text, labels and preparation policy. New snapshots use
+`official-solution-problems-points-v4`. Existing runs and their continuations
+keep their original snapshots, including any scoring crops and target IDs.
+Legacy crop-only maps retain the separate printed-point reader.
+
 Existing comparisons can be upgraded to official PDF solutions after solving.
-The app matches each exam's filename metadata to the exact
-`exams/Exam_<id>_sol.pdf` filename; ambiguous or missing matches need attention.
-The dedicated `SWISSAI_STRUCTURING_MODEL` locates each problem's solution regions,
-including continuations, and the app crops them into separate reference files.
-These mappings and crops are cached for reuse across models. Each grading request
-receives only its problem's solution crops, including related subparts; adjacent
-problems on the same page are excluded. The solver is not rerun. All usable saved runs
-get new assessments under the same reference policy, while earlier assessments
-remain in history. If a server update is needed during a comparison, let active
-work finish before restarting and applying the upgrade.
+The solver is not rerun. Usable saved runs get new assessments and earlier
+assessments stay in history. Let active work finish before restarting a server
+to load an update.
 
 ### Original PDF pages, without the extractor
 
@@ -699,16 +728,16 @@ mapped official solution pages using the existing three-vote pipeline. Without
 solution pages, reference-free grading remains available. Manual review and
 custom-answer tests work as before.
 
-All exam formats use the same grading preparation. The grader reads printed
-subpart maxima and marking instructions from saved question text/images and
-available official solution text/pages, including solution PDFs attached after
-solving. This adds one reading request per problem, sequentially before parallel
-answer grading starts. The reading pass sees no candidate answers and makes no
-new solver request. Official solutions remain grader-only. Each explicit subpart
-maximum becomes a numeric rubric criterion
-for the existing three-vote grading. Supplied rubrics are preserved; conflicting
-printed totals are flagged. A parent problem total is counted once and retained
-even when its subparts do not account for all its points: a 10-point problem with
+For manually attached pages, direct PDF runs, structured JSON, legacy
+Markdown and runs without automatic solution PDF matching, the grader reads
+printed marks from the available question and solution material in a separate
+request per problem with usable sources. It sees no candidate answers during
+this step.
+
+Both preparation paths turn explicit subpart maxima into numeric rubric
+criteria and preserve supplied rubrics. Conflicting printed totals are flagged.
+A parent problem total is counted once and retained
+even when its subparts do not account for all its points. A 10-point problem with
 only 2- and 6-point subparts remains an incomplete subtotal out of 10, never 8/8.
 Missing allocations are not invented, and incomplete allocations have no exam
 percentage. Unsupported or conflicting allocations make the score unavailable.
@@ -963,8 +992,10 @@ Code boundaries are deliberately small:
 
 - `grading_adapters.py`: converts question sources and labelled solver answers
   into a common case; replace adapters when either input format changes.
-- `grading_preparation.py`: reads printed marks and instructions from question
-  and official solution text/images for every input format before voting.
+- `joint_solution_preparation.py` requests solution regions and printed marks
+  together. `solution_pdf_preparation.py` crops and stores official references.
+- `grading_preparation.py` applies the saved points and retains the separate
+  reader for other grading paths.
 - `structured_exams.py`: validates question/reference documents, renders solver
   inputs, and matches questions to answers for grading.
 - `question_solver.py`: makes isolated structured-question solver requests

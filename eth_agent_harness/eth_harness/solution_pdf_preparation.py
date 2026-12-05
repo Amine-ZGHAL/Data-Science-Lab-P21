@@ -16,7 +16,7 @@ import uuid
 
 from .grading_adapters import StructuredAnswerAdapter
 from .grading_contracts import bounded_text, validate_case
-from .image_assets import validate_image_snapshots
+from .image_assets import MAX_QUESTION_IMAGES, validate_image_snapshots
 from .markdown_split_store import MarkdownSplitStore, _private_directory, _regular_private
 from .pdf_runs import _answer_label, _validate_pages, validate_document
 from .question_solver import _object, _request
@@ -26,6 +26,10 @@ from .structured_exams import validate_questions
 
 
 POLICY = "official-solution-problems-v1"
+COMBINED_POLICY = "official-solution-problems-points-v4"
+_SCOPED_POLICIES = ("official-solution-problems-points-v3", COMBINED_POLICY)
+_COMBINED_POLICIES = ("official-solution-problems-points-v2", *_SCOPED_POLICIES)
+_FROZEN_POLICIES = (POLICY, *_COMBINED_POLICIES)
 MAX_SOLUTION_FILENAME_MAP_BYTES = 256 * 1024
 _FIELDS = {"policy", "key", "document", "inventory", "problems", "structuring_model", "api_calls"}
 _PROBLEM_FIELDS = {"problem_id", "problem", "question_ids", "subproblems", "regions", "images", "pdf_path"}
@@ -131,45 +135,77 @@ def _groups(inventory):
     return list(groups.values())
 
 
-def _assignments(value, groups, allowed_pages, *, complete):
-    known = {item["problem_id"] for item in groups}
+def _ordered_regions(regions, allowed_pages, seen, *, targets=None):
+    grading = targets is not None
+    fields = {"page", "bbox", "question_ids"} if grading else {"page", "bbox"}
+    local = set()
+    for region in regions:
+        if (not isinstance(region, dict) or set(region) != fields
+                or type(region["page"]) is not int or region["page"] not in allowed_pages
+                or not isinstance(region["bbox"], list) or len(region["bbox"]) != 4
+                or any(not finite_number(number) or not 0 <= number <= 1 for number in region["bbox"])):
+            raise HarnessError("Solution crop coordinates must use supplied pages and normalized image bounds.")
+        if grading:
+            ids = region["question_ids"]
+            if (not isinstance(ids, list) or not ids
+                    or any(not isinstance(q, str) or q not in targets for q in ids)
+                    or len(set(ids)) != len(ids)):
+                raise HarnessError("A grading instruction crop must name distinct targets in its own problem.")
+        left, top, right, bottom = region["bbox"]
+        if not (left < right and top < bottom):
+            raise HarnessError("Solution image regions must have positive width and height.")
+        on_page = seen.setdefault(region["page"], {})
+        box = tuple(region["bbox"])
+        # Only an identical, explicitly shared scoring crop may be reused.
+        location = (region["page"], box)
+        if location in local:
+            raise HarnessError("Duplicate crop region within a problem.")
+        local.add(location)
+        if grading and on_page.get(box):
+            continue
+        for a, b, c, d in on_page:
+            if min(right, c) > max(left, a) and min(bottom, d) > max(top, b):
+                raise HarnessError("Official solution crop regions overlap; keep problems separate before grading.")
+        on_page[box] = grading
+    return sorted(deepcopy(regions), key=lambda region: region["page"])
+
+
+def _all_regions(item):
+    """Keep standalone scoring instructions after the worked solution."""
+    return item["regions"] + item.get("grading_regions", [])
+
+
+def _assignments(value, groups, allowed_pages, *, complete, allow_grading=False):
+    known = {item["problem_id"]: item for item in groups}
     if not isinstance(value, list) or len(value) > len(known):
         raise HarnessError("The solution PDF split has an invalid assignment list.")
-    selected, all_regions = {}, []
+    selected, seen = {}, {}
+    permitted = {"problem_id", "regions"} | ({"grading_regions"} if allow_grading else set())
     for item in value:
-        if (not isinstance(item, dict) or set(item) != {"problem_id", "regions"}
-                or not isinstance(item["problem_id"], str) or item["problem_id"] not in known
-                or item["problem_id"] in selected or not isinstance(item["regions"], list)
-                or not 1 <= len(item["regions"]) <= 8):
+        if (not isinstance(item, dict) or set(item) - permitted
+                or not isinstance(item.get("problem_id"), str) or item["problem_id"] not in known
+                or item["problem_id"] in selected or not isinstance(item.get("regions"), list)
+                or not item["regions"] or not isinstance(item.get("grading_regions", []), list)
+                or len(_all_regions(item)) > MAX_QUESTION_IMAGES):
             raise HarnessError("Each mapped solution problem needs a known ID and one to eight image regions.")
-        regions = []
-        for region in item["regions"]:
-            if (not isinstance(region, dict) or set(region) != {"page", "bbox"}
-                    or type(region["page"]) is not int or region["page"] not in allowed_pages
-                    or not isinstance(region["bbox"], list) or len(region["bbox"]) != 4
-                    or any(not finite_number(number) or not 0 <= number <= 1 for number in region["bbox"])):
-                raise HarnessError("Solution crop coordinates must use supplied pages and normalized image bounds.")
-            left, top, right, bottom = region["bbox"]
-            if not (left < right and top < bottom):
-                raise HarnessError("Solution image regions must have positive width and height.")
-            for previous in all_regions:
-                a, b, c, d = previous["bbox"]
-                if (previous["page"] == region["page"] and min(right, c) > max(left, a)
-                        and min(bottom, d) > max(top, b)):
-                    raise HarnessError("Official solution crop regions overlap; keep problems separate before grading.")
-            regions.append(deepcopy(region))
-            all_regions.append(region)
-        # Keep reading order within a page, with continuations in PDF order.
-        selected[item["problem_id"]] = sorted(regions, key=lambda region: region["page"])
-    if complete and set(selected) != known:
+        result = {"problem_id": item["problem_id"],
+                  "regions": _ordered_regions(item["regions"], allowed_pages, seen)}
+        if item.get("grading_regions"):
+            targets = set(known[item["problem_id"]]["question_ids"])
+            result["grading_regions"] = _ordered_regions(item["grading_regions"], allowed_pages, seen, targets=targets)
+        selected[item["problem_id"]] = result
+    if complete and selected.keys() != known.keys():
         raise HarnessError("The official solution PDF could not be matched to every problem. Check its split before grading.")
-    return [{"problem_id": item["problem_id"], "regions": selected[item["problem_id"]]}
-            for item in groups if item["problem_id"] in selected]
+    return [selected[item["problem_id"]] for item in groups if item["problem_id"] in selected]
 
 
-def _key(run, document, inventory):
+def _key(run, document, inventory, policy=POLICY):
     _, digest = _identity(run)
-    data = {"policy": POLICY, "exam_sha256": digest, "solution_sha256": document["sha256"], "inventory": inventory}
+    data = {"policy": policy, "exam_sha256": digest, "solution_sha256": document["sha256"], "inventory": inventory}
+    if policy in _COMBINED_POLICIES:
+        # Identical labels can have different question text under a revised plan.
+        data["questions"] = run["solver_questions"]["questions"]
+        data["context"] = run["solver_questions"].get("context")
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
@@ -206,28 +242,42 @@ def _crop(image, region, path):
                                      "mime_type": "image/png", "data_url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}])[0]
 
 
-def _validate_entry(value, key, document, inventory):
-    if (not isinstance(value, dict) or set(value) != _FIELDS or value["policy"] != POLICY
+def _validate_entry(value, key, document, inventory, policy=POLICY):
+    fields = _FIELDS | {"printed_marking"} if policy in _COMBINED_POLICIES else _FIELDS
+    if (not isinstance(value, dict) or set(value) != fields or value["policy"] != policy
             or value["key"] != key or value["document"] != document or value["inventory"] != inventory
             or not bounded_text(value["structuring_model"], 512)
             or type(value["api_calls"]) is not int or value["api_calls"] < 1
             or not isinstance(value["problems"], list)):
         raise HarnessError("The saved official solution split is stale or damaged.")
     groups = _groups(inventory)
+    if policy in _COMBINED_POLICIES:
+        from .grading_preparation import JOINT_POLICY, validate_marking
+        marking = validate_marking(value["printed_marking"])
+        by_id = {batch["batch_id"]: {q["question_id"] for q in batch["questions"]}
+                 for batch in marking["batches"]}
+        if (value["api_calls"] != 1 or marking["policy"] != JOINT_POLICY
+                or sum(batch["api_calls"] for batch in marking["batches"]) != 1
+                or by_id != {group["problem_id"]: set(group["question_ids"]) for group in groups}):
+            raise HarnessError("The saved printed points do not match their official solution split.")
     if len(value["problems"]) != len(groups):
         raise HarnessError("The saved official solution split is missing a problem.")
+    allow_grading = policy in _SCOPED_POLICIES
+    optional = {"grading_regions"} if allow_grading else set()
     for problem, group in zip(value["problems"], groups):
-        if (not isinstance(problem, dict) or set(problem) != _PROBLEM_FIELDS
+        if (not isinstance(problem, dict) or set(problem) - optional != _PROBLEM_FIELDS
                 or any(problem[field] != group[field] for field in group)
                 or problem["pdf_path"] != _pdf_path(key, group["problem_id"])):
             raise HarnessError("Invalid saved solution problem identity.")
         images = validate_image_snapshots(problem["images"])
-        if (not isinstance(problem["regions"], list) or len(images) != len(problem["regions"])
+        if (not isinstance(problem["regions"], list) or not isinstance(problem.get("grading_regions", []), list)
+                or len(images) != len(_all_regions(problem))
                 or [image["path"] for image in images] != [_image_path(key, group["problem_id"], index)
                                                             for index in range(1, len(images) + 1)]):
             raise HarnessError("The saved solution crops do not match their problem.")
-    _assignments([{field: problem[field] for field in ("problem_id", "regions")} for problem in value["problems"]],
-                 groups, set(range(1, document["page_count"] + 1)), complete=True)
+    _assignments([{field: problem[field] for field in ("problem_id", "regions", "grading_regions") if field in problem}
+                  for problem in value["problems"]],
+                 groups, set(range(1, document["page_count"] + 1)), complete=True, allow_grading=allow_grading)
     return deepcopy(value)
 
 
@@ -290,14 +340,14 @@ class SolutionPdfMapStore(MarkdownSplitStore):
                 for image in opened:
                     image.close()
 
-    def resolve(self, key, document, inventory, create):
+    def resolve(self, key, document, inventory, create, *, policy=POLICY):
         try:
             with self._locked(key) as directory:
                 name = key + ".json"
                 saved = _read_json(directory, name)
                 if saved is not None:
-                    return _validate_entry(saved, key, document, inventory), True
-                entry = _validate_entry(create(), key, document, inventory)
+                    return _validate_entry(saved, key, document, inventory, policy), True
+                entry = _validate_entry(create(), key, document, inventory, policy)
                 self._artifacts(entry)
                 self._write(directory, name, entry)
                 return entry, False
@@ -313,7 +363,7 @@ class _RunBindings(MarkdownSplitStore):
         self.area = self.root / "results" / "solution_pdf_runs"
 
 
-def _answer_assignments(run, inventory, groups):
+def _answer_assignments(run, inventory, groups, *, include_target=False):
     by_id = {item["question_id"]: item for item in inventory}
     group_by_question = {identifier: group["problem_id"] for group in groups for identifier in group["question_ids"]}
     selected, seen = [], set()
@@ -325,11 +375,57 @@ def _answer_assignments(run, inventory, groups):
         if (question is None or _answer_label(question) != _answer_label(answer) or question["question_id"] in seen):
             raise HarnessError("A saved answer cannot be matched uniquely to its official solution problem.")
         seen.add(question["question_id"])
-        selected.append({"answer_id": answer["id"], "problem_id": group_by_question[question["question_id"]]})
+        assignment = {"answer_id": answer["id"], "problem_id": group_by_question[question["question_id"]]}
+        if include_target:
+            assignment["target_id"] = question["question_id"]
+        selected.append(assignment)
     return selected
 
 
-def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, *, filename_map=None):
+def _split_legacy(library, document, groups, client, progress):
+    page_images, combined, calls = {}, {}, 0
+    for first in range(1, document["page_count"] + 1, 8):
+        pages = list(range(first, min(first + 8, document["page_count"] + 1)))
+        if progress:
+            progress("Splitting official solutions by problem: pages " + str(first) + "–" + str(pages[-1]))
+        images = library.render(document["id"], pages, dpi=144)
+        _validate_pages(images, pages, document)
+        content = [{"type": "text", "text": json.dumps({"problems": groups, "pdf_pages": pages}, ensure_ascii=False)}]
+        for page, image in zip(pages, images):
+            page_images[page] = image
+            content.extend([{"type": "text", "text": "Official solution PDF page " + str(page)},
+                            {"type": "image_url", "image_url": {"url": image["data_url"]}}])
+        response = _request(client, [{"role": "system", "content": MAPPING_SYSTEM}, {"role": "user", "content": content}], None)
+        calls += 1
+        if response["status"] != "ok" or response["finish_reason"] != "stop":
+            from .preparation_diagnostics import PreparationFailure
+            from .solver_retry_policy import failure_diagnostic
+            failure = failure_diagnostic(response)
+            raise PreparationFailure("Official solution splitting failed or did not finish. No reference-free grading was started.",
+                                     code=failure["code"], http_status=failure["http_status"])
+        try:
+            parsed = _object(response["raw_response"])
+            if set(parsed) != {"assignments"}:
+                raise HarnessError("Invalid solution split response.")
+            selected = _assignments(parsed["assignments"], groups, set(pages), complete=False)
+        except (HarnessError, ValueError, TypeError, KeyError):
+            from .preparation_diagnostics import PreparationFailure
+            raise PreparationFailure("The structuring model returned an invalid official solution split. No grading was started.",
+                                     code="invalid_plan") from None
+        for item in selected:
+            combined.setdefault(item["problem_id"], []).extend(item["regions"])
+    try:
+        selected = _assignments([{"problem_id": problem_id, "regions": regions} for problem_id, regions in combined.items()],
+                                groups, set(range(1, document["page_count"] + 1)), complete=True)
+    except HarnessError as exc:
+        from .preparation_diagnostics import PreparationFailure
+        # _assignments emits fixed local diagnostics, never response text.
+        raise PreparationFailure(str(exc),
+                                 code="incomplete_plan") from None
+    return selected, page_images, calls
+
+
+def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, *, filename_map=None, combined=False):
     """Split the matching PDF, bind problem crops to answers, return metadata only."""
     StructuredAnswerAdapter().adapt(run)
     identifier, digest = _identity(run)
@@ -344,87 +440,76 @@ def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, 
     document = validate_document(library.document(matches[0]["id"]))
     if (document["filename"] != filename if explicit else document["filename"].casefold() != filename.casefold()):
         raise HarnessError("The selected official solution PDF changed before preparation.")
-    key = _key(run, document, inventory)
-    binding = {"policy": POLICY, "run_id": identifier, "exam_sha256": digest, "key": key, "assignments": assignments}
     bindings = _RunBindings(root)
-    if explicit:
-        # Changing an explicit manifest must never redirect a previously bound
-        # run to new official evidence. Reject before any structuring request.
-        with bindings._locked(identifier) as directory:
-            existing = _read_json(directory, identifier + ".json")
-            if existing is not None and existing != binding:
-                raise HarnessError("This run is already bound to a different official solution snapshot.")
+    previous = None
+    try:
+        if bindings.area.exists() or bindings.area.is_symlink():
+            with bindings._locked(identifier) as directory:
+                previous = _read_json(directory, identifier + ".json")
+    except (OSError, UnicodeError, ValueError):
+        raise HarnessError("Cannot safely read the saved official solution binding.") from None
+    policy = COMBINED_POLICY if combined else POLICY
+    if previous is not None:
+        if not isinstance(previous, dict) or previous.get("policy") not in _FROZEN_POLICIES:
+            raise HarnessError("Invalid saved solution binding.")
+        # Never replace a previously frozen map during a policy upgrade.
+        policy = previous["policy"]
+    key = _key(run, document, inventory, policy)
+    binding = {"policy": policy, "run_id": identifier, "exam_sha256": digest, "key": key, "assignments": assignments}
+    if previous is not None and previous != binding:
+        raise HarnessError("This run is already bound to a different official solution snapshot.")
 
     def create():
+        if previous is not None:
+            raise HarnessError("The saved official solution split is unavailable.")
         client = client_factory()
         model = getattr(client, "model", None)
         if not bounded_text(model, 512):
             raise HarnessError("Select a dedicated structuring model for official solution pages.")
-        page_images, combined, calls = {}, {}, 0
-        for first in range(1, document["page_count"] + 1, 8):
-            pages = list(range(first, min(first + 8, document["page_count"] + 1)))
-            if progress:
-                progress("Splitting official solutions by problem: pages " + str(first) + "–" + str(pages[-1]))
-            images = library.render(document["id"], pages, dpi=144)
-            _validate_pages(images, pages, document)
-            content = [{"type": "text", "text": json.dumps({"problems": groups, "pdf_pages": pages}, ensure_ascii=False)}]
-            for page, image in zip(pages, images):
-                page_images[page] = image
-                content.extend([{"type": "text", "text": "Official solution PDF page " + str(page)},
-                                {"type": "image_url", "image_url": {"url": image["data_url"]}}])
-            response = _request(client, [{"role": "system", "content": MAPPING_SYSTEM}, {"role": "user", "content": content}], None)
-            calls += 1
-            if response["status"] != "ok" or response["finish_reason"] != "stop":
-                from .preparation_diagnostics import PreparationFailure
-                from .solver_retry_policy import failure_diagnostic
-                failure = failure_diagnostic(response)
-                raise PreparationFailure("Official solution splitting failed or did not finish. No reference-free grading was started.",
-                                         code=failure["code"], http_status=failure["http_status"])
-            try:
-                parsed = _object(response["raw_response"])
-                if set(parsed) != {"assignments"}:
-                    raise HarnessError("Invalid solution split response.")
-                selected = _assignments(parsed["assignments"], groups, set(pages), complete=False)
-            except (HarnessError, ValueError, TypeError, KeyError):
-                from .preparation_diagnostics import PreparationFailure
-                raise PreparationFailure("The structuring model returned an invalid official solution split. No grading was started.",
-                                         code="invalid_plan") from None
-            for item in selected:
-                combined.setdefault(item["problem_id"], []).extend(item["regions"])
-        try:
-            selected = _assignments([{"problem_id": problem_id, "regions": regions} for problem_id, regions in combined.items()],
-                                    groups, set(range(1, document["page_count"] + 1)), complete=True)
-        except HarnessError as exc:
-            from .preparation_diagnostics import PreparationFailure
-            # _assignments emits fixed local diagnostics, never response text.
-            raise PreparationFailure(str(exc),
-                                     code="incomplete_plan") from None
-        regions = {item["problem_id"]: item["regions"] for item in selected}
+        if policy == COMBINED_POLICY:
+            from .joint_solution_preparation import extract_joint
+            selected, marking = extract_joint(run, library, document, inventory, groups, client, progress)
+            selected = _assignments(selected, groups, set(range(1, document["page_count"] + 1)),
+                                    complete=True, allow_grading=True)
+            # Model inputs may be scaled for a single request. Crop original pixels.
+            pages = sorted({r["page"] for item in selected for r in _all_regions(item)})
+            page_images = {}
+            for start in range(0, len(pages), 8):
+                batch = pages[start:start + 8]
+                images = library.render(document["id"], batch, dpi=144)
+                _validate_pages(images, batch, document)
+                page_images.update(zip(batch, images))
+            calls = 1
+        else:
+            selected, page_images, calls = _split_legacy(library, document, groups, client, progress)
         problems = []
-        for group in groups:
-            problem_regions = regions[group["problem_id"]]
+        for group, selection in zip(groups, selected):
+            problem_regions = _all_regions(selection)
             images = [_crop(page_images[region["page"]], region, _image_path(key, group["problem_id"], index))
                       for index, region in enumerate(problem_regions, 1)]
-            problems.append({**group, "regions": problem_regions, "images": validate_image_snapshots(images),
+            problems.append({**group, **selection, "images": validate_image_snapshots(images),
                              "pdf_path": _pdf_path(key, group["problem_id"])})
-        return {"policy": POLICY, "key": key, "document": document, "inventory": inventory,
-                "problems": problems, "structuring_model": model, "api_calls": calls}
+        entry = {"policy": policy, "key": key, "document": document, "inventory": inventory,
+                 "problems": problems, "structuring_model": model, "api_calls": calls}
+        if policy == COMBINED_POLICY:
+            entry["printed_marking"] = marking
+        return entry
 
-    entry, reused = SolutionPdfMapStore(root).resolve(key, document, inventory, create)
+    entry, reused = SolutionPdfMapStore(root).resolve(key, document, inventory, create, policy=policy)
     try:
         with bindings._locked(identifier) as directory:
-            if explicit:
-                existing = _read_json(directory, identifier + ".json")
-                if existing is not None and existing != binding:
-                    raise HarnessError("This run is already bound to a different official solution snapshot.")
-            bindings._write(directory, identifier + ".json", binding)
+            existing = _read_json(directory, identifier + ".json")
+            if existing is not None and existing != binding:
+                raise HarnessError("This run is already bound to a different official solution snapshot.")
+            if existing is None:
+                bindings._write(directory, identifier + ".json", binding)
     except OSError:
         raise HarnessError("Cannot safely attach the official solution split to this saved run.") from None
     if progress:
         progress("Official solution problem splits attached" + (" using the saved split" if reused else ""))
-    return {"policy": POLICY, "document_id": document["id"], "filename": document["filename"], "sha256": document["sha256"],
+    return {"policy": policy, "document_id": document["id"], "filename": document["filename"], "sha256": document["sha256"],
             "question_count": len(inventory), "problem_count": len(groups), "assigned_answers": len(assignments),
-            "region_count": sum(len(problem["regions"]) for problem in entry["problems"]),
+            "region_count": sum(len(problem["images"]) for problem in entry["problems"]),
             "split_directory": "results/solution_pdf_maps/" + key,
             "structuring_model": entry["structuring_model"], "reused": reused, "api_calls": 0 if reused else entry["api_calls"]}
 
@@ -439,7 +524,7 @@ def _bound_solution_pdf(root, run):
             binding = _read_json(directory, identifier + ".json")
         expected = _answer_assignments(run, inventory, _groups(inventory))
         if (not isinstance(binding, dict) or set(binding) != {"policy", "run_id", "exam_sha256", "key", "assignments"}
-                or binding["policy"] != POLICY or binding["run_id"] != identifier or binding["exam_sha256"] != digest
+                or binding["policy"] not in _FROZEN_POLICIES or binding["run_id"] != identifier or binding["exam_sha256"] != digest
                 or binding["assignments"] != expected or not isinstance(binding["key"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", binding["key"])):
             raise HarnessError("This run has no complete matching official solution split. Prepare it before grading.")
@@ -449,14 +534,20 @@ def _bound_solution_pdf(root, run):
         if not isinstance(entry, dict) or "document" not in entry:
             raise HarnessError("The saved official solution split is unavailable.")
         document = validate_document(entry["document"])
-        if _key(run, document, inventory) != key:
+        if _key(run, document, inventory, binding["policy"]) != key:
             raise HarnessError("The saved official solution split belongs to another exam.")
-        entry = _validate_entry(entry, key, document, inventory)
+        entry = _validate_entry(entry, key, document, inventory, binding["policy"])
     except HarnessError:
         raise
     except (OSError, UnicodeError, ValueError, TypeError, KeyError):
         raise HarnessError("Cannot safely read the saved official solution split.") from None
     return binding, entry
+
+
+def read_joint_marking(root, run):
+    """Return the original printed marking snapshot, or None for legacy crops."""
+    _, entry = _bound_solution_pdf(root, run)
+    return entry.get("printed_marking")
 
 
 def continue_run_solution_pdf(root, source_run, run, cases):
@@ -470,7 +561,9 @@ def continue_run_solution_pdf(root, source_run, run, cases):
     inventory = _inventory(run)
     if identifier == source_id or digest != source_digest or inventory != _inventory(source_run):
         raise HarnessError("Continued grading requires the original frozen official solution inventory.")
-    binding, _ = _bound_solution_pdf(root, source_run)
+    binding, entry = _bound_solution_pdf(root, source_run)
+    if _key(run, entry["document"], inventory, binding["policy"]) != binding["key"]:
+        raise HarnessError("Continued grading requires the original frozen question text and points.")
     assignments = _answer_assignments(run, inventory, _groups(inventory))
     continued = {**binding, "run_id": identifier, "assignments": assignments}
     bindings = _RunBindings(root)
@@ -492,16 +585,21 @@ def apply_run_solution_pdf(root, run, cases):
     Source PDFs, credentials, models and solver files are not read or changed.
     Missing bindings raise rather than silently judging without references.
     """
-    binding, entry = _bound_solution_pdf(root, run)
-    by_answer = {item["answer_id"]: item["problem_id"] for item in binding["assignments"]}
-    by_problem = {item["problem_id"]: item["images"] for item in entry["problems"]}
+    _, entry = _bound_solution_pdf(root, run)
+    assignments = _answer_assignments(run, entry["inventory"], entry["problems"], include_target=True)
+    by_answer = {item["answer_id"]: item for item in assignments}
+    by_problem = {item["problem_id"]: item for item in entry["problems"]}
     selected = []
     for case in cases:
         normalized = validate_case(deepcopy(case))
-        problem = by_answer.get(normalized["question_id"])
-        if problem is None:
+        assignment = by_answer.get(normalized["question_id"])
+        if assignment is None:
             raise HarnessError("A grading case has no matching official solution problem.")
         normalized["reference_solution"] = ""
-        normalized["reference_images"] = deepcopy(by_problem[problem])
+        problem = by_problem[assignment["problem_id"]]
+        normalized["reference_images"] = [
+            deepcopy(image) for region, image in zip(_all_regions(problem), problem["images"])
+            if "question_ids" not in region or assignment["target_id"] in region["question_ids"]
+        ]
         selected.append(validate_case(normalized))
     return selected

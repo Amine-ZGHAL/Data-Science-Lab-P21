@@ -1194,7 +1194,7 @@
   function savedMaterialsMatch(assessment, submittedSnapshot) {
     if (materialSnapshot(assessment.materials || []) === submittedSnapshot) return true;
     const markingPolicy = assessment.printed_marking?.policy;
-    if (markingPolicy !== "printed-points-v2" && !(state.run?.source_mode === "pdf_pages" && markingPolicy === "pdf-printed-points-v1")) return false;
+    if (markingPolicy !== "printed-points-v2" && markingPolicy !== "joint-solution-points-v1" && !(state.run?.source_mode === "pdf_pages" && markingPolicy === "pdf-printed-points-v1")) return false;
     const submitted = new Map(JSON.parse(submittedSnapshot).map((item) => [item.answer_id, item]));
     const printed = new Map(); const duplicates = new Set();
     (assessment.printed_marking.batches || []).filter((batch) => batch.supported && ["read", "needs_review"].includes(batch.status)).forEach((batch) => {
@@ -1267,7 +1267,9 @@
   function renderPrintedMarking(assessment) {
     const marking = assessment.printed_marking; if (!marking || !Array.isArray(marking.batches)) return null;
     const section = element("section", "printed-marking");
-    section.append(element("p", "field-hint", marking.policy === "pdf-printed-points-v1"
+    section.append(element("p", "field-hint", marking.policy === "joint-solution-points-v1"
+      ? "The solution splitter located the official solution regions and read printed points in one shared request. Supplied rubrics are preserved."
+      : marking.policy === "pdf-printed-points-v1"
       ? "Printed points source: saved exam PDF pages, read by the grader before the grading votes. Supplied rubrics are preserved."
       : "Printed points source: saved question text/images and available official solution text/pages, read by the grader before the grading votes. Supplied rubrics are preserved."));
     if (assessment.parent_id) section.append(element("p", "field-hint", "This retry reuses the saved reading pass; no new points-reading request was made."));
@@ -1280,6 +1282,7 @@
     }
     const calls = total((batch) => batch.api_calls); const seconds = total((batch) => batch.latency_seconds);
     const input = total((batch) => batch.usage?.input_tokens); const output = total((batch) => batch.usage?.output_tokens);
+    if (calls === 0 && marking.policy === "joint-solution-points-v1") body.append(element("p", "field-hint", "This assessment reused saved solution crops and printed points."));
     body.append(element("p", "field-hint printed-marking-usage", [calls === null ? "Reading request count unavailable" : `${quantity(calls, 0)} reading ${calls === 1 ? "request" : "requests"}`,
       seconds === null ? "request time unavailable" : `${quantity(seconds)} s total request time`, input === null ? "input tokens unavailable" : `${quantity(input, 0)} input tokens`, output === null ? "output tokens unavailable" : `${quantity(output, 0)} output tokens`].join(" · ") + ". Separate from the grading votes."));
     const batches = new Map([...(state.run?.pdf_batches || []), ...(state.run?.markdown_split?.questions || [])].map((batch) => [batch.id, batch]));

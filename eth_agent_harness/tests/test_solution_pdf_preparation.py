@@ -184,8 +184,11 @@ class SolutionPdfPreparationTests(unittest.TestCase):
     def test_changed_pdf_or_inventory_does_not_reuse_old_split(self):
         self.prepare()
         invented_pdf(self.pdf, count=4)
-        self.assertFalse(self.prepare(client=FakeClient(completed(split())))["reused"])
-        changed = deepcopy(self.run)
+        with self.assertRaisesRegex(HarnessError, "already bound"):
+            self.prepare()
+        changed = {**deepcopy(self.run), "id": "run_" + "2" * 32}
+        self.assertFalse(self.prepare(run=changed, client=FakeClient(completed(split())))["reused"])
+        changed["id"] = "run_" + "3" * 32
         changed["solver_questions"]["questions"][1]["question_id"] = "new-id"
         changed["answers"][1]["id"] = "new-id"
         self.assertFalse(self.prepare(run=changed, client=FakeClient(completed(split())))["reused"])
