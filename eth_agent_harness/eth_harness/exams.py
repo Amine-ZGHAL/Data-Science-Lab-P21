@@ -485,6 +485,8 @@ class ExamStore:
         self.area = self.root / "results" / "exams"
         self._lock = threading.RLock()
         self.history_warnings: list[str] = []
+        self._history_cache_lock = threading.Lock()
+        self._history_cache = {}
 
     def _sources(self) -> dict[str, Path]:
         _no_symlinks(self.output_dir)
@@ -560,13 +562,9 @@ class ExamStore:
             except OSError:
                 pass
 
-    def _history(self) -> list[dict]:
+    def _history_files(self):
         _no_symlinks(self.area)
-        self.history_warnings = []
-        if not self.area.exists():
-            return []
-        records = []
-        candidate_count = 0
+        files = {}
         try:
             with os.scandir(self.area) as entries:
                 for entry in entries:
@@ -574,23 +572,56 @@ class ExamStore:
                             or RUN_ID.fullmatch(entry.name[:-5]) is None
                             or not entry.is_file(follow_symlinks=False)):
                         continue
-                    candidate_count += 1
-                    if candidate_count > 10000:
-                        raise HarnessError("The run history exceeds the 10000-file limit.")
                     try:
-                        records.append(self.run(entry.name[:-5]))
-                    except HarnessError:
-                        # One damaged run must not hide unrelated exams. Keep the
-                        # original file untouched for local recovery.
-                        self.history_warnings = [
-                            "Some saved runs could not be loaded. Their files were preserved locally."]
+                        metadata = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    files[entry.name[:-5]] = (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                                              metadata.st_mtime_ns, metadata.st_ctime_ns)
+                    if len(files) > 10000:
+                        raise HarnessError("The run history exceeds the 10000-file limit.")
+        except FileNotFoundError:
+            return {}
         except OSError:
             raise HarnessError("Cannot list the local exam run history.") from None
+        return files
+
+    def _history(self, *, summaries=False) -> list[dict]:
+        if summaries:
+            with self._history_cache_lock:
+                return self._read_history(self._history_files(), summaries=True)
+        return self._read_history(self._history_files(), summaries=False)
+
+    def _read_history(self, files, *, summaries):
+        records, warnings = [], []
+        next_cache = {}
+        for run_id in files:
+            cached = self._history_cache.get(run_id) if summaries else None
+            if cached is not None and all(files.get(key) == version for key, version in cached[0].items()):
+                next_cache[run_id] = cached
+                records.append(cached[1])
+                continue
+            try:
+                dependencies = {run_id}
+                record = self.run(run_id, _dependencies=dependencies) if summaries else self.run(run_id)
+                if summaries:
+                    record = {**_run_summary(record), "exam_title": record["exam_title"],
+                              "exam_filename": record["exam_filename"]}
+                    # A retry with a missing parent can still be readable. Recheck
+                    # it next time in case that parent is restored or replaced.
+                    if dependencies <= files.keys():
+                        next_cache[run_id] = ({key: files[key] for key in dependencies}, record)
+                records.append(record)
+            except HarnessError:
+                warnings = ["Some saved runs could not be loaded. Their files were preserved locally."]
+        if summaries:
+            self._history_cache = next_cache
+        self.history_warnings = warnings
         return sorted(records, key=lambda record: record["created_at"], reverse=True)
 
     def catalog(self) -> list[dict]:
         sources = self._sources()
-        history = self._history()
+        history = self._history(summaries=True)
         catalog = {exam_id: {"id": exam_id, "title": _title(_source_filename(path)),
                             "filename": _source_filename(path), "structured": path.name == "questions.json",
                             "available": True, "run_count": 0,
@@ -616,7 +647,7 @@ class ExamStore:
         if not isinstance(exam_id, str) or EXAM_ID.fullmatch(exam_id) is None:
             raise HarnessError("Invalid exam identifier.")
         sources = self._sources()
-        history = [record for record in self._history() if record["exam_id"] == exam_id]
+        history = [record for record in self._history(summaries=True) if record["exam_id"] == exam_id]
         path = sources.get(exam_id)
         available = path is not None
         structured_questions = structured_bundle = None
@@ -624,7 +655,7 @@ class ExamStore:
         if path is None:
             if not history:
                 raise HarnessError("This exam is not available in the local catalog.")
-            latest = history[0]
+            latest = self.run(history[0]["id"])
             markdown = latest["exam_markdown"]
             filename, title = latest["exam_filename"], latest["exam_title"]
             structured_questions = latest.get("structured_questions")
@@ -671,7 +702,9 @@ class ExamStore:
                 "structured_questions": structured_questions, "structured_bundle": structured_bundle,
                 "question_images": question_images, "image_inventory": image_inventory, "image_error": image_error,
                 "source_mode": history[0].get("source_mode", "extracted") if not available else "extracted",
-                "warnings": warnings, "runs": [_run_summary(record) for record in history]}
+                "warnings": warnings, "runs": [
+                    {key: deepcopy(value) for key, value in record.items()
+                     if key not in {"exam_title", "exam_filename"}} for record in history]}
 
     def structured_bundle_for_run(self, run: dict) -> dict | None:
         """Read references only for grading; solving reads questions.json alone."""
@@ -720,8 +753,14 @@ class ExamStore:
             references[key] = strict_json(_read_text(source, MAX_STRUCTURED_BYTES)) if source.exists() else None
         return validate_documents(questions, references["solutions"], references["rubric"])
 
-    def run(self, run_id: str) -> dict:
+    def run(self, run_id: str, *, _dependencies: set[str] | None = None) -> dict:
         path = self._record_path(run_id)
+
+        def parent_record_path(parent_id):
+            path = self._record_path(parent_id)
+            if _dependencies is not None:
+                _dependencies.add(parent_id)
+            return path
 
         def validate_preparation_history(current):
             from .preparation_recovery import validate_preparation_ancestry
@@ -731,7 +770,7 @@ class ExamStore:
                 if parent_id in seen or len(seen) >= 1000:
                     raise HarnessError("Invalid preparation recovery ancestry.")
                 seen.add(parent_id)
-                parent = strict_json(_read_text(self._record_path(parent_id), MAX_RUN_BYTES))
+                parent = strict_json(_read_text(parent_record_path(parent_id), MAX_RUN_BYTES))
                 _validate_record(parent, parent_id)
                 validate_preparation_ancestry(parent, current)
                 current = parent
@@ -748,7 +787,7 @@ class ExamStore:
                     if parent_id in seen or len(seen) >= 1000:
                         raise HarnessError("Invalid Markdown solver ancestry.")
                     seen.add(parent_id)
-                    parent_path = self._record_path(parent_id)
+                    parent_path = parent_record_path(parent_id)
                     if record.get("answer_selection") is None and not parent_path.exists():
                         # Non-selection retries stand alone after parent
                         # deletion. Compare frozen policies when available.
@@ -771,7 +810,7 @@ class ExamStore:
                     if parent_id in seen or len(seen) >= 1000:
                         raise HarnessError("Invalid endpoint-override ancestry.")
                     seen.add(parent_id)
-                    parent = strict_json(_read_text(self._record_path(parent_id), MAX_RUN_BYTES))
+                    parent = strict_json(_read_text(parent_record_path(parent_id), MAX_RUN_BYTES))
                     _validate_record(parent, parent_id)
                     validate_override_ancestry(parent, current)
                     current = parent

@@ -2036,11 +2036,14 @@
     const tracked = state.jobs.get(id); if (!tracked) return;
     try {
       const job = await api(`/api/jobs/${encodeURIComponent(id)}`);
-      if (!state.jobs.has(id)) return;
+      const current = state.jobs.get(id); if (!current) return;
       if (["complete", "completed", "done", "failed"].includes(job.status)) {
-        await completedJob(tracked, job); return;
+        await completedJob(current, job); return;
       }
-      state.jobs.set(id, {...tracked, ...job, id}); renderJobs(); syncControls();
+      const updated = {...current, ...job, id};
+      state.jobs.set(id, updated); renderJobs();
+      // Progress and request timers only affect the job panel.
+      if (["kind", "exam_id", "run_id", "source_run_id"].some((key) => updated[key] !== current[key])) syncControls();
       state.jobTimers.set(id, window.setTimeout(() => pollJob(id), 900));
     } catch (error) {
       // Keep tracking other jobs and retry this local status request; no model request is retried.

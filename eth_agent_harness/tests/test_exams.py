@@ -632,6 +632,35 @@ class ExamStoreTests(unittest.TestCase):
         self.store.catalog()
         self.assertEqual(self.store.history_warnings, [])
 
+    def test_exam_navigation_reuses_history_during_running_checkpoints(self):
+        previous, _ = self.start()
+        owner = self
+
+        class InspectClient(FakeClient):
+            def complete(self, messages, max_tokens):
+                load_run = owner.store.run
+                with patch.object(owner.store, "run", wraps=load_run) as read_run:
+                    history = owner.store.exam(owner.exam_id)["runs"]
+                    running = next(item for item in history if item["status"] == "running")
+                    owner.assertIn(previous["id"], {item["id"] for item in history})
+                    owner.assertEqual(read_run.call_count, 1)
+                    owner.store.exam(owner.exam_id)
+                    owner.assertEqual(read_run.call_count, 1)
+
+                    # Simulate an atomic save while the solver is still active.
+                    owner.store._write(load_run(running["id"]))
+                    read_run.reset_mock()
+                    owner.store.exam(owner.exam_id)
+                    read_run.assert_called_once_with(running["id"], _dependencies={running["id"]})
+                return super().complete(messages, max_tokens)
+
+        self.store.catalog()
+        completed, _ = self.start(InspectClient())
+        self.assertEqual(completed["status"], "ok")
+        history = self.store.exam(self.exam_id)["runs"]
+        self.assertEqual({item["id"]: item["status"] for item in history},
+                         {previous["id"]: previous["status"], completed["id"]: completed["status"]})
+
     def test_corrupted_totals_and_snapshot_detected(self):
         record, _ = self.start()
         original = self.store.save_grades(record["id"], self.grades(record, finalized=True))
