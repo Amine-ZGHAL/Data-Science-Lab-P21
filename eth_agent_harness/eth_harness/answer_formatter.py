@@ -14,6 +14,7 @@ from .question_solver import REQUEST_FIELDS, _object, _request, validate_request
 from .storage import HarnessError
 
 
+FULL_RESPONSE_POLICY = "full-response-v1"
 POLICY = "verbatim-answer-format-v1"
 DEFAULT_FORMATTER_MODEL = "SwissAI-Research/Qwen/Qwen3.8-27B"
 FORMATTER_FIELDS = REQUEST_FIELDS | {"model", "policy", "missing_answer_ids"}

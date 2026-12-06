@@ -315,7 +315,7 @@ function questionView() {
     vm.runInContext(declaration[0], context);
   }
   for (const name of ["element", "quantity", "pdfConcurrencyLabel", "numberedGroups", "inheritedFigurePlan", "sharedDiagramPlan", "formattingRetry", "executionLabel", "markdownRunPreparation",
-    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderContextScopes", "diagramDescriptionDetails", "diagramContextOverview", "attachedDiagramContext", "renderMarkdownSubquestionResults", "refreshState"]) {
+    "partLabel", "previewableImages", "imageGallery", "solverPartRetry", "markdownPreparationRecord", "renderContextScopes", "diagramDescriptionDetails", "diagramContextOverview", "attachedDiagramContext", "attachedCoursePassages", "renderMarkdownSubquestionResults", "refreshState"]) {
     const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
     assert.ok(start >= 0, `Missing app function ${name}`);
     const rest = source.slice(start + 1);
@@ -448,4 +448,18 @@ test("new formatter workflow is advertised only when the running server supports
   view.context.api = async () => ({markdown_solver_mode: "numbered_groups"});
   await view.context.refreshState();
   assert.doesNotMatch(view.context.markdownRunPreparation().note, /Qwen formatter/);
+});
+
+test("full responses display the shared text once and identify all graded parts", () => {
+  const view = questionView(), run = numberedRun();
+  run.answer_formatting_policy = "full-response-v1";
+  const part = run.markdown_results[0];
+  part.raw_response = "Shared derivation";
+  part.answers.forEach((answer) => { answer.answer = part.raw_response; });
+  view.context.renderMarkdownSubquestionResults(run, true);
+  const content = view.elements.get("question-results");
+  assert.doesNotMatch(content.textContent, /Answer formatter/);
+  const record = content.children.find((node) => node.className === "question-response markdown-question-response");
+  assert.equal(record.textContent.split("Shared derivation").length, 2);
+  for (const label of ["1.1(a)", "1.1(b)"]) assert.ok(record.textContent.includes(label));
 });

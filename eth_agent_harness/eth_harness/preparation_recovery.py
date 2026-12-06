@@ -111,6 +111,7 @@ def retry_preparation(store, run_id, client, *, preparation_factory=None,
     validate_preparation_ancestry(parent, child)
     store._write(child)
     return run_subquestions(store, child, client, preparation_factory=preparation_factory,
-                           formatter_factory=formatter_factory, judge_factory=judge_factory,
+                           formatter_factory=formatter_factory if parent.get("formatter_model") else None,
+                           judge_factory=judge_factory,
                            image_inventory=images, progress=progress, numbered_groups=True,
                            frozen_coarse=coarse, course_rows=course_rows)

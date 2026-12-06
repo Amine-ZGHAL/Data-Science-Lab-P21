@@ -14,6 +14,7 @@ import re
 import time
 
 from .exam_scoring import validate_inventory
+from .grading_adapters import response_sources, validate_response_sources
 from .grading_contracts import (bounded_text, validate_case, validate_materials,
                                 validate_rubric, valid_question_id)
 from .grading_pipeline import _TrackedClient
@@ -385,7 +386,7 @@ def _criterion(index, member, case, allocation, marking):
                 ". Preserve printed instructions: " + printed)}
 
 
-def _composite(group, original_cases, original_inventory, marking):
+def _composite(group, original_cases, original_inventory, marking, sources=None):
     by_case = {case["question_id"]: case for case in original_cases}
     by_question = {item["question_id"]: item for item in original_inventory}
     members = [by_question[identifier] for identifier in group["member_question_ids"]]
@@ -393,8 +394,15 @@ def _composite(group, original_cases, original_inventory, marking):
     def blocks(field):
         return "\n\n".join("[Child " + member["question_id"] + "]\n" + case[field]
                             for member, case in zip(members, cases))
-    answers = [{"question_id": member["question_id"], "answer": deepcopy(case["answer"])}
-               for member, case in zip(members, cases)]
+    if sources is None:
+        answers = [{"question_id": member["question_id"], "answer": case["answer"]}
+                   for member, case in zip(members, cases)]
+    else:
+        shared = {}
+        for member, case in zip(members, cases):
+            response = shared.setdefault(sources[case["question_id"]], {"question_ids": [], "answer": case["answer"]})
+            response["question_ids"].append(member["question_id"])
+        answers = list(shared.values())
     source = group["source"]
     case = {"question_id": group["representative_id"],
             "question": "Assess every child of problem " + group["problem"] + ":\n\n" + blocks("question"),
@@ -428,7 +436,8 @@ def _rebuild(metadata):
     originals = [deepcopy(metadata[key]) for key in ("original_materials", "original_cases", "original_inventory")]
     materials, cases, inventory = originals
     for group in metadata["groups"]:
-        material, case, row = _composite(group, metadata["original_cases"], metadata["original_inventory"], metadata["original_marking"])
+        material, case, row = _composite(group, metadata["original_cases"], metadata["original_inventory"],
+                                         metadata["original_marking"], metadata.get("response_sources"))
         answers, questions = set(group["member_answer_ids"]), set(group["member_question_ids"])
         materials = [material if item["answer_id"] == group["representative_id"] else item
                      for item in materials if item["answer_id"] not in answers or item["answer_id"] == group["representative_id"]]
@@ -468,7 +477,7 @@ def _validate_source(source, descriptor, marking):
 def validate_grouped_scoring(value):
     """Validate frozen allocation metadata, originals, partition and source hash."""
     try:
-        if (not isinstance(value, dict) or set(value) != META_FIELDS or value["policy"] != POLICY
+        if (not isinstance(value, dict) or set(value) - {"response_sources"} != META_FIELDS or value["policy"] != POLICY
                 or not isinstance(value["groups"], list) or len(value["groups"]) > 500
                 or not isinstance(value["warnings"], list) or any(not bounded_text(w) for w in value["warnings"])):
             _fail()
@@ -501,6 +510,8 @@ def validate_grouped_scoring(value):
                     or any(v is not None and (type(v) is not int or not 0 <= v <= 2**63 - 1) for v in group["usage"].values())):
                 _fail()
             seen.add(group["group_id"])
+        if "response_sources" in value:
+            validate_response_sources(value["response_sources"], cases)
         # Construction validation also checks the combined image/request bounds.
         _rebuild(value)
         return deepcopy(value)
@@ -527,6 +538,9 @@ def prepare_grouped_scoring(run, materials, cases, inventory, marking, client, p
         materials, cases, inventory, marking = _originals(materials, cases, inventory, marking)
         metadata = {"policy": POLICY, "original_materials": materials, "original_cases": cases,
                     "original_inventory": inventory, "original_marking": marking, "groups": [], "warnings": []}
+        response_ids = response_sources(run, cases)
+        if response_ids is not None:
+            metadata["response_sources"] = response_ids
         candidates = grouping_candidates(inventory)
         sources = _source_groups(run, cases, inventory, None)
         for descriptor in candidates:

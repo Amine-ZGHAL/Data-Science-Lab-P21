@@ -247,31 +247,32 @@ def solve_python(client, question: dict, *, python_tool, max_model_calls: int = 
                  max_python_calls: int = 6, budget: int | None = None,
                  progress=None, strict_progress: bool = False, task_instructions: str = "",
                  python_policy: str = PYTHON_SOLVER_POLICY, model: str = QWEN_SOLVER_MODEL,
-                 solver_input_policy=None) -> dict:
+                 solver_input_policy=None, preserve_whitespace=False) -> dict:
     """Solve with the explicitly configured model; legacy callers default to Qwen."""
     return _solve_python(client, question, python_tool=python_tool, model=model,
                          max_model_calls=max_model_calls, max_python_calls=max_python_calls, budget=budget,
                          progress=progress, strict_progress=strict_progress,
                          task_instructions=task_instructions, python_policy=python_policy,
-                         solver_input_policy=solver_input_policy)
+                         solver_input_policy=solver_input_policy, preserve_whitespace=preserve_whitespace)
 
 
 def solve_python_probe(client, question: dict, *, python_tool, model,
                        max_model_calls: int = 8, max_python_calls: int = 6,
                        budget: int | None = None, task_instructions: str = "",
-                       python_policy: str = PYTHON_SOLVER_POLICY, solver_input_policy=None) -> dict:
+                       python_policy: str = PYTHON_SOLVER_POLICY, solver_input_policy=None,
+                       preserve_whitespace=False) -> dict:
     """Explicit diagnostic-only model selection; never changes campaign policy."""
     return _solve_python(client, question, python_tool=python_tool, model=model,
                          max_model_calls=max_model_calls, max_python_calls=max_python_calls, budget=budget,
                          task_instructions=task_instructions, python_policy=python_policy, probe=True,
-                         solver_input_policy=solver_input_policy)
+                         solver_input_policy=solver_input_policy, preserve_whitespace=preserve_whitespace)
 
 
 def _solve_python(client, question: dict, *, python_tool, model, max_model_calls: int = 8,
                  max_python_calls: int = 6, budget: int | None = None,
                  progress=None, strict_progress: bool = False, task_instructions: str = "",
                  python_policy: str = PYTHON_SOLVER_POLICY, probe: bool = False,
-                 solver_input_policy=None) -> dict:
+                 solver_input_policy=None, preserve_whitespace=False) -> dict:
     """Solve once; record every logical model and Python attempt.
 
     ``budget`` is the optional output-token ceiling for each model turn. It is
@@ -394,13 +395,13 @@ def _solve_python(client, question: dict, *, python_tool, model, max_model_calls
                 record["failure_diagnostics"] = _failure_diagnostics(completion=completion, empty=True)
                 emit("model_end", status="empty")
                 raise _SolveFailure("empty_response")
-            response = response.strip()
             emit("model_end", status="ok")
-            match = _TOOL_REQUEST.fullmatch(response)
+            match = _TOOL_REQUEST.fullmatch(response.strip())
             if match is None:
                 if _TOOL_MARKER.search(response):
                     raise _SolveFailure("invalid_tool_request")
-                record["prediction"] = {"answer": response, "value": None, "unit": ""}
+                record["prediction"] = {"answer": response if preserve_whitespace else response.strip(),
+                                        "value": None, "unit": ""}
                 record["status"] = "ok"
                 emit("finished", status="ok")
                 break

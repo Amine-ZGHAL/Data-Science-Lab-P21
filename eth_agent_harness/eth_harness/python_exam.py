@@ -99,7 +99,7 @@ def validate_python_configuration(record, *, allow_unprepared=False):
                 key in record for key in ("python_settings", "python_policy", "python_counts", "question_model_overrides")):
             raise HarnessError("Invalid Python solver pipeline provenance.")
         return False
-    from .answer_formatter import DEFAULT_FORMATTER_MODEL, POLICY as FORMAT_POLICY
+    from .answer_formatter import DEFAULT_FORMATTER_MODEL, FULL_RESPONSE_POLICY, POLICY as FORMAT_POLICY
     from .markdown_subquestions import NUMBERED_POLICIES
     if (record.get("model") != expected_model(record["solver_pipeline"])
             or not isinstance(record.get("python_policy"), str)
@@ -107,9 +107,9 @@ def validate_python_configuration(record, *, allow_unprepared=False):
             or record.get("source_mode") != "extracted"
             or record.get("execution_mode") != "markdown_subquestions"
             or record.get("structured_questions") is not None
-            or record.get("answer_formatting_policy") != FORMAT_POLICY
-            or record.get("formatter_model") != DEFAULT_FORMATTER_MODEL):
-        raise HarnessError("Python solving requires the original Qwen-formatted numbered Markdown pipeline.")
+            or (record.get("answer_formatting_policy"), record.get("formatter_model")) not in
+               ((FULL_RESPONSE_POLICY, None), (FORMAT_POLICY, DEFAULT_FORMATTER_MODEL))):
+        raise HarnessError("Python solving requires numbered Markdown with full responses or the original Qwen formatter.")
     if solver_input_policy is not None and record["python_policy"] != PYTHON_SOLVER_POLICY:
         raise HarnessError("Compact solver inputs require the current streaming Python policy.")
     validate_python_settings(record.get("python_settings"))
@@ -133,8 +133,9 @@ def _counted_client(client, on_request):
 
 
 def solve_python_request(client, identifier, content, settings, *, budget=None,
-                         python_policy=PYTHON_SOLVER_POLICY, solver_input_policy=None, course_context=False):
-    """Return an ordinary formatter input plus strictly typed call metadata."""
+                         python_policy=PYTHON_SOLVER_POLICY, solver_input_policy=None, course_context=False,
+                         preserve_whitespace=False):
+    """Return a complete solver response plus strictly typed call metadata."""
     require_python_client(client)
     settings = validate_python_settings(settings)
     solver_input_policy = validate_solver_input_policy(solver_input_policy)
@@ -176,7 +177,7 @@ def solve_python_request(client, identifier, content, settings, *, budget=None,
                           {"id": identifier, "_content": deepcopy(content), "_sha256": digest(content)},
                           python_tool=client.python_tool, model=client.model, budget=budget, progress=progress,
                           task_instructions=task_instructions, python_policy=python_policy,
-                          solver_input_policy=solver_input_policy, **settings)
+                          solver_input_policy=solver_input_policy, preserve_whitespace=preserve_whitespace, **settings)
     counts.update({key: result[key] for key in ("model_calls", "python_calls", "python_failures")})
     metrics = {"policy": result["policy"], "limits": dict(settings),
                "counts": dict(counts), "error_code": result.get("error_code"),

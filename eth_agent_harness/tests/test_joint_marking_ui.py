@@ -69,7 +69,7 @@ class JointMarkingTests(unittest.TestCase):
 
 
 class JointMarkingUITests(test_ui.UITestCase):
-    def test_numbered_markdown_assessment_skips_separate_point_reader(self):
+    def test_full_response_assessment_skips_separate_point_reader(self):
         output = self.root / "invented"
         output.mkdir()
         (output / "numbered.md").write_text(fixtures.NUMBERED_EXAM)
@@ -100,7 +100,7 @@ class JointMarkingUITests(test_ui.UITestCase):
             saved = self.app.assessment_store.get(job["assessment_id"])
             self.assertEqual(saved["printed_marking"]["batches"][0]["api_calls"], int(not reuse))
             self.assertEqual(saved["status"], "complete")
-            self.assertEqual(len(grader.calls), 15)
+            self.assertEqual(len(grader.calls), 9)
             self.assertFalse(grader.marking_calls)
             self.assertEqual([r["max_points"] for r in saved["results"]], [2, 8, 4, 4, 4])
             self.assertTrue(all(case["reference_images"] == [image] for case in saved["cases"]))

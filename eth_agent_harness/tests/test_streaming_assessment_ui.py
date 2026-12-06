@@ -58,6 +58,7 @@ class StreamingAssessmentUITests(AssessmentFixtures, fixtures.UITestCase):
         original = self.app.exam_run_detail(run_id)
         answer = {"verdict": "correct", "reason": "The invented sum is four.",
                   "review_required": False, "review_reason": ""}
+        answer = {"results": [{"question_id": self.answer_id("1a"), **answer}]}
         marking = [neutral_marking([{"content": ""}, {"content": json.dumps({"questions": [{"question_id": self.answer_id(identifier)}]})}])
                    for identifier in ("1a", "2")]
         responses = [OpenStream(value) for value in marking] + [OpenStream(answer) for _ in range(3)]

@@ -12,8 +12,9 @@ from pathlib import Path
 import time
 import uuid
 
+from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as FORMAT_POLICY
 from .exams import ExamStore
-from .markdown_subquestion_runs import (_dependencies, _solve, _solver_prompt, _pending_format,
+from .markdown_subquestion_runs import (_dependencies, _solve, _solver_prompt, _group_result,
                                        MARKDOWN_NUMBERED_GROUP_FREEFORM_SYSTEM)
 from .python_exam import (COUNTERS, DEFAULT_SETTINGS, ERROR_CODES, expected_model,
                           make_python_exam_client, validate_python_configuration)
@@ -67,9 +68,13 @@ def _public(state):
         if (source_pipeline not in ("baseline", "deepseek_python")
                 or (source_pipeline == "deepseek_python" and model != expected_model(source_pipeline))):
             raise HarnessError("The saved Python probe source pipeline is invalid.")
+        answer_policy = state.get("answer_formatting_policy", FORMAT_POLICY)
+        if answer_policy not in (FORMAT_POLICY, FULL_RESPONSE_POLICY):
+            raise HarnessError("The saved Python probe answer policy is invalid.")
         output.update(source_pipeline=source_pipeline, solver_pipeline="qwen_python" if model == QWEN_SOLVER_MODEL else "python_solver_probe",
-                      execution_mode="markdown_subquestions", answer_formatting_policy="verbatim-answer-format-v1",
-                      formatter_model=QWEN_SOLVER_MODEL, subquestion_policy=subquestion_policy)
+                      execution_mode="markdown_subquestions", answer_formatting_policy=answer_policy,
+                      formatter_model=QWEN_SOLVER_MODEL if answer_policy == FORMAT_POLICY else None,
+                      subquestion_policy=subquestion_policy)
     settings = state["settings"]
     if (set(settings) - {"solver_input_policy"} != {"temperature", "reasoning_effort", "budget", "stream", "python_policy", "python_limits"}
             or settings["temperature"] != 0.0 or settings["reasoning_effort"] is not None
@@ -219,6 +224,7 @@ def _probe_solve(client, record, question, context, tool, model):
                                 python_tool=tool, model=model, budget=record.get("budget"),
                                 task_instructions=instructions, python_policy=record["python_policy"],
                                 solver_input_policy=record.get("solver_input_policy"),
+                                preserve_whitespace=record.get("answer_formatting_policy") == FULL_RESPONSE_POLICY,
                                 **record["python_settings"])
     metrics = {"counts": {key: result[key] for key in ("model_calls", "python_calls", "python_failures")},
                "error_code": result.get("error_code"), "failure_diagnostics": result.get("failure_diagnostics")}
@@ -227,7 +233,7 @@ def _probe_solve(client, record, question, context, tool, model):
                "usage": result["usage"], "latency_seconds": result["latency_seconds"],
                "api_calls": result["model_calls"], "finish_reason": "stop" if result["status"] == "ok" else None,
                "response_diagnostics": None, "python_metrics": metrics}
-    return _pending_format(question, request, context)
+    return _group_result(record, question, request, context)
 
 
 def _run_comparison(root, run_id, question_id, request_id, client_factory, *, store=None, python_tool=None,
@@ -296,6 +302,7 @@ def _run_comparison(root, run_id, question_id, request_id, client_factory, *, st
     state = {"schema_version": 1, "request_id": request_id, "run_id": run_id, "question_id": question_id,
              "scope": scope, "model": model, "source_pipeline": source_pipeline,
              "subquestion_policy": record["subquestion_plan"]["policy"],
+             "answer_formatting_policy": record["answer_formatting_policy"],
              "created_at": datetime.now(timezone.utc).isoformat(),
              "settings": {"temperature": 0.0, "reasoning_effort": record.get("reasoning_effort"),
                           "budget": record.get("budget"), "stream": record["python_policy"] == PYTHON_SOLVER_POLICY,

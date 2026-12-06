@@ -345,7 +345,7 @@ class PythonExamTests(unittest.TestCase):
         options = {"per_question": True, "markdown_groups": True, "markdown_subquestions": True,
                    "markdown_numbered_groups": True, "formatter_client": Formatter(),
                    "solver_pipeline": "qwen_python", "preparation_client": preparation}
-        for change in ({"markdown_numbered_groups": False}, {"formatter_client": None},
+        for change in ({"markdown_numbered_groups": False},
                        {"python_settings": {"max_model_calls": 0, "max_python_calls": 6}}):
             with self.assertRaises(HarnessError):
                 self.store.run_exam("invented", client, **{**options, **change})

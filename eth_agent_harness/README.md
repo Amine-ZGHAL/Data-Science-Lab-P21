@@ -36,15 +36,15 @@ configuration remain in this folder.
 Select **Qwen + Python** or **DeepSeek + Python** in the browser's solver selector for a Markdown exam.
 The pipeline remains:
 
-**Existing input split → selected solver with optional Python → Qwen verbatim formatter →
+**Existing input split → selected solver with optional Python →
 DeepSeek majority grader with official solution crops.**
 
 Numbered questions such as 1.1 and 1.2 still run separately; nested lettered parts
 stay together. Shared givens, diagrams, declared dependencies and reuse of earlier
 related answers follow the saved plan. The solver can run a calculation and
-use its output before giving its free-form answer. The existing formatter then
-selects verbatim answer spans without rewriting them. Only the grader receives
-official solutions. Python is available only to the solver.
+use its output before giving its free-form answer. Three independent DeepSeek votes
+each assess the complete response and score every planned label separately. Official solutions are
+available only for grading preparation and grading. Python is available only to the solver.
 
 ### Shared diagram descriptions
 
@@ -124,7 +124,7 @@ A running server loads this change only after its next restart; do not interrupt
 active work to apply it.
 
 The solver is either `SwissAI-Research/Qwen/Qwen3.8-27B` or
-`RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`. The formatter uses Qwen3.8-27B, with an explicit per-question FP8 endpoint override available for failed v3 retries as described below. The grader stays
+`RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`. The grader stays
 `RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017`, with the existing three-vote grading
 flow and point accounting. Individual browser runs retain the **Grade exam**
 action; comparison batches schedule grading automatically. Python mode rejects
@@ -150,8 +150,7 @@ rubrics or grades. It groups equivalent final answers and selects the strongest
 reasoning within the agreeing majority. If all three differ, it selects the most
 coherent solution. Its response contains only candidate IDs and agreement
 groups. The harness validates that selection and copies the chosen solver text
-unchanged; it does not accept a rewritten answer from the judge. The usual
-verbatim formatter and separate grader run afterward. If exactly one candidate
+unchanged for the grader. If exactly one candidate
 succeeds, its text is retained unchanged without a judge call. If none succeed,
 the question remains eligible for its configured retry policy.
 
@@ -161,7 +160,7 @@ stable. A new question waits for the three candidate attempts to finish before
 selecting among their successful results. A continuation with any saved successful
 candidate performs selection immediately, without retrying failed or unattempted
 candidate slots. Only a continuation with no usable candidate requests new solver
-work. A failed judge can be retried using the same saved candidates. A formatting retry reuses the selected
+work. A failed judge can be retried using the same saved candidates. A legacy formatting retry reuses the selected
 answer. Candidate and selection calls are reported separately and share the
 existing request pacing. Existing runs retain their original strategy and saved
 work. A running server keeps its loaded implementation until an idle restart;
@@ -172,12 +171,12 @@ solver-retry-policy transition safely rechecks terminal entries for newly eligib
 saved-candidate selection. It preserves counters, references and completed grades,
 and does not duplicate queued or active work. An unused candidate's HTTP 504 does
 not block selecting another saved successful answer; an unresolved judge or
-formatter HTTP 504 remains excluded by that policy.
+legacy formatter HTTP 504 remains excluded by that policy.
 
 ### Stop or restart one active question
 
 The active-job panel and **Batch results → Active questions** provide **Stop**
-and **Restart** for each active Markdown solver/formatter question and grading
+and **Restart** for each active Markdown solver question and grading
 answer. Stop cancels that question's unfinished model requests; other questions
 continue. Restart also works directly on a running question, first stopping its
 calls and then continuing from saved work. If any candidate has been saved,
@@ -251,10 +250,10 @@ To keep retrying failed solving without an attempt cap, set
 batches and creation requests that omit this field retain the bounded policy.
 This opt-in requires `"reference_policy": "solution_pdf"`.
 The continuous policy retries failed solver candidates, answer selection and
-formatting until a usable answer is saved, except when a currently unresolved
+legacy formatting until a usable answer is saved, except when a currently unresolved
 request has a confirmed HTTP 504 failure. Unknown failure causes remain eligible;
 a recovered historical 504 does not block otherwise eligible unfinished work.
-Successful answers and candidate slots are preserved, and formatter retries reuse
+Successful answers and candidate slots are preserved, and legacy formatter retries reuse
 the saved solver output. If interruption left a validated selected answer before
 formatting started, the same policy resumes formatting from that exact answer;
 it does not regenerate candidates or repeat the judge. Retries use persisted backoff and the shared request gate;
@@ -312,8 +311,8 @@ Saved `qwen-python-v1` and `qwen-python-persistent-v2` runs remain readable and 
 their original nonstreaming prompts when retried: v1 starts fresh Python processes,
 and v2 retains its persistent interpreter. No saved answers, scores or attempt
 counts are rewritten by this change. Standard solving
-remains available without Python; numbered splitting, Qwen's verbatim formatter
-and DeepSeek grading are unchanged. This implements the persistent Python
+remains available without Python. Both modes use the same numbered split and
+full-response grading. This implements the persistent Python
 feedback loop used by notebook-style solvers, not parallel solution voting.
 
 The isolated Python environment supports the standard library, NumPy and SymPy,
@@ -435,7 +434,7 @@ descriptions. Up to three distinct excerpts accompany the question. A question
 with no match uses its usual solver input. Retrieval makes no additional API
 requests. Only the selected excerpts are sent with the solver question. The run
 saves those excerpts so targeted retries can reuse them even if the JSONL file
-changes. Formatting and grading follow the usual workflow.
+changes. Grading follows the usual workflow.
 
 ## Browser interface
 
@@ -492,11 +491,13 @@ For a real exam:
    wait and receive all the saved answers from their required earlier questions.
    Official solutions, rubrics and grading feedback stay out of solver requests.
    The solver gives a free-text worked answer with natural part labels, without
-   producing JSON. A separate Qwen formatter maps original response lines to the
-   planned answer parts; the app copies those lines verbatim into the grader's
-   answer format. It never rewrites maths or generates missing answers. Missing
-   parts receive an explicit no-answer marker. Answers and
-   grades remain separately viewable by lettered part. Open **Numbered subquestion
+   producing JSON. New runs use `full-response-v1`. The grader receives the
+   unedited response once per vote with the planned labels and their rubrics
+   and references. Each of three votes scores every label independently,
+   including any relevant shared reasoning. The grader flags omissions and
+   gives no credit for unsupported work. Majority decisions and points are
+   recorded separately by label. A single multiple-choice question has one
+   target regardless of the number of choices. Open **Numbered subquestion
    responses** to inspect requests, attached descriptions and their source
    locations, diagrams, dependencies and outcomes.
    Historical whole-problem and individual-subquestion runs retain their saved
@@ -504,20 +505,16 @@ For a real exam:
    restart it to use the new grouping. Structured JSON inputs keep their existing
    question/subpart inventory and sequential separate requests; they are not
    regrouped. Select a vision-capable solver for diagrams.
-   `SWISSAI_FORMATTER_MODEL` selects this separate formatter (default:
-   `SwissAI-Research/Qwen/Qwen3.8-27B`), independently of the solver, structurer
-   and grader. It receives answer labels and raw solver output only. Mapping can
-   still associate text with the wrong part, so review the saved original when
-   needed. The formatter shares the same request limiter and has no output cap.
-   The UI shows its model, status and usage separately. Raw solver text is saved
-   before formatting; **Retry formatting** repeats only that stage for the target,
-   then allows dependent subquestions to continue. Old runs, direct PDF requests
-   and structured-JSON solving retain their existing response formats.
+   New Markdown runs make no formatter request. Legacy runs keep their saved
+   formatter and **Retry formatting** behavior. Direct PDF and structured JSON
+   solving retain their existing response formats. Marking preparation, blind
+   reference generation when needed, and retries can add requests beyond
+   the three grading votes. A targeted retry only scores the requested labels.
    The boundary splitter preserves printed point values and MCQ choices as text.
-   Shared grading preparation reads these allocations and any printed marks in
-   available official solutions before the grading votes. Supplied rubrics and
-   matched structured points are preserved. Missing allocations leave the exam
-   score incomplete; equal weighting applies only when no official points are known.
+   When matching an official solution PDF, one structuring request for the
+   entire exam finds the solution regions and reads printed marks together.
+   See [Official solution PDFs and printed points](#official-solution-pdfs-and-printed-points).
+   Supplied rubrics and matched structured points are preserved.
 3. Open a saved run to see its model, settings, answer parts, status, runtime and
    token usage and diagrams. Per-question progress and outcomes are saved after each request;
    one failure does not discard other answers. Previous outcomes and grades are
@@ -538,8 +535,8 @@ Up to **four exam or grading jobs** can run at once. Start another exam or model
 while the first is running; the progress panel tracks each job independently and
 recovers active jobs after a refresh. Background results do not replace a different
 exam or an edited draft. Each PDF or raw Markdown job uses up to four solver requests at once.
-Each grading job assesses up to four answers at once, with three independent
-votes running concurrently per answer. Calls wait when the shared quota is full.
+Each grading job assesses up to four questions at once, with three independent
+votes running concurrently per question. Calls wait when the shared quota is full.
 All live solver, formatter, structuring, grader and model-list requests share
 **at most 10 request starts per rolling minute**, spaced **at least 6.5 seconds
 apart** to avoid bursts. The CLI, extractor and UI instances using this checkout
@@ -556,7 +553,7 @@ Open **Batch results** in the sidebar to follow a saved exam/model comparison.
 The page updates while a batch runs, then retains an exam-by-model score table,
 coverage, failed parts, usage and links to each run for optional human review.
 Scores are provisional automatic grades from the same configured grader, using
-three votes per answer. The mean includes only complete exam scores; incomplete
+three votes per question. The mean includes only complete exam scores; incomplete
 scores remain subtotals and failures are never silently counted as zero. Coverage
 is shown alongside every mean. Batch records and results stay in ignored local
 storage. The page supports Standard model comparisons and the optional Qwen or
@@ -567,7 +564,7 @@ New comparisons created through `/api/exam-batches` can set
 grading pass; missing references fail explicitly. Omitting the policy uses available
 materials for Standard batches and official solution PDFs for Python batches.
 Solver summaries record the execution mode,
-grouping policy and formatter model so the pipeline can be checked without opening
+grouping policy and any legacy formatter model so the pipeline can be checked without opening
 exam answers.
 By default, batch experiments retry a failed solver question at most **twice after
 its initial attempt**. An explicit, selected solver-retry authorization can grant
@@ -577,12 +574,12 @@ For a saved Qwen Python v3 run, the authenticated
 `"model_override": "CSCS-Inference/Qwen/Qwen3.8-27B-FP8"` alongside its
 `batch_id`, `item_id`, one-element `question_ids` list and durable `request_id`.
 This grants one extra attempt only to the selected failed solver group, which
-must have no affected descendants. Both solving and verbatim formatting for
-that group use FP8. Its saved child run records `question_model_overrides`, and
+must have no affected descendants. The solver uses FP8 for that group. Historical
+runs with a formatter also switch that formatter. Its saved child run records `question_model_overrides`, and
 Results labels the mixed endpoints; the original base model is not relabelled.
 If that FP8 attempt fails, an explicit new authorization with
 `"model_override": "SwissAI-Research/Qwen/Qwen3.8-27B"` returns only that failed
-group to the base endpoint for solving and formatting. The child records this
+group to the base endpoint. The child records this
 return explicitly, retaining the FP8 ancestor and both request receipts.
 Other answers, grades, frozen official references and attempt counts are
 preserved. A recovered answer continues the original assessment rather than
@@ -656,7 +653,7 @@ allowance. Repeated requests while that recovery is active do not launch duplica
 The app matches the exact `Exam_<id>_sol.pdf` filename or a pair from
 `--solution-map`. A missing or ambiguous match blocks preparation.
 
-For numbered Markdown runs, **one request per exam** goes to
+For new `full-response-v1` Markdown runs, **one request per exam** goes to
 `SWISSAI_STRUCTURING_MODEL` before the grading votes.
 
 1. Python sends the question IDs, printed labels and question source material,
@@ -834,20 +831,19 @@ pages are stored separately in ignored `results/solution_pages/`; deleting their
 run also deletes these snapshots, while the original PDFs stay untouched.
 
 On a saved run, choose a grader model and press **Grade exam**. Leaving its model
-field blank uses the local `SWISSAI_GRADER_MODEL` setting. Structured questions and
+field blank uses DeepSeek for new Markdown runs and the local
+`SWISSAI_GRADER_MODEL` setting for other standard runs. Structured questions and
 available reference files fill the grading materials automatically. Each grader
 request gets the exact question, choices and relevant shared context, rather than
 the whole exam. You can edit materials or select a subset in **Model assessment**.
 For legacy Markdown without a matching inventory, optional question text and the
 problem label accompany the saved full exam context.
 
-Before the votes, common preparation reads explicit point allocations and marking
-instructions from the saved questions and available official solutions for Markdown,
-structured JSON and direct PDF runs. A solution PDF's printed subpart points are
-used when readable and unambiguous. This produces criteria only from explicit
-printed marks, preserves supplied rubrics and never invents an allocation. If no
-complete set of maxima is available, the exam score retains provisional equal
-weighting. The modes below apply after that preparation.
+Before the votes, [automatic solution PDF preparation](#official-solution-pdfs-and-printed-points)
+or the separate printed-point reader supplies any explicit marks and grading
+instructions. Missing allocations are flagged. Provisional equal weighting
+applies only when no official points are known. The modes below apply after
+preparation.
 
 | Supplied material | Assessment |
 | --- | --- |
@@ -1011,11 +1007,11 @@ Code boundaries are deliberately small:
   plans by source content and preparation policy.
 - `markdown_subquestion_runs.py`: runs numbered questions with their lettered
   parts together and retries dependencies, retaining historical subquestion support.
-- `answer_formatter.py`: maps free-text solver output to answer fields through
-  original line ranges, preserving the source and validating saved mappings offline.
+- `answer_formatter.py` retains the response policy and historical line mappings.
+- `grouped_grading.py` validates three full-response votes and aggregates them by label.
 - `python_solver.py` / `python_tool.py`: the streamed model/tool loop and isolated
   persistent Python sessions for new v3 runs, with saved v1/v2 behavior retained.
-- `python_exam.py`: connects that loop to the existing question split, formatter
+- `python_exam.py`: connects that loop to the existing question split
   and grading flow without exposing grading references to the solver.
 - `python_pipeline.py`: standalone JSONL runs and monitoring, plus request-counting
   and limit-validation helpers shared by the exam pipeline.
@@ -1057,7 +1053,7 @@ Standard batches accept the same optional `reasoning_effort` setting, preserve i
 with the campaign, and send it on each solver run. An explicit setting requires
 all selected solver models to be GLM-5.3 or GLM-5.3-Flash. The
 [Flash model card](https://huggingface.co/zai-org/GLM-5.3-Flash#note)
-also documents `low`, `high` and `max`. Grader and formatter settings are separate.
+also documents `low`, `high` and `max`. Grader settings are separate.
 
 The client uses the documented top-level `reasoning_effort` request field.
 Support depends on the selected endpoint; unsupported settings fail explicitly

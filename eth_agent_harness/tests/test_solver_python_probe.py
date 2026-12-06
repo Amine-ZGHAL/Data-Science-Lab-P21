@@ -39,6 +39,16 @@ class PythonProbeTests(unittest.TestCase):
                                                   solver_request={"status": "failed", "api_calls": 1})
         self.record["grading"] = {"SAVED_GRADE_NOT_INPUT": "UNCHANGED"}
 
+    def test_full_response_source_reports_no_formatter(self):
+        self.deepseek_failed_source()
+        self.record.pop("formatter_model")
+        self.record["answer_formatting_policy"] = "full-response-v1"
+        result = self.run_probe(DEEPSEEK_PROBE_MODEL)
+        self.assertEqual(result["modes"]["python"]["status"], "ok")
+        self.assertEqual(result["answer_formatting_policy"], "full-response-v1")
+        self.assertIsNone(result["formatter_model"])
+        self.assertEqual(result, python_probe_status(self.root, self.request_id))
+
     def test_failed_deepseek_python_source_is_probed_without_mutating_its_saved_state(self):
         self.deepseek_failed_source()
         original = deepcopy(self.record)

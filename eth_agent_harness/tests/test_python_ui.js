@@ -152,7 +152,7 @@ test("live and saved counters show actual zero counts and HTTP resends separatel
   b.state.jobs.set("invented-job", {id: "invented-job", python_metrics: counts}); b.renderJobs();
   assert.match(content(b.nodes.get("job-list")), /Solver model calls: 2 · HTTP attempts: 3 · Python runs: 0/);
   b.renderPythonSummary({solver_pipeline: "qwen_python", python_counts: counts, python_settings: {max_model_calls: 8, max_python_calls: 6}});
-  assert.match(content(b.nodes.get("run-python-summary")), /Splitting, formatting and grading calls are separate/);
+  assert.match(content(b.nodes.get("run-python-summary")), /Splitting, legacy formatting and grading calls are separate/);
   b.renderPythonSummary({}); assert.equal(b.nodes.get("run-python-summary").hidden, true);
   assert.match(b.pythonCountsLabel({}), /Solver model calls: —/);
 });

@@ -14,7 +14,7 @@ from eth_harness.client import ClientError
 from eth_harness.course_retrieval import retrieve_course_passages
 from eth_harness.exams import _exam_id
 from eth_harness.ui_server import UIApp
-from test_markdown_freeform_runs import Formatter, FreeSolver
+from test_markdown_freeform_runs import FreeSolver
 from test_markdown_numbered_group_runs import NumberedStructurer, numbered_exam
 from test_markdown_subquestion_runs import data
 
@@ -38,7 +38,7 @@ class CourseRetrievalTests(unittest.TestCase):
 
     def test_ui_and_cli_reuse_splits_and_freeze_matching_passages(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             source = root / "source"
             source.mkdir()
             exam = "synthetic.llm.md"
@@ -52,8 +52,7 @@ class CourseRetrievalTests(unittest.TestCase):
             course.write_text(json.dumps(row) + "\n", encoding="utf-8")
             structurer = NumberedStructurer(whole, targets)
             solver = FreeSolver(failures={"md_1_q_1": ClientError("Synthetic failure")})
-            formatter = Formatter()
-            clients = {"solver": solver, "formatter": formatter, "structuring": structurer}
+            clients = {"solver": solver, "structuring": structurer}
             app = UIApp(root, exam_output=source)
             exam_id = _exam_id(exam)
             self.assertEqual(app.exam_detail(exam_id)["course_chunk_files"], [course.name])
@@ -70,7 +69,7 @@ class CourseRetrievalTests(unittest.TestCase):
                 run = app.exam_store.run(job["run_id"])
                 self.assertEqual(len(structurer.calls), 2)
                 self.assertNotIn("COURSE_MARKER", repr(structurer.calls))
-                self.assertNotIn("COURSE_MARKER", repr(formatter.calls))
+                self.assertNotIn("formatter_model", run)
                 self.assertNotIn("COURSE_MARKER", repr(run["solver_questions"]))
                 payload = next(data(messages) for messages, _ in solver.calls
                                if data(messages)["question_id"] == "md_1_q_1")
@@ -80,8 +79,7 @@ class CourseRetrievalTests(unittest.TestCase):
                 row["content"] = "Replacement course text."
                 course.write_text(json.dumps(row) + "\n", encoding="utf-8")
                 retry_solver = FreeSolver()
-                retry_id = app.exam_store.retry_run(run["id"], retry_solver, question_id="md_1_q_1",
-                                                    formatter_factory=lambda: formatter)
+                retry_id = app.exam_store.retry_run(run["id"], retry_solver, question_id="md_1_q_1")
                 self.assertEqual(app.exam_store.run(retry_id)["course_passages"], run["course_passages"])
                 self.assertIn("COURSE_MARKER", repr(retry_solver.calls))
 

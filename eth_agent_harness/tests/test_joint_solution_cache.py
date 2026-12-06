@@ -16,6 +16,8 @@ from eth_harness.solution_pdf_preparation import (
 )
 from eth_harness.storage import HarnessError
 from test_joint_solution_preparation import numbered_pages
+from test_majority_grading import scripted_majority
+from test_multimodal_grading import StreamingClient, image_urls
 import test_solution_pdf_preparation as fixture
 
 
@@ -178,3 +180,24 @@ class JointSolutionCacheTests(unittest.TestCase):
                 self.assertEqual(crop.getpixel((0, 0)), (20 * page, 80, 100))
         self.assertIn(global_rule, str(cases[2]["rubric"]))
         self.assertNotIn(local_rule, str(cases[2]["rubric"]))
+
+        # One sibling lacks printed points but still receives the shared scoring image.
+        vote = {"results": [
+            {"question_id": "1a", "verdict": "correct", "reason": "Correct method.",
+             "review_required": False, "review_reason": ""},
+            {"question_id": "answer_b", "scores": [{"criterion_id": "printed_points", "points": 1,
+                                                     "reason": "Missing units."}],
+             "review_required": False, "review_reason": ""},
+        ]}
+        grader = StreamingClient(vote, vote, vote)
+        results = scripted_majority(grader).grade_group(cases[:2])
+        self.assertEqual([r["points"] for r in results], [None, 1])
+        self.assertEqual(len(grader.calls), 3)
+        for messages, _ in grader.calls:
+            self.assertEqual(image_urls(messages), [i["data_url"] for i in second])
+            a, b = json.loads(messages[1]["content"][0]["text"])["questions"]
+            self.assertEqual(a["reference_images"], [i["path"] for i in first])
+            self.assertEqual(b["reference_images"], [i["path"] for i in second])
+            self.assertNotIn(local_rule, str(a))
+            self.assertIn(local_rule, str(b))
+            self.assertIn(global_rule, str(b))

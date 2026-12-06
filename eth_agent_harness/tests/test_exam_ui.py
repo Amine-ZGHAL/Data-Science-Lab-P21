@@ -207,7 +207,6 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 model=client.model, reasoning_effort="low")))
         self.assertEqual(make.call_args_list, [
             call(self.root, "solver", model=client.model, reasoning_effort="low"),
-            call(self.root, "formatter"),
             call(self.root, "structuring"),
         ])
         record = self.app.exam_run_detail(job["run_id"])
@@ -252,8 +251,7 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         with patch("eth_harness.__main__.make_client", return_value=second_solver) as make:
             second_job = self.finish(reopened, reopened.start_exam_run(
                 self.exam_payload(model=second_solver.model)))
-        self.assertEqual(make.call_args_list, [call(self.root, "solver", model=second_solver.model),
-                                               call(self.root, "formatter")])
+        self.assertEqual(make.call_args_list, [call(self.root, "solver", model=second_solver.model)])
         record = reopened.exam_run_detail(second_job["run_id"])
         self.assertEqual(record["model"], second_solver.model)
         self.assertEqual(record["structuring_model"], structurer.model)
@@ -268,9 +266,10 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual(record["subquestion_plan"], original["subquestion_plan"])
         self.assertEqual(record["subquestion_preparation"]["source"], "cached")
         self.assertEqual(len(second_solver.calls), 2)
-        self.assertEqual(record["api_calls"], 4)
-        self.assertTrue(all(answer["answer"].strip() == "Invented fresh answer from the second model."
-                            for answer in record["answers"]))
+        self.assertEqual(record["api_calls"], 2)
+        text = "Invented fresh answer from the second model."
+        self.assertEqual([answer["answer"] for answer in record["answers"]],
+                         [f"### a\n{text}\n### b\n{text}"] * 2 + [f"### 2\n{text}"])
         self.assertTrue(all(messages[0]["content"] == CONCISE_NUMBERED_GROUP_FREEFORM_SYSTEM
                             for messages, _ in second_solver.calls))
 
@@ -288,7 +287,6 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
                 self.exam_payload(model=solver.model, budget=None)))
         record = reopened.exam_run_detail(job["run_id"])
         self.assertEqual(make.call_args_list, [call(self.root, "solver", model=solver.model),
-                                               call(self.root, "formatter"),
                                                call(self.root, "structuring")])
         self.assertEqual(record["execution_mode"], "markdown_subquestions")
         self.assertEqual(record["markdown_split"], legacy["markdown_split"])

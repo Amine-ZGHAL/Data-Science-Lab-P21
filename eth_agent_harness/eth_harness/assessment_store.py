@@ -17,7 +17,7 @@ import re
 import uuid
 
 from .exams import EXAM_ID, RUN_ID, MAX_RUN_BYTES, _no_symlinks, _read_text
-from .grading_adapters import build_cases
+from .grading_adapters import build_cases, response_sources, validate_response_sources
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, grading_mode,
                                 valid_question_id, validate_case, validate_materials, validate_result)
 from .grading_pipeline import MAJORITY_PROMPT_VERSION, PROMPT_VERSION
@@ -139,7 +139,8 @@ class AssessmentStore:
         keys = {"id", "run_id", "exam_id", "exam_sha256", "created_at", "model", "budget",
                 "status", "materials", "cases", "results", "parent_id", "summary",
                 "schema_version", "prompt_version", "input_sha256", "answer_labels"}
-        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency", "new_result_ids", "grouped_scoring"}
+        optional = {"grading_context", "exam_score", "kind", "printed_marking", "answer_concurrency",
+                    "new_result_ids", "grouped_scoring", "response_sources"}
         if (not isinstance(record, dict) or not keys <= set(record) or set(record) - keys - optional
                 or record["id"] != identifier
                 or type(record["schema_version"]) is not int or record["schema_version"] != 1
@@ -171,7 +172,19 @@ class AssessmentStore:
                     or case["rubric"] != material["rubric"]
                     or case["reference_solution"] != material["reference_solution"]):
                 raise HarnessError("Assessment materials do not match the input snapshot.")
-        if record["input_sha256"] != self._input_hash(cases):
+        grouped = record.get("grouped_scoring", {})
+        if "grouped_scoring" in record:
+            from .estimated_points import validate_grouped_inputs
+            validate_grouped_inputs(grouped, materials, cases, record["grading_context"]["inventory"])
+            if (not grouped["groups"] or grouped["original_marking"] != record.get("printed_marking")
+                    or any(group["model"] != record["model"] for group in grouped["groups"])):
+                raise HarnessError("Grouped scoring must retain its saved grader and original marking evidence.")
+        sources = record.get("response_sources")
+        if "response_sources" in record:
+            composites = {group["representative_id"] for group in grouped.get("groups", [])}
+            validate_response_sources(sources, [case for case in cases if case["question_id"] not in composites])
+        original_sources = grouped.get("response_sources", sources)
+        if record["input_sha256"] != self._input_hash(cases, sources):
             raise HarnessError("The assessment input snapshot is damaged.")
         results = record["results"]
         by_id = {case["question_id"]: case for case in cases}
@@ -196,6 +209,10 @@ class AssessmentStore:
             if not isinstance(identifier, str) or identifier not in by_id or identifier in seen:
                 raise HarnessError("Invalid or duplicate assessment result.")
             validate_result(result, by_id[identifier])
+            shared = result.get("voting", {}).get("group_question_ids")
+            if shared and (identifier not in (sources or {}) or
+                           any(original_sources.get(key) != sources[identifier] for key in shared)):
+                raise HarnessError("Saved votes refer to a different solver response.")
             seen.add(identifier)
         expected_summary = _summary(cases, results)
         if record["summary"] != expected_summary:
@@ -209,14 +226,6 @@ class AssessmentStore:
             if not set(by_id) <= answer_ids or record.get("exam_score") != build_exam_score(
                     inventory, results, grouped_scoring=record.get("grouped_scoring")):
                 raise HarnessError("The saved exam score does not match its question inventory and results.")
-        if "grouped_scoring" in record:
-            from .estimated_points import validate_grouped_inputs
-            validate_grouped_inputs(record["grouped_scoring"], materials, cases,
-                                    record.get("grading_context", {}).get("inventory"))
-            if (not record["grouped_scoring"]["groups"]
-                    or record["grouped_scoring"]["original_marking"] != record.get("printed_marking")
-                    or any(group["model"] != record["model"] for group in record["grouped_scoring"]["groups"])):
-                raise HarnessError("Grouped scoring must retain its saved grader and original marking evidence.")
         if "printed_marking" in record:
             marking = validate_marking(record["printed_marking"])
             marking_inventory = (record["grouped_scoring"]["original_inventory"] if "grouped_scoring" in record
@@ -232,10 +241,11 @@ class AssessmentStore:
                 raise HarnessError("Invalid assessment completion status.")
 
     @staticmethod
-    def _input_hash(cases):
+    def _input_hash(cases, sources=None):
         digest = hashlib.sha256()
         encoder = json.JSONEncoder(ensure_ascii=True, sort_keys=True, allow_nan=False)
-        for part in encoder.iterencode(cases):
+        inputs = cases if sources is None else {"cases": cases, "response_sources": sources}
+        for part in encoder.iterencode(inputs):
             digest.update(part.encode())
         return digest.hexdigest()
 
@@ -329,6 +339,7 @@ class AssessmentStore:
                   for answer in run["answers"] if answer["id"] in selected}
         model, budget = pipeline.client.model, pipeline.budget
         validate_settings(model, budget)
+        sources = response_sources(run, cases) if kind == "grading" else None
         record = {"id": "assessment_" + uuid.uuid4().hex,
                   "run_id": run["id"], "exam_id": run["exam_id"], "exam_sha256": run["exam_sha256"],
                   "created_at": datetime.now(timezone.utc).isoformat(), "model": model, "budget": budget,
@@ -337,7 +348,9 @@ class AssessmentStore:
                   "answer_labels": labels,
                   "schema_version": 1, "prompt_version": getattr(pipeline, "prompt_version", PROMPT_VERSION),
                   "kind": kind,
-                  "input_sha256": self._input_hash(cases)}
+                  "input_sha256": self._input_hash(cases, sources)}
+        if sources is not None:
+            record["response_sources"] = sources
         if inventory is not None:
             record["grading_context"] = {"inventory": validate_inventory(inventory)}
             record["exam_score"] = build_exam_score(inventory, [])
@@ -387,13 +400,16 @@ class AssessmentStore:
         removed = {identifier for group in grouped["groups"] for identifier in group["member_answer_ids"]}
         cases = prepared["cases"]
         record = copy.deepcopy(parent)
+        if "response_sources" in record:
+            record["response_sources"] = {key: source for key, source in record["response_sources"].items()
+                                          if key not in removed}
         record.update(id="assessment_" + uuid.uuid4().hex, parent_id=parent["id"],
                       created_at=datetime.now(timezone.utc).isoformat(), status="running",
                       materials=prepared["materials"], cases=cases, grouped_scoring=grouped,
                       grading_context={"inventory": prepared["inventory"]},
                       results=[copy.deepcopy(result) for result in parent["results"]
                                if result["question_id"] not in removed],
-                      new_result_ids=changed, input_sha256=self._input_hash(cases))
+                      new_result_ids=changed, input_sha256=self._input_hash(cases, record.get("response_sources")))
         record["answer_labels"] = {key: copy.deepcopy(parent["answer_labels"][key])
                                    for key in {case["question_id"] for case in cases}}
         for group in grouped["groups"]:
@@ -454,10 +470,16 @@ class AssessmentStore:
         selected = set(by_id)
         results = [copy.deepcopy(item) for item in parent["results"] if item["question_id"] not in changed]
         record = copy.deepcopy(parent)
+        sources = response_sources(run, cases)
+        if (("response_sources" in parent) != (sources is not None)
+                or any(sources[key] != source for key, source in parent.get("response_sources", {}).items())):
+            raise HarnessError("The continued assessment must retain its original solver question identities.")
+        if sources is not None:
+            record["response_sources"] = sources
         record.update(id="assessment_" + uuid.uuid4().hex, parent_id=parent["id"], run_id=run["id"],
                       created_at=datetime.now(timezone.utc).isoformat(), status="running", budget=pipeline.budget,
                       cases=cases, materials=materials, results=results, new_result_ids=changed,
-                      input_sha256=self._input_hash(cases), summary=_summary(cases, results),
+                      input_sha256=self._input_hash(cases, sources), summary=_summary(cases, results),
                       grading_context={"inventory": validate_inventory(inventory)},
                       answer_labels={answer["id"]: {key: answer[key] for key in ("problem", "subproblem")}
                                      for answer in run["answers"] if answer["id"] in selected})
@@ -496,13 +518,20 @@ class AssessmentStore:
                     else case["question_id"] not in completed)]
         if "new_result_ids" in record:
             record["new_result_ids"] = [case["question_id"] for case in todo]
-        workers = min(concurrency, len(todo)) if todo else 1
+        sources = record.get("response_sources", {})
+        groups = {}
+        for case in todo:
+            identifier = case["question_id"]
+            key = (identifier in sources, sources.get(identifier, identifier))
+            groups.setdefault(key, []).append(case)
+        jobs = list(groups.items())
+        workers = min(concurrency, len(jobs)) if jobs else 1
         record["answer_concurrency"] = workers
         self._write(record)  # Freeze grading inputs and any point readings before voting.
         by_id = {item["question_id"]: item for item in record["results"]}
         previous_results = dict(by_id)
 
-        def grade_case(case):
+        def saved_reference(case):
             previous = previous_results.get(case["question_id"])
             reference = (previous["reference_solution"] if previous and previous["mode"] == "reference_free"
                          and previous["reference_solution"].strip() else None)
@@ -518,43 +547,51 @@ class AssessmentStore:
                     # metadata; an unreused reference is usable only once the
                     # separate assessment request was actually attempted.
                     reference = None
-            try:
-                options = {"generated_reference": reference} if reference is not None else {}
-                result = pipeline.grade(copy.deepcopy(case), **options)
-                return validate_result(result, case)
-            except Exception as exc:
-                # Never persist provider exceptions, credentials or response bodies.
-                return _failed(case, reference, exc)
+            return reference
 
-        def grade(case):
-            # The three votes inherit this one answer-level control. Completed
-            # ballots remain in their futures while only unfinished calls pause.
-            with question_scope(case["question_id"], "grading"):
-                return grade_case(case)
+        def grade(job):
+            (shared, source), cases = job
+            references = {case["question_id"]: ref for case in cases if (ref := saved_reference(case)) is not None}
+            # The three votes share one pause control, even for a multi-label response.
+            with question_scope(source, "grading"):
+                try:
+                    if shared:
+                        options = {"generated_references": references} if references else {}
+                        results = pipeline.grade_group(copy.deepcopy(cases), **options)
+                    else:
+                        options = {"generated_reference": references[source]} if references else {}
+                        results = [pipeline.grade(copy.deepcopy(cases[0]), **options)]
+                    if not isinstance(results, list) or len(results) != len(cases):
+                        raise HarnessError("Incomplete grading response.")
+                    return [validate_result(result, case) for result, case in zip(results, cases)]
+                except Exception as exc:
+                    # Never persist provider exceptions, credentials or response bodies.
+                    return [_failed(case, references.get(case["question_id"]), exc) for case in cases]
 
-        pending, next_case, finished = {}, 0, len(record["cases"]) - len(todo)
+        pending, next_job, finished = {}, 0, len(record["cases"]) - len(todo)
 
         def announce():
             if progress:
                 progress(f"Grading answers: {finished} of {len(record['cases'])} finished; "
-                         f"{len(pending)} in progress (up to {workers} simultaneous answers)")
+                         f"{len(pending)} in progress (up to {workers} simultaneous responses)")
 
         if todo:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="answer-grader") as executor:
                 def fill_slots():
-                    nonlocal next_case
-                    while len(pending) < workers and next_case < len(todo):
-                        pending[executor.submit(copy_context().run, grade, todo[next_case])] = next_case
-                        next_case += 1
+                    nonlocal next_job
+                    while len(pending) < workers and next_job < len(jobs):
+                        pending[executor.submit(copy_context().run, grade, jobs[next_job])] = next_job
+                        next_job += 1
 
                 fill_slots()
                 announce()
                 while pending:
                     done, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in sorted(done, key=pending.__getitem__):
-                        case = todo[pending.pop(future)]
-                        by_id[case["question_id"]] = future.result()
-                        finished += 1
+                        pending.pop(future)
+                        results = future.result()
+                        by_id.update((item["question_id"], item) for item in results)
+                        finished += len(results)
                         # Only this coordinator updates and saves the shared record.
                         record["results"] = [by_id[item["question_id"]] for item in record["cases"]
                                              if item["question_id"] in by_id]

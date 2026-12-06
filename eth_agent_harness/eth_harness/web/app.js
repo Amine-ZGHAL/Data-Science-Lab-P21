@@ -9,7 +9,7 @@
   const PYTHON_LABELS = {qwen_python: "Qwen + Python", deepseek_python: "DeepSeek + Python"};
   const state = {
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
-    busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false,
+    busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false, fullResponse: false,
     jobs: new Map(), jobTimers: new Map(), finishedJobs: [], submitting: false, maxActiveJobs: 4, rateLimit: 10, partSequence: 0, loadingModels: false, leaveResolve: null,
     assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
     assessmentVersion: 0, pendingMaterials: null, structured: null,
@@ -167,13 +167,13 @@
     if (container.hidden) return;
     container.append(element("strong", "", pythonLabel(run?.solver_pipeline)), element("p", "python-counts", pythonCountsLabel(run.python_counts)));
     if (run.python_settings) container.append(element("p", "field-hint", `Per subquestion: up to ${quantity(run.python_settings.max_model_calls, 0)} model calls and ${quantity(run.python_settings.max_python_calls, 0)} Python runs.`));
-    container.append(element("p", "field-hint", "Solver-only counts. Splitting, formatting and grading calls are separate; HTTP attempts include solver resends."));
+    container.append(element("p", "field-hint", "Solver-only counts. Splitting, legacy formatting and grading calls are separate. HTTP attempts include solver resends."));
   }
   function formattingRetry(run, part) { return run?.answer_formatting_policy === "verbatim-answer-format-v1" && part?.status !== "ok" && part?.solver_request?.status === "ok" && part.solver_request.finish_reason === "stop" && !!part.solver_request.raw_response?.trim() && !part.blocked_by?.length; }
   function executionLabel(run) { return run?.execution_mode === "page_batches" ? `Page groups · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_subquestions" ? `${numberedGroups(run) ? "Numbered subquestions" : "Markdown subquestions"} · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_questions" ? `Concurrent Markdown questions · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
   function markdownRunPreparation() {
     if (state.markdownSolverMode === "numbered_groups") return {
-      note: `Each Markdown request contains one subquestion, such as 1.1, with its nested parts (a), (b), (c) together. Subquestions 1.2 and 1.3 are separate requests. Shared givens and diagrams are included. Up to four independent questions run concurrently; related questions wait for the earlier solver answers they need. Unchanged Markdown reuses its saved plan across models. ${state.markdownAnswerFormatting ? "The solver answers freely; a separate Qwen formatter assigns its original text to the answer parts for grading. " : ""}Answers and grades remain separate by part. All calls share the ${state.rateLimit} requests/minute queue. Choose a vision-capable solver for diagrams.`,
+      note: `Each Markdown request contains one subquestion, such as 1.1, with its nested parts (a), (b), (c) together. Subquestions 1.2 and 1.3 are separate requests. Shared givens and diagrams are included. Up to four independent questions run concurrently; related questions wait for the earlier solver answers they need. Unchanged Markdown reuses its saved plan across models. ${state.fullResponse ? "Each of three grading votes reads the full response and scores every part separately. " : state.markdownAnswerFormatting ? "The solver answers freely; a separate Qwen formatter assigns its original text to the answer parts for grading. " : ""}All calls share the ${state.rateLimit} requests/minute queue. Choose a vision-capable solver for diagrams.`,
       stage: "Loading saved subquestions or preparing their plan…",
     };
     if (state.markdownSolverMode === "whole_problems") return {
@@ -1234,6 +1234,7 @@
       ? `Majority: ${winner} · ${voting.agreement_count || 0} / ${voting.total || 3} votes agree`
       : ballots.length ? "No majority · answer remains unscored" : "No votes · reference preparation did not complete"));
     const body = element("div", "assessment-vote-list");
+    if (voting.group_question_ids?.length > 1) body.append(element("p", "field-hint", `Each vote scored ${voting.group_question_ids.length} parts of the full response. This decision applies to this part alone. Shared request usage is counted once.`));
     if (ballots.length) body.append(element("p", "field-hint assessment-vote-concurrency", Number.isInteger(voting.concurrency) && voting.concurrency > 1 ? `Up to ${voting.concurrency} independent votes run simultaneously` : "Votes run sequentially"));
     ballots.forEach((ballot, index) => {
       const row = element("section", "assessment-ballot");
@@ -1742,7 +1743,7 @@
         `${inheritedFigurePlan(plan) ? "Inherited figure" : "Diagram description"} · ${id}`));
       else section.append(element("p", "inline-error", "An attached diagram description is missing from this saved plan."));
     });
-    if (refs.length) section.append(element("p", "field-hint", "Each referenced description is included once in each candidate’s input, the selection judge’s input when used, and the grader’s context. Python and answer formatting keep their existing roles."));
+    if (refs.length) section.append(element("p", "field-hint", "Each referenced description is included once in each candidate’s input, the selection judge’s input when used, and the grader’s context."));
     return section;
   }
   function attachedCoursePassages(passages) {
@@ -1781,10 +1782,12 @@
     const unfinished = results.length - complete - blocked - failed;
     const label = (id) => byQuestion.has(id) ? partLabel(byQuestion.get(id)) : id;
     $("question-results-summary").textContent = questions.length
-      ? `${complete} / ${questions.length} ${grouped ? "numbered subquestions" : "subquestions"} answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${blocked ? ` · ${blocked} blocked by earlier failures` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. ${grouped ? "Each request keeps its nested parts together; answers and grades remain separate by part. " : ""}Independent questions run together; dependent questions wait and receive only the required earlier solver answers. ${run.subquestion_preparation?.source === "cached" ? "Reused saved question plan; no planning request was made for this run." : "Questions, givens and dependencies are saved before solving."}`
+      ? `${complete} / ${questions.length} ${grouped ? "numbered subquestions" : "subquestions"} answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${blocked ? ` · ${blocked} blocked by earlier failures` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. ${grouped ? "Each request keeps its nested parts together. Grades remain separate by part. " : ""}Independent questions run together; dependent questions wait and receive only the required earlier solver answers. ${run.subquestion_preparation?.source === "cached" ? "Reused saved question plan; no planning request was made for this run." : "Questions, givens and dependencies are saved before solving."}`
       : "No saved subquestion plan is available yet. Subquestions are planned before solving; check the preparation responses below.";
     if (run.structuring_model) container.append(element("p", "field-hint", `Boundary model: ${run.structuring_model}`));
-    if (run.answer_formatting_policy) container.append(element("p", "field-hint", `Answer formatter: ${run.formatter_model || "Qwen"}. The solver answers freely; formatting keeps its original wording. Missing answers are marked, never filled in.`));
+    const fullResponse = run.answer_formatting_policy === "full-response-v1";
+    if (fullResponse) container.append(element("p", "field-hint", "Each grading vote reads the full solver response and scores each part separately."));
+    else if (run.answer_formatting_policy) container.append(element("p", "field-hint", `Answer formatter: ${run.formatter_model || "Qwen"}. The solver answers freely; formatting keeps its original wording. Missing answers are marked, never filled in.`));
     if (run.subquestion_preparation && (run.subquestion_structuring_model || run.structuring_model)) container.append(element("p", "field-hint", `Subquestion planning model: ${run.subquestion_structuring_model || run.structuring_model}`));
     if (run.markdown_preflight_error) container.append(element("p", "inline-error", run.markdown_preflight_error), element("p", "field-hint", "Adjust the linked diagrams or description mappings and start a new run. The saved plans remain available to review; individual retries are unavailable for this run."));
     const diagramCoverage = diagramContextOverview(plan); if (diagramCoverage) container.append(diagramCoverage);
@@ -1824,8 +1827,8 @@
           const previousAnswer = element("section", "pdf-subpart-answer"); previousAnswer.append(element("h4", "", partLabel(previous)));
           if (previous.question) previousAnswer.append(element("pre", "markdown-source", previous.question));
           const previousParts = Array.isArray(previous.answers) ? previous.answers : [previous.answer || {}];
-          previousParts.forEach((answer) => {
-            if (Array.isArray(previous.answers)) previousAnswer.append(element("h5", "", partLabel(answer)));
+          (fullResponse ? previousParts.slice(0, 1) : previousParts).forEach((answer) => {
+            if (!fullResponse && Array.isArray(previous.answers)) previousAnswer.append(element("h5", "", partLabel(answer)));
             if (answer.selected_option) previousAnswer.append(element("p", "question-selected-option", `Selected option: ${answer.selected_option}`));
             previousAnswer.append(element("p", "answer-text question-answer-text", answer.answer || answer.text || "No answer text was saved."));
           }); dependencies.append(previousAnswer);
@@ -1833,12 +1836,17 @@
       }
       if (item.error) body.append(element("p", "inline-error", item.error));
       if (item.blocked_by?.length) body.append(element("p", "field-hint", `No solver request was sent: ${item.blocked_by.map(label).join(" · ")} did not complete. Retry the failed prerequisite; its dependent parts will run afterward.`));
-      (item.answers || []).forEach((answer) => {
+      if (fullResponse && item.answers?.length) {
+        body.append(element("h4", "", item.answers.map(partLabel).join(" · ")),
+                    element("p", "answer-text question-answer-text", item.raw_response));
+      } else (item.answers || []).forEach((answer) => {
         const answerBlock = element("section", "pdf-subpart-answer"); answerBlock.append(element("h4", "", partLabel(answer)));
         if (answer.selected_option) answerBlock.append(element("p", "question-selected-option", `Selected option: ${answer.selected_option}`));
         answerBlock.append(element("p", "answer-text question-answer-text", answer.answer || "No answer returned.")); body.append(answerBlock);
       });
-      const raw = element("details", "assessment-reference"); raw.append(element("summary", "", "Original solver response"), element("pre", "markdown-source", item.raw_response || "No solver response was saved for this subquestion.")); body.append(raw);
+      if (!fullResponse || !item.answers?.length) {
+        const raw = element("details", "assessment-reference"); raw.append(element("summary", "", "Original solver response"), element("pre", "markdown-source", item.raw_response || "No solver response was saved for this subquestion.")); body.append(raw);
+      }
       if (item.formatting) {
         const formatting = item.formatting;
         body.append(element("p", "field-hint", `Formatting: ${formatting.model} · ${formatting.status === "ok" ? "Ready for grading" : "Failed"} · ${quantity(formatting.latency_seconds)} s · ${quantity(formatting.usage?.output_tokens, 0)} output tokens`));
@@ -1964,6 +1972,7 @@
     state.canAnswerSelection = data.answer_selection_available === true;
     state.canDeepSeekPython = data.python_solver_pipelines?.deepseek_python === PYTHON_MODELS.deepseek_python;
     state.markdownSolverMode = ["whole_problems", "numbered_groups"].includes(data.markdown_solver_mode) ? data.markdown_solver_mode : "subquestions";
+    state.fullResponse = data.markdown_answer_formatting === "full-response-v1";
     state.markdownAnswerFormatting = data.markdown_answer_formatting === "verbatim-answer-format-v1";
     if (Number.isInteger(data.max_active_jobs) && data.max_active_jobs > 0) state.maxActiveJobs = data.max_active_jobs;
     if (Number.isInteger(data.rate_limit?.requests_per_minute)) state.rateLimit = data.rate_limit.requests_per_minute;

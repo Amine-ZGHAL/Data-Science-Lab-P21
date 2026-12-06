@@ -51,11 +51,11 @@
     const overrides = item?.solver?.question_model_overrides;
     if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return [];
     return Object.values(overrides).filter((entry) => entry &&
-      typeof entry.solver_model === "string" && typeof entry.formatter_model === "string");
+      typeof entry.solver_model === "string" && (typeof entry.formatter_model === "string" || entry.formatter_model === null));
   }
   function mixedEndpointText(item) {
     const entries = endpointOverrides(item).filter((entry) =>
-      entry.solver_model !== item.model || entry.formatter_model !== item.model);
+      entry.solver_model !== item.model || (entry.formatter_model && entry.formatter_model !== item.model));
     if (!entries.length) return "";
     const models = [...new Set(entries.map((entry) => shortModel(entry.solver_model)))].join(", ");
     const sameFormatter = entries.every((entry) => entry.solver_model === entry.formatter_model);
@@ -64,8 +64,8 @@
   function endpointRetryText(item) {
     const mixed = mixedEndpointText(item);
     const returned = endpointOverrides(item).filter((entry) =>
-      entry.solver_model === item.model && entry.formatter_model === item.model).length;
-    const text = returned ? `Returned to ${shortModel(item.model)} for ${returned} ${returned === 1 ? "question" : "questions"}, including answer formatting. Earlier endpoint attempts remain in retry history.` : "";
+      entry.solver_model === item.model && (!entry.formatter_model || entry.formatter_model === item.model)).length;
+    const text = returned ? `Returned to ${shortModel(item.model)} for ${returned} ${returned === 1 ? "question" : "questions"}${item.solver?.answer_formatting_policy === "full-response-v1" ? "" : ", including answer formatting"}. Earlier endpoint attempts remain in retry history.` : "";
     return [mixed, text].filter(Boolean).join(" ");
   }
   function gradingReferences(item) {
@@ -348,9 +348,9 @@
     const pipeline = batch.solver_pipeline === "deepseek_python" ? "DeepSeek + Python"
       : batch.solver_pipeline === "qwen_python" ? "Qwen + Python" : "Standard baseline";
     const selection = batch.answer_selection?.policy === "three-solver-judge-v1"
-      ? " · Three solver candidates per numbered subquestion; the same solver model judges and selects one unchanged before formatting"
+      ? " · Three solver candidates per numbered subquestion. The same solver model judges and selects one unchanged for grading"
       : "";
-    $("batch-method").textContent = `${pipeline}${selection} · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams${reasoning} · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per answer. All requests share the local rate limit.`;
+    $("batch-method").textContent = `${pipeline}${selection} · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams${reasoning} · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per question for full responses. Each part has its own grade. All requests share the local rate limit.`;
     const referencePolicy = $("batch-reference-policy");
     if (batch.reference_policy === "solution_pdf") {
       const ready = (batch.items || []).filter((item) => gradingReferences(item).status === "ready").length;

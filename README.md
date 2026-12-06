@@ -54,7 +54,7 @@ that a provider request will avoid timing out. Requests have no local socket tim
 or response-size cap. HTTP 429 cooldowns are handled by the shared request gate;
 non-429 failures follow the selected run or batch retry policy.
 
-Numbered Markdown runs with a matching official solution PDF
+New Markdown runs (`full-response-v1`) with a matching official solution PDF
 use **one preparation request per exam**. The structuring model sees the
 question labels and source material, compact images of all solution pages and
 any solution boundaries Python could identify from printed headings. Those
@@ -99,18 +99,13 @@ shows each saved request and its outcomes; answers and grades remain separate by
 lettered part. Requests share the 10/minute queue. Historical whole-problem and
 individual-subquestion runs retain their saved grouping and retry behavior.
 The UI describes the running server's mode; restart it to use the new grouping.
-New Markdown runs let the solver answer in ordinary text. A separate Qwen formatter
-then maps that text to the planned answer parts for grading. It selects original
-text ranges; it cannot rewrite calculations or fill missing answers. The original
-response and formatting result are saved separately. **Retry formatting** reuses
-the saved solver response. Set `SWISSAI_FORMATTER_MODEL` to override the default
-`SwissAI-Research/Qwen/Qwen3.8-27B`. Formatting shares the 10/minute queue and has
-no app-set output-token cap. Existing runs keep their original response pipeline.
-The boundary split preserves printed points and choices as source text. The shared
-grading preparation reads those points and any printed allocations in official
-solution materials; supplied rubrics and matched structured points are preserved.
-Known parent totals are preserved; missing subpart allocations can leave a score
-incomplete rather than silently replacing those totals with equal weights.
+New Markdown runs send the selected solver response unchanged to DeepSeek by
+default. Each of three independent grading votes scores every planned label
+in the numbered question. Each label gets its own majority decision. Shared
+reasoning can support several parts. No Qwen formatter call is made.
+Older runs keep their saved response pipeline for retries.
+The boundary split preserves printed points and choices as source text for
+grading preparation.
 Choose vision-capable solver and grader models for exams with diagrams.
 Then choose a grader and press **Grade exam** to see the model
 score and per-question results. **Human review** opens an optional manual draft.
@@ -169,8 +164,8 @@ Keep keys, exams, outputs, and results local and Git-ignored. Never commit or
 share them, and keep solutions out of solver inputs.
 
 Start up to four exam or grading runs at once. Each PDF run solves up to four
-page groups simultaneously; each assessment grades up to four answers, with
-three concurrent votes per answer. All live model requests share a rolling limit of
+page groups simultaneously. Each assessment can grade four questions at once,
+with three concurrent votes per question. All live model requests share a rolling limit of
 10 starts per minute; extra requests wait automatically. Progress is tracked
 separately, and background completions preserve the exam and drafts you are viewing.
 

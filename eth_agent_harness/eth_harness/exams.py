@@ -795,6 +795,8 @@ class ExamStore:
                     parent = strict_json(_read_text(parent_path, MAX_RUN_BYTES))
                     _validate_record(parent, parent_id)
                     validate_preparation_history(parent)
+                    if any(parent.get(key) != current.get(key) for key in ("answer_formatting_policy", "formatter_model")):
+                        raise HarnessError("A retry cannot change its saved answer policy or formatter.")
                     if parent.get("solver_input_policy") != current.get("solver_input_policy"):
                         raise HarnessError("A retry cannot change its saved solver input policy.")
                     if any(parent.get(key) != current.get(key) for key in ("course_retrieval", "course_passages")):
@@ -892,10 +894,10 @@ class ExamStore:
         parent = self.retryable_run(run_id, question_id=question_id, batch_id=batch_id, model_override=model_override)
         if parent.get("answer_selection") is not None and model_override is not None:
             raise HarnessError("A selected-answer retry must retain its frozen candidate endpoints.")
-        from .retry_models import effective_question_models, QWEN_FP8_MODEL
+        from .retry_models import effective_question_models, override_models, QWEN_FP8_MODEL
         models = effective_question_models(parent, question_id)
         if model_override is not None:
-            models = {"solver_model": model_override, "formatter_model": model_override}
+            models = override_models(parent, model_override)
         model = getattr(client, "model", None)
         if not isinstance(model, str) or model != models["solver_model"]:
             raise HarnessError("Retry this part with the original saved solver model.")
@@ -905,7 +907,7 @@ class ExamStore:
             from .python_exam import require_python_client
             require_python_client(client, pipeline=parent["solver_pipeline"],
                                   model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
-        if parent.get("answer_formatting_policy"):
+        if parent.get("formatter_model"):
             from .markdown_subquestion_runs import _formatter_client
             formatter_client = _formatter_client(formatter_client, formatter_factory, model=models["formatter_model"])
         record = deepcopy(parent)
@@ -940,7 +942,7 @@ class ExamStore:
         if parent.get("execution_mode") == "markdown_subquestions":
             from .markdown_subquestion_runs import retry_subquestion
             return retry_subquestion(self, record, client, question_id=question_id, progress=progress,
-                                     formatter_client=formatter_client if parent.get("answer_formatting_policy") else None,
+                                     formatter_client=formatter_client if parent.get("formatter_model") else None,
                                      judge_client=judge_client, judge_factory=judge_factory)
         if parent.get("execution_mode") == "markdown_questions":
             from .markdown_runs import retry_markdown_question
@@ -1036,16 +1038,15 @@ class ExamStore:
                 raise HarnessError("Invalid frozen Python execution policy.")
             if solver_input_policy is not None and python_policy != PYTHON_SOLVER_POLICY:
                 raise HarnessError("Compact Python inputs require the current Python execution policy.")
-            if (not markdown_numbered_groups or
-                    (formatter_client is None and formatter_factory is None)):
-                raise HarnessError("Python solving requires the existing numbered Markdown and formatter pipeline.")
+            if not markdown_numbered_groups:
+                raise HarnessError("Python solving requires numbered Markdown groups.")
         elif python_settings is not None or python_policy is not None:
             raise HarnessError("Python settings require a Python solver pipeline.")
         if answer_selection is not None:
             from .answer_selection import validate_selection_config
             answer_selection = validate_selection_config(answer_selection)
-            if not markdown_numbered_groups or (formatter_client is None and formatter_factory is None):
-                raise HarnessError("Three-candidate selection requires the numbered Markdown and formatter pipeline.")
+            if not markdown_numbered_groups:
+                raise HarnessError("Three-candidate selection requires numbered Markdown groups.")
         elif judge_client is not None or judge_factory is not None:
             raise HarnessError("A judge requires the three-candidate selection policy.")
         exam = self.exam(exam_id)

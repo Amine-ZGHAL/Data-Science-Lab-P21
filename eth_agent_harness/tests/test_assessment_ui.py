@@ -5,11 +5,22 @@ from unittest.mock import patch
 
 from eth_harness.client import ClientError, Completion
 from eth_harness.storage import HarnessError
-from eth_harness.ui_server import UIApp, make_server
+from eth_harness.ui_server import PYTHON_GRADER_MODEL, UIApp, make_server
 import test_exams as exam_fixtures
 import test_ui as fixtures
 from test_request_limiter import auto_advance_limiter
 from marking_fixtures import is_marking, neutral_marking
+
+
+def singleton_response(messages, response):
+    """Keep legacy, custom-answer and blind calls separate from full responses."""
+    content = messages[1]["content"]
+    if isinstance(content, str):
+        data = json.loads(content)
+        if "questions" in data and "candidate_answer" in data:
+            question, = data["questions"]
+            return {"results": [{"question_id": question["question_id"], **response}]}
+    return response
 
 
 class AssessmentGrader:
@@ -32,7 +43,7 @@ class AssessmentGrader:
                         "reason": "The invented answer gives four."}],
             "review_required": False, "review_reason": "",
         }
-        return Completion(json.dumps(answer), 30, 15, "stop")
+        return Completion(json.dumps(singleton_response(messages, answer)), 30, 15, "stop")
 
 
 class QueuedGrader(AssessmentGrader):
@@ -48,7 +59,8 @@ class QueuedGrader(AssessmentGrader):
             self.marking_calls.append((deepcopy(messages), max_tokens))
             return Completion(json.dumps(neutral_marking(messages)), 30, 15, "stop")
         self.calls.append((deepcopy(messages), max_tokens))
-        return Completion(json.dumps(self.responses[len(self.calls) - 1]), 30, 15, "stop")
+        response = singleton_response(messages, self.responses[len(self.calls) - 1])
+        return Completion(json.dumps(response), 30, 15, "stop")
 
 
 class AssessmentFixtures:
@@ -118,7 +130,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         self.assertEqual(job["run_id"], run_id)
         self.assertEqual(self.app.exam_run_detail(run_id), manual)
         self.assertEqual(len(solver.calls), 4)  # Boundaries, grouping and two solves.
-        self.assertEqual(len(solver.formatting_calls), 2)
+        self.assertEqual(solver.formatting_calls, [])
         self.assertEqual(len(grader.calls), 6)
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.calls))
         self.assertNotIn("SYNTHETIC-PRIVATE-SOLUTION", json.dumps(solver.formatting_calls))
@@ -194,7 +206,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
         with patch("eth_harness.__main__.make_client", return_value=grader) as make:
             self.finish(self.app, self.app.start_exam_assessment(self.assessment_payload(
                 run_id, model="", materials=[material])))
-        make.assert_called_once_with(self.root, "grader", model=None)
+        make.assert_called_once_with(self.root, "grader", model=PYTHON_GRADER_MODEL)
         self.assertEqual(len(grader.calls), 3)
         self.assertIn("# Invented arithmetic", json.dumps(grader.calls))
         assessment = self.app.exam_assessments(run_id)["assessments"][0]
@@ -303,7 +315,7 @@ class AssessmentUIWorkflowTests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_unexpected_pipeline_failure_saves_safe_failed_results(self):
         run_id = self.run_exam()
-        with patch("eth_harness.ui_server.MajorityGradingPipeline.grade", side_effect=RuntimeError("SYNTHETIC-SENSITIVE-DETAIL")):
+        with patch("eth_harness.ui_server.MajorityGradingPipeline.grade_group", side_effect=RuntimeError("SYNTHETIC-SENSITIVE-DETAIL")):
             assessment, grader = self.assess(run_id)
         self.assertEqual(assessment["status"], "failed")
         self.assertEqual(assessment["summary"]["failed"], 2)

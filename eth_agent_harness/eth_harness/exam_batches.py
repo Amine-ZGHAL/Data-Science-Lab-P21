@@ -16,11 +16,12 @@ import re
 import threading
 import uuid
 
+from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as LEGACY_FORMATTER_POLICY
 from .exams import EXAM_ID, RUN_ID, _no_symlinks, _read_text
 from .python_exam import PIPELINES as PYTHON_PIPELINES, expected_model as python_solver_model
 from .python_solver import (LEGACY_PYTHON_SOLVER_POLICY, PYTHON_SOLVER_POLICIES,
                             PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL)
-from .retry_models import (BASE_QWEN_MODEL, QWEN_FP8_MODEL, validate_override_ancestry,
+from .retry_models import (BASE_QWEN_MODEL, QWEN_FP8_MODEL, override_models, validate_override_ancestry,
                            validate_question_model_overrides, validate_retry_model_override)
 from .storage import HarnessError, strict_json
 from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
@@ -104,8 +105,8 @@ def _validate_summary_model_overrides(record, item, solver):
     overrides = solver["question_model_overrides"]
     if (not isinstance(overrides, dict) or not overrides
             or any(not _text(question_id) or value not in (
-                       {"solver_model": QWEN_FP8_MODEL, "formatter_model": QWEN_FP8_MODEL},
-                       {"solver_model": BASE_QWEN_MODEL, "formatter_model": BASE_QWEN_MODEL})
+                       override_models(solver, QWEN_FP8_MODEL),
+                       override_models(solver, BASE_QWEN_MODEL))
                    for question_id, value in overrides.items())):
         raise HarnessError("Invalid campaign per-question model provenance.")
     authorized = {
@@ -297,8 +298,8 @@ def _validate_python_summary(solver, settings, *, policy=None, pipeline=None):
             or set(solver["python_counts"]) != PYTHON_COUNTERS
             or any(type(value) is not int or value < 0 for value in solver["python_counts"].values())
             or solver.get("execution_mode") != "markdown_subquestions"
-            or solver.get("answer_formatting_policy") != "verbatim-answer-format-v1"
-            or solver.get("formatter_model") != QWEN_SOLVER_MODEL):
+            or (solver.get("answer_formatting_policy"), solver.get("formatter_model")) not in (
+                (FULL_RESPONSE_POLICY, None), (LEGACY_FORMATTER_POLICY, QWEN_SOLVER_MODEL))):
         raise HarnessError("Invalid campaign Python solver provenance or counters.")
     # A failed splitter has no numbered plan yet. Keep that genuine failed
     # preparation visible, while requiring a plan for any solver activity.
@@ -363,7 +364,7 @@ def _check_retry_model_result(item, parent, run):
     validate_override_ancestry(parent, run)
     selection = item.get("_solver_retry") or {}
     if "model_override" in selection:
-        expected = {"solver_model": selection["model_override"], "formatter_model": selection["model_override"]}
+        expected = override_models(parent, selection["model_override"])
         if run.get("question_model_overrides", {}).get(item["retry_question_id"]) != expected:
             raise HarnessError("The solver retry did not retain its explicitly selected endpoint provenance.")
 
@@ -2087,7 +2088,7 @@ class BatchManager:
                                    for target in affected for dependency in questions[target]["depends_on"])):
                         continue
                     frozen = parts.get(identifier, {}).get("solver_request") or {}
-                    formatting_only = (run.get("answer_formatting_policy")
+                    formatting_only = (run.get("answer_formatting_policy") == LEGACY_FORMATTER_POLICY
                                        and parts.get(identifier, {}).get("formatting") is None
                                        and frozen.get("status") == "ok" and frozen.get("finish_reason") == "stop"
                                        and bool(frozen.get("raw_response", "").strip()))
@@ -2139,7 +2140,7 @@ class BatchManager:
                 from .answer_selection import checkpoint_requests
                 checkpoint = run.get("answer_selection_results", {}).get(identifier)
                 selection_started = checkpoint is not None and bool(checkpoint_requests(checkpoint))
-            formatting_only = (identifier in recovery and run.get("answer_formatting_policy")
+            formatting_only = (identifier in recovery and run.get("answer_formatting_policy") == LEGACY_FORMATTER_POLICY
                                and part.get("formatting") is None and frozen.get("status") == "ok"
                                and frozen.get("finish_reason") == "stop" and bool(frozen.get("raw_response", "").strip()))
             if (not identifier or (not missing and part.get("status") not in {"failed", "truncated", "invalid_output"})
@@ -2379,7 +2380,7 @@ class BatchManager:
                 retry_payload = {"run_id": item["run_id"], "question_id": item["retry_question_id"]}
                 if item["_solver_retry"] is not None and "model_override" in item["_solver_retry"]:
                     model = item["_solver_retry"]["model_override"]
-                    expected = {"solver_model": model, "formatter_model": model}
+                    expected = override_models(saved_run, model)
                     # Recovery already inherits an adopted child's endpoints.
                     # Its unreturned target may have no failed-result row yet;
                     # retain that provenance without granting it another change.

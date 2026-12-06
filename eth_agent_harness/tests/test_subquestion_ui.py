@@ -76,6 +76,9 @@ class PointsGrader:
                 response = {"scores": [{"criterion_id": "printed_points", "points": 1,
                                         "reason": "One point of demonstrated invented work."}],
                             "review_required": False, "review_reason": ""}
+                if "questions" in data(messages):
+                    response = {"results": [dict(response, question_id=target["question_id"])
+                                            for target in data(messages)["questions"]]}
         validate(response)
         return Completion(json.dumps(response), 20, 10, "stop")
 
@@ -225,31 +228,28 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         self.assertNotIn("previous_answers", requests["1.3"])
         previous = requests["1.2"]["previous_answers"]
         self.assertEqual(len(previous), 1)
-        self.assertEqual([(answer["subproblem"], answer["answer"], answer.get("selected_option"))
-                          for answer in previous[0]["answers"]],
-                         [(answer["subproblem"], answer["answer"], answer["selected_option"])
-                          for answer in run["markdown_results"][0]["answers"]])
+        self.assertEqual(previous[0]["answer"]["text"], run["markdown_results"][0]["raw_response"])
         self.assertEqual(run["markdown_results"][1]["dependency_context"][0]["answers"],
                          run["markdown_results"][0]["answers"])
-        self.assertEqual([answer["subproblem"] for answer in previous[0]["answers"]], ["1.1(a)", "1.1(b)"])
+        self.assertEqual(previous[0]["answer_labels"], ["1.1(a)", "1.1(b)"])
         self.assertIn("Given x = 2", requests["1.2"]["context"])
         self.assertEqual(len(run["answers"]), 5)
         self.assertEqual(len(run["grading"]["items"]), 5)
-        self.assertEqual(run["formatter_model"], formatter.model)
-        self.assertEqual(len(formatter.calls), 3)
-        solver_texts = {result["raw_response"] for result in run["markdown_results"]}
-        for messages, cap in formatter.calls:
-            request = data(messages)
-            self.assertEqual(set(request), {"expected_answers", "lines"})
-            self.assertIn("".join(line["text"] for line in request["lines"]), solver_texts)
-            self.assertIsNone(cap)
+        self.assertIsNone(run.get("formatter_model"))
+        self.assertEqual(run["answer_formatting_policy"], "full-response-v1")
+        self.assertEqual(formatter.calls, [])
         grader = PointsGrader()
         with patch("eth_harness.__main__.make_client", return_value=grader):
             self.finish(self.app, self.app.start_exam_assessment({"run_id": run["id"], "model": grader.model}))
         assessment = self.app.assessment_store.for_run(run)["assessments"][0]
         self.assertEqual((assessment["exam_score"]["points"], assessment["exam_score"]["max_points"]), (5, 22))
         self.assertEqual(len(assessment["results"]), 5)
-        self.assertEqual(len(grader.calls), 15)
+        self.assertEqual(len(grader.calls), 9)
+        for part in run["markdown_results"]:
+            ids = {answer["id"] for answer in part["answers"]}
+            votes = [data(messages) for messages, _ in grader.calls
+                     if {q["question_id"] for q in data(messages)["questions"]} == ids]
+            self.assertEqual([v["candidate_answer"]["text"] for v in votes], [part["raw_response"]] * 3)
         self.assertTrue(all(cap is None for _, cap in solver.calls + grader.calls))
         self.assertEqual(self.app.exam_run_detail(run["id"]), run)
 
@@ -266,10 +266,7 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
         child = self.app.exam_run_detail(job["run_id"])
         self.assertEqual([data(messages)["subproblem"] for messages, _ in retry.calls], ["1.1", "1.2"])
         self.assertEqual(data(retry.calls[0][0])["answer_labels"], ["a", "b"])
-        self.assertEqual([(answer["subproblem"], answer["answer"], answer.get("selected_option"))
-                          for answer in data(retry.calls[1][0])["previous_answers"][0]["answers"]],
-                         [(answer["subproblem"], answer["answer"], answer["selected_option"])
-                          for answer in child["markdown_results"][0]["answers"]])
+        self.assertEqual(data(retry.calls[1][0])["previous_answers"][0]["answer"]["text"], child["markdown_results"][0]["raw_response"])
         self.assertEqual(child["markdown_results"][1]["dependency_context"][0]["answers"],
                          child["markdown_results"][0]["answers"])
         self.assertEqual(child["markdown_results"][2], parent["markdown_results"][2])
@@ -285,7 +282,13 @@ class NumberedGroupUIWorkflowTests(fixtures.UITestCase):
                     return Completion("Invented malformed formatting map.", 10, 5, "stop")
                 return super().complete(messages, max_tokens)
 
-        parent, solver = self.solve(formatter=BadFirstFormatter())
+        # Reopen a historical formatted run through the current UI.
+        solver = NumberedClient()
+        identifier = self.app.exam_store.run_exam(
+            self.exam_id, solver, None, markdown_numbered_groups=True, markdown_subquestions=True,
+            markdown_groups=True, per_question=True, preparation_factory=NumberedClient,
+            formatter_factory=BadFirstFormatter)
+        parent = self.app.exam_run_detail(identifier)
         failed = parent["markdown_results"][0]
         self.assertEqual(failed["solver_request"]["status"], "ok")
         self.assertEqual(failed["formatting"]["status"], "invalid_output")

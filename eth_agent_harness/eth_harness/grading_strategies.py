@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Callable, Protocol
 
-from .evaluation import grade_rubric
+from .evaluation import GRADING_SCOPE, grade_rubric
 from .grading_contracts import bounded_text
 from .grading_diagnostics import GradingDiagnosticError
 from .solver import parse_object
@@ -27,7 +27,7 @@ alternative methods; wording need not match the reference. References may be
 imperfect: flag contradictions instead of blindly enforcing them.
 """
 
-ASSESS_SYSTEM = COMMON_POLICY + """
+ASSESS_SYSTEM = COMMON_POLICY + GRADING_SCOPE + """
 Compare the demonstrated candidate work with the supplied reference solution.
 The official solution may be supplied as text, labelled image pages, or both.
 No marking rubric exists, so do not invent points, percentages, or criteria.
@@ -135,9 +135,17 @@ def _assess(case: dict, client, budget: int | None, result: dict) -> None:
         "reference_origin": "model_generated" if result["mode"] == "reference_free" else "user_supplied",
     }, budget, validate=_assessment, images=case.get("images"),
        reference_images=case.get("reference_images"))
+    _assessment_result(response, result)
+
+
+def _assessment_result(response: dict, result: dict) -> None:
     result.update({"status": "needs_review" if response["review_required"] else "graded",
                    "verdict": response["verdict"], "reason": response["reason"],
                    "review_reason": response["review_reason"] or "Provisional assessment; human review is available."})
+    if result["mode"] == "reference_free":
+        result["status"] = "needs_review"
+        result["review_reason"] = ("The model-generated reference is provisional; human review is available. "
+                                   + result["review_reason"])
 
 
 class RubricStrategy:
@@ -155,16 +163,20 @@ class RubricStrategy:
         content = _grading_content(content, case.get("images"), case.get("reference_images"))
         question = {"_content": [{"type": "text", "text": content}] if isinstance(content, str) else content}
         graded = grade_rubric(client, question, case["answer"], reference, max_tokens=budget)
-        if (not bounded_text(graded["review_reason"], None, empty=True)
-                or any(not bounded_text(item["reason"], None) for item in graded["scores"])):
-            raise GradingDiagnosticError("invalid_fields")
-        verdict = ("correct" if graded["points"] == graded["max_points"] else
-                   "incorrect" if graded["points"] == 0 else "partially_correct")
-        result.update({"status": "needs_review" if graded["review_required"] else "graded",
-                       "points": graded["points"], "max_points": graded["max_points"],
-                       "scores": graded["scores"], "verdict": verdict,
-                       "reason": "Provisional rubric score with evidence for each criterion.",
-                       "review_reason": graded["review_reason"] or "Provisional rubric grade; human review is available."})
+        _rubric_result(graded, result)
+
+
+def _rubric_result(graded: dict, result: dict) -> None:
+    if (not bounded_text(graded["review_reason"], None, empty=True)
+            or any(not bounded_text(item["reason"], None) for item in graded["scores"])):
+        raise GradingDiagnosticError("invalid_fields")
+    verdict = ("correct" if graded["points"] == graded["max_points"] else
+               "incorrect" if graded["points"] == 0 else "partially_correct")
+    result.update({"status": "needs_review" if graded["review_required"] else "graded",
+                   "points": graded["points"], "max_points": graded["max_points"],
+                   "scores": graded["scores"], "verdict": verdict,
+                   "reason": "Provisional rubric score with evidence for each criterion.",
+                   "review_reason": graded["review_reason"] or "Provisional rubric grade; human review is available."})
 
 
 class SolutionStrategy:
@@ -187,6 +199,3 @@ class ReferenceFreeStrategy:
                                "review_reason": "No reliable independent reference could be generated."})
                 return
         _assess(case, client, budget, result)
-        result["status"] = "needs_review"
-        result["review_reason"] = ("The model-generated reference is provisional; human review is available. "
-                                   + result["review_reason"])

@@ -3,7 +3,6 @@
 from unittest.mock import Mock, call, patch
 
 from eth_harness.client import Completion
-from eth_harness.request_limiter import RateLimitedClient
 from eth_harness.ui_server import UIApp
 import test_ui as fixtures
 
@@ -18,26 +17,15 @@ class FormatterFactoryTests(fixtures.UITestCase):
         self.app.exam_store = Mock()
         self.app.exam_store.exam.return_value = {"id": "invented-exam", "available": True}
 
-    def test_new_run_passes_lazy_formatter_on_the_same_request_limiter(self):
-        def run_exam(exam_id, client, budget, **options):
-            self.assertEqual(make.call_args_list, [call(self.root, "solver", model=self.solver.model)])
-            formatter = options["formatter_factory"]()
-            self.assertIsInstance(formatter, RateLimitedClient)
-            self.assertIs(formatter._limiter, client._limiter)
-            self.assertIs(formatter._limiter, self.app._request_limiter)
-            formatter.complete([{"role": "user", "content": "invented answer"}])
-            self.assertEqual(self.app.status()["rate_limit"]["requests_in_window"], 1)
-            self.assertEqual(self.app.status()["rate_limit"]["requests_per_minute"], 10)
-            return "invented-run"
-
-        self.app.exam_store.run_exam.side_effect = run_exam
-        with patch("eth_harness.__main__.make_client", side_effect=[self.solver, self.formatter]) as make:
-            result = self.finish(self.app, self.app.start_exam_run(self.payload))
-        self.assertEqual(result["run_id"], "invented-run")
-        self.assertEqual(make.call_args_list, [call(self.root, "solver", model=self.solver.model),
-                                               call(self.root, "formatter")])
-        self.formatter.complete.assert_called_once_with(
-            [{"role": "user", "content": "invented answer"}], max_tokens=None)
+    def test_new_run_never_requests_a_formatter(self):
+        self.app.exam_store.run_exam.return_value = "invented-run"
+        with patch("eth_harness.__main__.make_client", return_value=self.solver) as make:
+            self.finish(self.app, self.app.start_exam_run(self.payload))
+        make.assert_called_once_with(self.root, "solver", model=self.solver.model)
+        options = self.app.exam_store.run_exam.call_args.kwargs
+        self.assertTrue(options["markdown_numbered_groups"])
+        self.assertNotIn("formatter_factory", options)
+        self.assertNotIn("formatter_client", options)
 
     def test_unused_factory_never_constructs_a_formatter(self):
         self.app.exam_store.exam.return_value["structured_questions"] = {"questions": []}
@@ -78,4 +66,4 @@ class FormatterFactoryTests(fixtures.UITestCase):
                 self.assertNotIn("formatter_factory", self.app.exam_store.retry_run.call_args.kwargs)
 
     def test_status_exposes_formatting_capability_without_reading_configuration(self):
-        self.assertEqual(self.app.status()["markdown_answer_formatting"], "verbatim-answer-format-v1")
+        self.assertEqual(self.app.status()["markdown_answer_formatting"], "full-response-v1")

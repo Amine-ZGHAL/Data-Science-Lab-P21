@@ -14,7 +14,7 @@ import secrets
 import threading
 from urllib.parse import urlsplit
 
-from .answer_formatter import DEFAULT_FORMATTER_MODEL, POLICY as ANSWER_FORMATTING_POLICY
+from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as ANSWER_FORMATTING_POLICY
 from .python_exam import PIPELINES as PYTHON_PIPELINES, expected_model
 from .python_solver import PYTHON_SOLVER_POLICY
 from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
@@ -295,7 +295,7 @@ class UIApp:
                     "can_attach_solution_pages": True,
                     "can_accept_grader_score": True,
                     "markdown_solver_mode": "numbered_groups",
-                    "markdown_answer_formatting": ANSWER_FORMATTING_POLICY,
+                    "markdown_answer_formatting": FULL_RESPONSE_POLICY,
                     "answer_selection_available": True,
                     "can_control_questions": True,
                     "python_solver_available": True,
@@ -508,6 +508,8 @@ class UIApp:
             if "solution_pdf" in payload and not use_solution_pdf:
                 raise HarnessError("The Python pipeline keeps official solution PDF references for grading.")
             model, use_solution_pdf = PYTHON_GRADER_MODEL, True
+        elif run.get("answer_formatting_policy") == FULL_RESPONSE_POLICY and not model.strip():
+            model = PYTHON_GRADER_MODEL
         if run["status"] == "running":
             raise HarnessError("Wait for this exam run to finish before grading its answers.")
         bundle = self.exam_store.structured_bundle_for_run(run)
@@ -535,7 +537,7 @@ class UIApp:
             marking = None
             if use_solution_pdf:
                 from .solution_pdf_preparation import prepare_run_solution_pdf, apply_run_solution_pdf
-                combined = run.get("answer_formatting_policy") == ANSWER_FORMATTING_POLICY
+                combined = run.get("answer_formatting_policy") == FULL_RESPONSE_POLICY
                 solution = prepare_run_solution_pdf(
                     self.root, run, self.pdf_library,
                     lambda: self._limited_client(make_client(self.root, "structuring"), job_id),
@@ -825,7 +827,8 @@ class UIApp:
             def judge_factory():
                 return self._limited_client(make_client(self.root, "judge", model=parent["model"]), job_id)
             identifier = self.exam_store.retry_preparation(parent["id"], client,
-                preparation_factory=preparation_factory, formatter_factory=formatter_factory,
+                preparation_factory=preparation_factory,
+                formatter_factory=formatter_factory if parent.get("formatter_model") else None,
                 judge_factory=judge_factory if selection else None,
                 progress=lambda stage: self._stage(job_id, stage))
             return {"run_id": identifier, "exam_id": parent["exam_id"]}
@@ -891,7 +894,7 @@ class UIApp:
         if exam.get("image_error"):
             raise HarnessError(exam["image_error"])
         if (solver_pipeline in PYTHON_PIPELINES or selection is not None) and exam.get("structured_questions") is not None:
-            raise HarnessError("Select a Markdown exam to keep numbered splitting and Qwen answer formatting with Python.")
+            raise HarnessError("Select a Markdown exam to use numbered questions with Python.")
 
         def worker(job_id):
             from .__main__ import make_client
@@ -910,10 +913,6 @@ class UIApp:
             # Construct a structuring client only when split or dependency planning is needed.
             def preparation_factory():
                 return self._limited_client(make_client(self.root, "structuring"), job_id)
-            # Only the new Markdown pipeline constructs this separate formatter.
-            def formatter_factory():
-                chosen = {"model": DEFAULT_FORMATTER_MODEL} if solver_pipeline in PYTHON_PIPELINES else {}
-                return self._limited_client(make_client(self.root, "formatter", **chosen), job_id)
             selection_options = {}
             if selection is not None:
                 def judge_factory():
@@ -925,7 +924,7 @@ class UIApp:
                                            markdown_numbered_groups=True,
                                            solver_input_policy=solver_input_policy,
                                            preparation_factory=preparation_factory,
-                                           formatter_factory=formatter_factory, **python_options, **selection_options,
+                                           **python_options, **selection_options,
                                            **course_options)
 
         return self._start(worker, kind="exam", exam_id=payload["exam_id"], model=model.strip() or None)

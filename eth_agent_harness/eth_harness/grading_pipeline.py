@@ -142,8 +142,7 @@ class MajorityGradingPipeline:
         self.client, self.budget = client, budget
         self.vote_concurrency = vote_concurrency
 
-    def grade(self, case: dict, *, generated_reference: str | None = None) -> dict:
-        case = validate_case(case)
+    def _prepare_reference(self, case, generated_reference):
         mode = grading_mode(case)
         if generated_reference is not None and (mode != "reference_free" or not bounded_text(generated_reference, None)):
             raise HarnessError("A resumed reference must be nonempty generated text for a reference-free case.")
@@ -167,6 +166,25 @@ class MajorityGradingPipeline:
                 metadata.update(status="failed", reason=FAILURE_REASON, error=error_diagnostic(exc))
             metadata.update(usage=tracked.usage, api_calls=tracked.api_calls,
                             latency_seconds=round(time.monotonic() - started, 4))
+        return reference, metadata
+
+    def _votes(self, grade_vote):
+        # One context per worker carries cancellation. Vote order breaks median
+        # ties, so consume in submission order regardless of arrival time.
+        with ThreadPoolExecutor(max_workers=self.vote_concurrency,
+                                thread_name_prefix="grading-vote") as executor:
+            futures = [executor.submit(copy_context().run, grade_vote, index) for index in range(3)]
+            return [future.result() for future in futures]
+
+    def grade_group(self, cases: list[dict], *, generated_references: dict | None = None) -> list[dict]:
+        """Assess every selected label against one intact candidate answer."""
+        from .grouped_grading import grade_group
+        return grade_group(self, cases, generated_references)
+
+    def grade(self, case: dict, *, generated_reference: str | None = None) -> dict:
+        case = validate_case(case)
+        mode = grading_mode(case)
+        reference, metadata = self._prepare_reference(case, generated_reference)
         ballots = []
         if metadata["status"] not in {"failed", "unassessable"}:
             def grade_vote(index):
@@ -175,14 +193,7 @@ class MajorityGradingPipeline:
                 pipeline = GradingPipeline(_BallotClient(self.client, index), self.budget)
                 return pipeline.grade(case, generated_reference=reference if mode == "reference_free" else None)
 
-            with ThreadPoolExecutor(max_workers=self.vote_concurrency,
-                                    thread_name_prefix="grading-vote") as executor:
-                # A fresh context per worker carries the answer-level control;
-                # sharing one Context would prohibit concurrent entry.
-                futures = [executor.submit(copy_context().run, grade_vote, index) for index in range(3)]
-                # Vote order is part of the deterministic median tie policy;
-                # arrival order must never change the saved ballots or marks.
-                ballots = [future.result() for future in futures]
+            ballots = self._votes(grade_vote)
         result = aggregate_votes(case, ballots, metadata, reference, generated_reference is not None)
         if ballots:
             result["voting"]["concurrency"] = self.vote_concurrency

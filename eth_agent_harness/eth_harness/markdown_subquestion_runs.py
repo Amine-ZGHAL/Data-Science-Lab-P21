@@ -17,6 +17,7 @@ import time
 from queue import Queue, Empty
 from threading import Event
 
+from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as FORMAT_POLICY
 from .grading_contracts import bounded_text
 from .course_retrieval import (COURSE_INSTRUCTIONS, retrieve_course_passages,
                                validate_saved_course_retrieval)
@@ -382,7 +383,9 @@ def _formatter_client(client=None, factory=None, *, model=None):
     return client
 
 
-def _pending_format(question, request, context, *, reused=False):
+def _group_result(record, question, request, context, *, reused=False):
+    """Keep the complete answer for every grading target, or queue legacy formatting."""
+    full = record.get("answer_formatting_policy") == FULL_RESPONSE_POLICY
     result = {**deepcopy(request), "question_id": question["id"], "parent_id": question["parent_id"],
               "problem": question["problem"], "subproblem": question["subproblem"],
               "answers": [], "dependency_context": deepcopy(context), "blocked_by": [],
@@ -392,9 +395,19 @@ def _pending_format(question, request, context, *, reused=False):
             result.update(status="truncated", error="The solver response did not finish normally. Its output was saved.")
         elif not request["raw_response"].strip():
             result.update(status="failed", error="The solver returned an empty answer. No formatting request was sent.")
+        elif full:
+            result["answers"] = [{**target, "answer": request["raw_response"], "selected_option": None}
+                                 for target in _answer_targets(question)]
         else:
             result.update(status="failed", error=FORMATTING_PENDING)
+        if full and result["status"] != "ok":
+            # Recovery must treat incomplete text as a solver failure.
+            result["solver_request"].update(status=result["status"], error=result["error"])
     return result
+
+
+def _pending_format(question, request, context, *, reused=False):
+    return _group_result({"answer_formatting_policy": FORMAT_POLICY}, question, request, context, reused=reused)
 
 
 def _format(client, question, result):
@@ -417,6 +430,11 @@ def _solver_prompt(record, question, context):
         data[field] = clean(data[field])
     for previous in data["previous_answers"]:
         previous["question"] = clean(previous["question"])
+        if record.get("answer_formatting_policy") == FULL_RESPONSE_POLICY:
+            # The grading inventory repeats a shared answer. Send it once per prerequisite.
+            answers = previous.pop("answers")
+            previous["answer_labels"] = [answer["subproblem"] for answer in answers]
+            previous["answer"] = {"text": answers[0]["answer"]}
     if descriptions:
         data["diagram_descriptions"] = [{key: item[key] for key in
                                         ("id", "text", "start_line", "end_line", "source_pages")}
@@ -472,6 +490,7 @@ def _solve_request(client, record, question, context, *, observer_id=None):
                               model_override=QWEN_FP8_MODEL if model == QWEN_FP8_MODEL else None)
         request = solve_python_request(client, observer_id or question["id"], content, record["python_settings"],
                                        budget=record.get("budget"), python_policy=record["python_policy"],
+                                       preserve_whitespace=record.get("answer_formatting_policy") == FULL_RESPONSE_POLICY,
                                        **({"course_context": True} if record.get("course_passages", {}).get(question["id"]) else {}),
                                        **({"solver_input_policy": record["solver_input_policy"]}
                                           if record.get("solver_input_policy") is not None else {}))
@@ -512,7 +531,7 @@ def _solve(client, record, question, context, *, judge_client=None, checkpoint=N
         else:
             request = _solve_request(client, record, question, context)
         if record.get("answer_formatting_policy"):
-            return _pending_format(question, request, context)
+            return _group_result(record, question, request, context)
         return _normalise(question, request, context)
 
 
@@ -550,7 +569,7 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                 from .answer_selection import outcome_request
                 question = next(item for item in questions if item["id"] == identifier)
                 context, _ = _dependencies(questions, identifier, results)
-                results[identifier] = _pending_format(question, outcome_request(checkpoint), context)
+                results[identifier] = _group_result(record, question, outcome_request(checkpoint), context)
                 save()
             except Exception as exc:
                 errors.append(exc)
@@ -644,8 +663,8 @@ def _execute(store, record, client, targets, *, progress=None, previous_items=No
                                       "policy": POLICY, "missing_answer_ids": []}
                         formatting["error"] = "Answer formatting failed; the solver answer was saved. Retry this part to format it again."
                         results[identifier].update(formatting=formatting, status="failed", error=formatting["error"])
-                    elif formatter_client is not None:
-                        results[identifier] = _pending_format(question, _failed_request(), context)
+                    elif record.get("answer_formatting_policy"):
+                        results[identifier] = _group_result(record, question, _failed_request(), context)
                     else:
                         results[identifier] = _normalise(question, _failed_request(), context)
                 # The coordinator checkpoints the immutable solver text before a
@@ -688,22 +707,24 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         raise HarnessError("Use the saved subquestion preparation policy.")
     if type(concurrency) is not int or not 1 <= concurrency <= MAX_SOLVER_CONCURRENCY:
         raise HarnessError("Choose one to four simultaneous solver requests.")
-    if formatter_client is not None or formatter_factory is not None:
+    if (formatter_client is not None or formatter_factory is not None
+            or record.get("answer_formatting_policy") == FORMAT_POLICY):
         if not numbered_groups:
             raise HarnessError("Separate answer formatting requires the numbered-subquestion pipeline.")
-        from .answer_formatter import POLICY as FORMAT_POLICY
-        formatter_client = _formatter_client(formatter_client, formatter_factory)
+        formatter_client = _formatter_client(formatter_client, formatter_factory, model=record.get("formatter_model"))
         record.update(answer_formatting_policy=FORMAT_POLICY, formatter_model=formatter_client.model)
+    elif numbered_groups and "preparation_parent_id" not in record:
+        record.setdefault("answer_formatting_policy", FULL_RESPONSE_POLICY)
     if is_python_pipeline(record.get("solver_pipeline")):
         from .answer_formatter import DEFAULT_FORMATTER_MODEL
         from .python_exam import require_python_client, validate_python_settings
         require_python_client(solver_client, pipeline=record["solver_pipeline"])
         validate_python_settings(record.get("python_settings"))
-        if not numbered_groups or getattr(formatter_client, "model", None) != DEFAULT_FORMATTER_MODEL:
-            raise HarnessError("The Python pipeline requires numbered groups and the original Qwen formatter.")
+        if not numbered_groups or (formatter_client is not None and formatter_client.model != DEFAULT_FORMATTER_MODEL):
+            raise HarnessError("Use numbered groups and either full responses or the original Qwen formatter.")
     if record.get("answer_selection") is not None:
-        if not numbered_groups or formatter_client is None:
-            raise HarnessError("Three-candidate selection requires numbered groups and answer formatting.")
+        if not numbered_groups or not record.get("answer_formatting_policy"):
+            raise HarnessError("Three-candidate selection requires numbered groups with free-form answers.")
         if getattr(solver_client, "temperature", None) != record["answer_selection"]["candidate_temperature"]:
             raise HarnessError("Use the frozen candidate sampling temperature.")
     judge_client = _judge_client(record, judge_client, judge_factory)
@@ -851,7 +872,7 @@ def retry_subquestion(store, record, client, *, question_id, progress=None,
         for target in targets - {question_id}:
             record["answer_selection_results"].pop(target, None)
     reusable_solver = {}
-    if record.get("answer_formatting_policy"):
+    if record.get("answer_formatting_policy") == FORMAT_POLICY:
         model = effective_question_model(record, question_id, "formatter")
         if any(effective_question_model(record, target, "formatter") != model for target in targets):
             raise HarnessError("A retry cannot mix formatter endpoints across affected questions.")
@@ -919,7 +940,11 @@ def _validate_formatted_result(record, question, result, context):
     for key in fields - {"status", "error"}:
         if result[key] != solver[key]:
             raise HarnessError("The solver response was changed during answer formatting.")
-    expected = _pending_format(question, solver, context, reused=result["solver_reused"])
+    expected = _group_result(record, question, solver, context, reused=result["solver_reused"])
+    if record.get("answer_formatting_policy") == FULL_RESPONSE_POLICY:
+        if result != expected or result["solver_reused"]:
+            raise HarnessError("Saved grading answers must match the complete solver response.")
+        return
     formatting = result["formatting"]
     if formatting is None:
         if result != expected:
@@ -990,9 +1015,10 @@ def validate_subquestion_run(record):
     split, plan = record.get("markdown_split"), record.get("subquestion_plan")
     formatting_policy = record.get("answer_formatting_policy")
     if formatting_policy is not None:
-        from .answer_formatter import POLICY as FORMAT_POLICY
         from .markdown_subquestions import NUMBERED_POLICIES
-        if (formatting_policy != FORMAT_POLICY or not _model(record.get("formatter_model"))
+        if (formatting_policy not in (FORMAT_POLICY, FULL_RESPONSE_POLICY)
+                or (formatting_policy == FORMAT_POLICY and not _model(record.get("formatter_model")))
+                or (formatting_policy == FULL_RESPONSE_POLICY and record.get("formatter_model") is not None)
                 or (plan is not None and plan["policy"] not in NUMBERED_POLICIES)):
             raise HarnessError("Invalid saved answer-formatting policy or model.")
     elif "formatter_model" in record:

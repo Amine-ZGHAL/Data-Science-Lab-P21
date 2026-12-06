@@ -6,7 +6,7 @@ from collections import Counter
 from copy import deepcopy
 
 from .grading_contracts import (FAILURE_REASON, FAILURE_REVIEW_REASON, RESULT_FIELDS,
-                                bounded_text, grading_mode)
+                                MAX_ITEMS, bounded_text, grading_mode, valid_question_id)
 from .grading_diagnostics import error_diagnostic, validate_diagnostic
 from .storage import HarnessError, finite_number
 
@@ -18,7 +18,8 @@ SUBSTANTIVE = {"correct", "partially_correct", "incorrect"}
 
 
 def aggregate_votes(case: dict, ballots: list[dict], reference_generation: dict,
-                    reference_solution: str, reference_reused: bool) -> dict:
+                    reference_solution: str, reference_reused: bool, *,
+                    group_question_ids: list[str] | None = None) -> dict:
     """Deterministically combine already validated inputs, without any model call.
 
     Two matching substantive verdicts are required. With two agreeing rubric
@@ -32,7 +33,10 @@ def aggregate_votes(case: dict, ballots: list[dict], reference_generation: dict,
                      if ballot["status"] != "failed" and ballot["verdict"] in SUBSTANTIVE)
     agreement = max(counts.values(), default=0)
     winner = next((verdict for verdict, count in counts.items() if count >= 2), None)
-    attempts = [reference_generation, *ballots]
+    # Ballots report the full shared request for audit. Charge its usage,
+    # latency and calls once at result level, to the first voting label.
+    charged = group_question_ids is None or group_question_ids[0] == case["question_id"]
+    attempts = [reference_generation, *(ballots if charged else [])]
     usage = {key: (None if any(item["usage"][key] is None for item in attempts)
                    else sum(item["usage"][key] for item in attempts))
              for key in ("input_tokens", "output_tokens")}
@@ -86,6 +90,12 @@ def aggregate_votes(case: dict, ballots: list[dict], reference_generation: dict,
             result["reason"] += " " + policy
         if mode == "reference_free":
             result["review_reason"] = "The shared model-generated reference is provisional; human review is available."
+    if group_question_ids is not None:
+        result["voting"]["group_question_ids"] = list(group_question_ids)
+        flags = dict.fromkeys(ballot["review_reason"] for ballot in ballots
+                              if ballot["status"] == "needs_review")
+        if flags:
+            result["review_reason"] += " " + " ".join(flags)
     return result
 
 
@@ -102,7 +112,7 @@ def validate_voting_result(result: dict, case: dict) -> dict:
         validate_diagnostic(result["error"])
     voting = result["voting"]
     if (not isinstance(voting, dict) or not VOTING_FIELDS <= set(voting)
-            or set(voting) - VOTING_FIELDS - {"concurrency"}
+            or set(voting) - VOTING_FIELDS - {"concurrency", "group_question_ids"}
             or voting["policy"] != VOTING_POLICY or type(voting["total"]) is not int
             or voting["total"] != 3 or type(voting["agreement_count"]) is not int
             or not 0 <= voting["agreement_count"] <= 3
@@ -116,6 +126,12 @@ def validate_voting_result(result: dict, case: dict) -> dict:
     if "concurrency" in voting and (type(voting["concurrency"]) is not int
             or not 1 <= voting["concurrency"] <= 3 or len(voting["ballots"]) != 3):
         raise HarnessError("Invalid saved vote concurrency.")
+    group = voting.get("group_question_ids")
+    if "group_question_ids" in voting and (
+            not isinstance(group, list) or not 1 <= len(group) <= MAX_ITEMS
+            or not all(valid_question_id(key) for key in group) or len(set(group)) != len(group)
+            or case["question_id"] not in group or len(voting["ballots"]) != 3):
+        raise HarnessError("Invalid shared grading request identities.")
     reference = voting["reference_generation"]
     if (not isinstance(reference, dict) or not REFERENCE_FIELDS <= set(reference)
             or set(reference) - REFERENCE_FIELDS - {"error"}
@@ -169,7 +185,8 @@ def validate_voting_result(result: dict, case: dict) -> dict:
             if ballot["verdict"] != verdict:
                 raise HarnessError("Rubric ballot verdict does not match its marks.")
         ballots.append(ballot)
-    expected = aggregate_votes(case, ballots, reference, result["reference_solution"], result["reference_reused"])
+    expected = aggregate_votes(case, ballots, reference, result["reference_solution"], result["reference_reused"],
+                               group_question_ids=group)
     if "concurrency" in voting:
         expected["voting"]["concurrency"] = voting["concurrency"]
     if (type(result["api_calls"]) is not int or result["review_required"] is not True

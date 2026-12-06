@@ -5,25 +5,28 @@ does not load credentials, inputs or run files, and does not dispatch requests.
 """
 from __future__ import annotations
 
+from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as FORMAT_POLICY
 from .storage import HarnessError
 
 
 BASE_QWEN_MODEL = "SwissAI-Research/Qwen/Qwen3.8-27B"
 QWEN_FP8_MODEL = "CSCS-Inference/Qwen/Qwen3.8-27B-FP8"
 FP8_MODEL = QWEN_FP8_MODEL
-_FP8_MODELS = {"solver_model": QWEN_FP8_MODEL, "formatter_model": QWEN_FP8_MODEL}
-_BASE_MODELS = {"solver_model": BASE_QWEN_MODEL, "formatter_model": BASE_QWEN_MODEL}
+
+
+def override_models(record, model):
+    return {"solver_model": model, "formatter_model": model if record.get("formatter_model") else None}
 
 
 def _supported_source(record):
     from .markdown_subquestions import NUMBERED_POLICIES
     plan = record.get("subquestion_plan")
     return (record.get("model") == BASE_QWEN_MODEL
-            and record.get("formatter_model") == BASE_QWEN_MODEL
+            and (record.get("answer_formatting_policy"), record.get("formatter_model")) in
+                ((FULL_RESPONSE_POLICY, None), (FORMAT_POLICY, BASE_QWEN_MODEL))
             and record.get("solver_pipeline") == "qwen_python"
             and record.get("python_policy") == "qwen-python-persistent-v3"
             and record.get("execution_mode") == "markdown_subquestions"
-            and record.get("answer_formatting_policy") == "verbatim-answer-format-v1"
             and isinstance(plan, dict) and plan.get("policy") in NUMBERED_POLICIES)
 
 
@@ -37,9 +40,10 @@ def validate_question_model_overrides(record):
     if not isinstance(questions, list):
         raise HarnessError("Invalid per-question solver endpoint provenance.")
     identifiers = {question.get("id") for question in questions if isinstance(question, dict)}
+    endpoints = (override_models(record, QWEN_FP8_MODEL), override_models(record, BASE_QWEN_MODEL))
     if (not _supported_source(record) or not isinstance(overrides, dict) or not overrides
             or not isinstance(record.get("parent_id"), str) or not record["parent_id"]
-            or any(not isinstance(key, str) or key not in identifiers or value not in (_FP8_MODELS, _BASE_MODELS)
+            or any(not isinstance(key, str) or key not in identifiers or value not in endpoints
                    for key, value in overrides.items())):
         raise HarnessError("Invalid per-question solver endpoint provenance.")
 
@@ -62,9 +66,10 @@ def validate_retry_model_override(record, question_id, model_override):
     if model_override not in (QWEN_FP8_MODEL, BASE_QWEN_MODEL) or not _supported_source(record):
         raise HarnessError("This endpoint override is only supported for a saved Qwen Python v3 retry.")
     selected = record.get("question_model_overrides", {}).get(question_id)
-    if model_override == BASE_QWEN_MODEL and selected != _FP8_MODELS:
+    fp8_models = override_models(record, QWEN_FP8_MODEL)
+    if model_override == BASE_QWEN_MODEL and selected != fp8_models:
         raise HarnessError("Returning to original Qwen requires the same saved FP8 target.")
-    if model_override == QWEN_FP8_MODEL and selected not in (None, _FP8_MODELS):
+    if model_override == QWEN_FP8_MODEL and selected not in (None, fp8_models):
         raise HarnessError("This saved target has already returned to its original Qwen endpoint.")
     from .solver_retry_policy import diagnostic_retry_candidates
     candidate = next((row for row in diagnostic_retry_candidates(record)

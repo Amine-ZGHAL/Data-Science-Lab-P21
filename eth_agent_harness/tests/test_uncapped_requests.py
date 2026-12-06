@@ -21,20 +21,23 @@ from marking_fixtures import neutral_marking
 MODEL = "synthetic-model-for-payload-tests"
 EXAM = "# Invented arithmetic exam\n## Problem 1\nWhat is two plus two?"
 SOLVER_RESPONSE = "SYNTHETIC-CANDIDATE: Two plus two is four."
-FORMATTER_RESPONSE = {"answers": [{"id": "md_1_q_1_part_1", "ranges": [{"start_line": 1, "end_line": 1}]}]}
 STRUCTURING_RESPONSE = {"questions": [{"problem": "1", "start_line": 2, "end_line": 3}],
                         "context_ranges": [{"start_line": 1, "end_line": 1}], "warnings": []}
 GROUPING_RESPONSE = {"questions": [{"parent_id": "md_1", "subproblem": "", "answer_labels": [""],
                                     "start_line": 2, "end_line": 3, "context_ranges": [],
                                     "depends_on": []}], "warnings": []}
-RUBRIC_RESPONSE = {"scores": [{"criterion_id": "sum", "points": 2,
-                               "reason": "The invented addition is correct."}],
-                   "review_required": False, "review_reason": ""}
+RUBRIC_RESPONSE = {"results": [{
+    "question_id": "md_1_q_1_part_1",
+    "scores": [{"criterion_id": "sum", "points": 2, "reason": "The invented addition is correct."}],
+    "review_required": False, "review_reason": "",
+}]}
 REFERENCE_RESPONSE = {"reference_solution": "SYNTHETIC-INDEPENDENT-REFERENCE: 2 + 2 = 4.",
                       "assessable": True, "reason": "Both operands are given."}
 MARKING_RESPONSE = neutral_marking([{"content": ""}, {"content": json.dumps({"questions": [{"question_id": "md_1_q_1_part_1"}]})}])
-ASSESSMENT_RESPONSE = {"verdict": "correct", "reason": "The candidate gives the correct sum.",
-                       "review_required": False, "review_reason": ""}
+ASSESSMENT_RESPONSE = {"results": [{
+    "question_id": "md_1_q_1_part_1", "verdict": "correct",
+    "reason": "The candidate gives the correct sum.", "review_required": False, "review_reason": "",
+}]}
 
 
 class RecordingTransport:
@@ -105,7 +108,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
     def solve(self):
         job, payloads = self.run_action(lambda: self.app.start_exam_run({
             "exam_id": self.exam_id, "model": MODEL,
-        }), [STRUCTURING_RESPONSE, GROUPING_RESPONSE, SOLVER_RESPONSE, FORMATTER_RESPONSE])
+        }), [STRUCTURING_RESPONSE, GROUPING_RESPONSE, SOLVER_RESPONSE])
         run = self.app.exam_run_detail(job["run_id"])
         self.assertEqual(run["status"], "ok")
         return run, payloads
@@ -125,7 +128,7 @@ class UncappedUIRequestsTests(unittest.TestCase):
 
     def test_default_structuring_and_question_requests_omit_token_fields_and_reload_null_budget(self):
         run, payloads = self.solve()
-        self.assert_uncapped(payloads, 4)
+        self.assert_uncapped(payloads, 3)
         numbered = json.loads(payloads[0]["messages"][1]["content"])["lines"]
         self.assertEqual("".join(line["text"] for line in numbered), EXAM)
         question = json.loads(payloads[2]["messages"][1]["content"])

@@ -125,3 +125,33 @@ def apply_test_answers(cases: list[dict], answers: object) -> list[dict]:
             raise HarnessError("Custom test answers must match the selected questions exactly.")
         replacements[answer["answer_id"]] = {"text": answer["text"], "selected_option": answer["selected_option"]}
     return [validate_case({**case, "answer": replacements[case["question_id"]]}) for case in normalized]
+
+
+def response_sources(run, cases):
+    """Bind selected labels to the solver request that produced their answer."""
+    from .answer_formatter import FULL_RESPONSE_POLICY
+    if run.get("answer_formatting_policy") != FULL_RESPONSE_POLICY:
+        return None
+    selected = {case["question_id"]: case["answer"] for case in cases}
+    sources = {}
+    for result in run["markdown_results"]:
+        for answer in result["answers"]:
+            identifier = answer["id"]
+            if identifier in selected:
+                if identifier in sources or selected[identifier] != {
+                        "text": answer["answer"], "selected_option": answer["selected_option"]}:
+                    raise HarnessError("Grading inputs differ from the saved solver response.")
+                sources[identifier] = result["question_id"]
+    validate_response_sources(sources, cases)
+    return sources
+
+
+def validate_response_sources(sources, cases):
+    """Reject ambiguous membership or divergent copies of a shared answer."""
+    if not isinstance(sources, dict) or set(sources) != {case["question_id"] for case in cases}:
+        raise HarnessError("Invalid saved solver response sources.")
+    answers = {}
+    for case in cases:
+        source = sources[case["question_id"]]
+        if not valid_question_id(source) or answers.setdefault(source, case["answer"]) != case["answer"]:
+            raise HarnessError("Invalid shared solver response.")

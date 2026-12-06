@@ -8,7 +8,7 @@ from eth_harness.client import ClientError, Completion
 from eth_harness.grading_pipeline import _BallotClient
 from eth_harness.storage import HarnessError
 from eth_harness.ui_server import UIApp, make_server
-from test_assessment_ui import AssessmentFixtures
+from test_assessment_ui import AssessmentFixtures, singleton_response
 import test_ui as fixtures
 from test_request_limiter import auto_advance_limiter
 from marking_fixtures import is_marking, neutral_marking
@@ -42,7 +42,7 @@ class BallotClient:
             response = self.responses.pop(voter)
         if isinstance(response, Exception):
             raise response
-        return Completion(json.dumps(response), 20, 10, "stop")
+        return Completion(json.dumps(singleton_response(messages, response)), 20, 10, "stop")
 
 
 class MajorityUITests(AssessmentFixtures, fixtures.UITestCase):

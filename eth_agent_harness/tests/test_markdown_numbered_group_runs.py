@@ -99,7 +99,9 @@ class GroupSolver:
 class MarkdownNumberedGroupRunTests(unittest.TestCase):
     # Reuse only fixture setup helpers, not the legacy test methods.
     setUp = legacy.MarkdownSubquestionRunTests.setUp
-    record = legacy.MarkdownSubquestionRunTests.record
+    def record(self, markdown):
+        # Explicitly exercise the historical JSON-answer path.
+        return {**legacy.MarkdownSubquestionRunTests.record(self, markdown), "answer_formatting_policy": None}
 
     def solve(self, count=2, *, diagrams=False, solver=None):
         markdown, whole, targets = numbered_exam(count, diagrams=diagrams)

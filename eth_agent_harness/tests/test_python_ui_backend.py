@@ -16,7 +16,7 @@ class PythonUIBackendTests(fixtures.UITestCase):
         self.request = {"exam_id": "invented-exam", "model": "",
                         "solver_pipeline": "qwen_python"}
 
-    def test_python_selection_keeps_existing_split_and_formatter(self):
+    def test_python_selection_keeps_existing_split_without_formatter(self):
         client = Mock(model=QWEN_SOLVER_MODEL)
         formatter = Mock(model=QWEN_SOLVER_MODEL)
 
@@ -27,8 +27,7 @@ class PythonUIBackendTests(fixtures.UITestCase):
             self.assertEqual(options["python_settings"], {"max_model_calls": 8, "max_python_calls": 6})
             for flag in ("per_question", "markdown_groups", "markdown_subquestions", "markdown_numbered_groups"):
                 self.assertTrue(options[flag])
-            selected = options["formatter_factory"]()
-            self.assertIs(selected._limiter, self.app._request_limiter)
+            self.assertNotIn("formatter_factory", options)
             return "invented-run"
 
         self.app.exam_store.run_exam.side_effect = run_exam
@@ -37,9 +36,9 @@ class PythonUIBackendTests(fixtures.UITestCase):
             job = self.finish(self.app, self.app.start_exam_run(self.request))
         self.assertEqual(job["model"], QWEN_SOLVER_MODEL)
         solver.assert_called_once_with(job["id"], {"max_model_calls": 8, "max_python_calls": 6})
-        make.assert_called_once_with(self.root, "formatter", model=QWEN_SOLVER_MODEL)
+        make.assert_not_called()
 
-    def test_deepseek_python_keeps_qwen_formatter_and_numbered_pipeline(self):
+    def test_deepseek_python_keeps_numbered_pipeline_without_formatter(self):
         request = {**self.request, "solver_pipeline": "deepseek_python", "model": DEEPSEEK_PROBE_MODEL}
         solver_client = Mock(model=DEEPSEEK_PROBE_MODEL)
 
@@ -50,7 +49,7 @@ class PythonUIBackendTests(fixtures.UITestCase):
             self.assertEqual(options["python_policy"], PYTHON_SOLVER_POLICY)
             self.assertTrue(options["markdown_numbered_groups"])
             self.assertTrue(options["markdown_subquestions"])
-            self.assertEqual(options["formatter_factory"]().model, QWEN_SOLVER_MODEL)
+            self.assertNotIn("formatter_factory", options)
             return "invented-deepseek-run"
 
         self.app.exam_store.run_exam.side_effect = run_exam
@@ -60,7 +59,7 @@ class PythonUIBackendTests(fixtures.UITestCase):
         self.assertEqual(job["model"], DEEPSEEK_PROBE_MODEL)
         solver.assert_called_once_with(job["id"], {"max_model_calls": 8, "max_python_calls": 6},
                                        solver_pipeline="deepseek_python")
-        make.assert_called_once_with(self.root, "formatter", model=QWEN_SOLVER_MODEL)
+        make.assert_not_called()
 
     def test_deepseek_python_client_preflights_before_credentials_and_preserves_transport(self):
         with patch("eth_harness.python_tool.PythonTool") as tool, \

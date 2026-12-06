@@ -56,7 +56,7 @@ class SelectionUIBackendTests(UITestCase):
             self.assertEqual(CONFIG, options["answer_selection"])
             self.assertEqual(PYTHON_SOLVER_POLICY, options["python_policy"])
             self.assertEqual(QWEN_SOLVER_MODEL, options["judge_factory"]().model)
-            self.assertEqual(QWEN_SOLVER_MODEL, options["formatter_factory"]().model)
+            self.assertIsNone(options.get("formatter_factory"))
             return "invented-python-selection-run"
 
         self.app.exam_store.run_exam.side_effect = run
@@ -65,7 +65,7 @@ class SelectionUIBackendTests(UITestCase):
             job = self.finish(self.app, self.app.start_exam_run({"exam_id": "invented-exam", "model": "",
                                         "solver_pipeline": "qwen_python", "answer_selection": CONFIG}))
         python.assert_called_once_with(job["id"], {"max_model_calls": 8, "max_python_calls": 6}, temperature=0.7)
-        self.assertEqual(["judge", "formatter"], [call.args[1] for call in factory.call_args_list])
+        self.assertEqual(["judge"], [call.args[1] for call in factory.call_args_list])
 
     def test_retry_inherits_saved_selection_and_does_not_accept_a_new_config(self):
         parent = {"id": "invented-run", "exam_id": "invented-exam", "model": "synthetic-solver",
