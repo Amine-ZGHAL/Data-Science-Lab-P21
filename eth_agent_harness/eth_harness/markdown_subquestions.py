@@ -27,8 +27,10 @@ POLICY = "markdown-subquestions-v1"
 NUMBERED_POLICY = "markdown-numbered-groups-v1"
 DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v2"
 SEPARATED_DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v3"
-INHERITED_DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v4"
-SOURCE_POLICIES = (SEPARATED_DIAGRAM_POLICY, INHERITED_DIAGRAM_POLICY)
+LEGACY_INHERITED_DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v4"
+INHERITED_DIAGRAM_POLICY = "markdown-numbered-groups-diagrams-v5"
+INHERITED_POLICIES = (LEGACY_INHERITED_DIAGRAM_POLICY, INHERITED_DIAGRAM_POLICY)
+SOURCE_POLICIES = (SEPARATED_DIAGRAM_POLICY, *INHERITED_POLICIES)
 DIAGRAM_POLICIES = (DIAGRAM_POLICY, *SOURCE_POLICIES)
 NUMBERED_POLICIES = (NUMBERED_POLICY, *DIAGRAM_POLICIES)
 SOURCE_REVIEW_ERROR = "The selected question source needs review before preparation can continue; no solver requests were sent."
@@ -224,9 +226,9 @@ def _subpart(value):
 
 
 def _source_inventory(markdown, split, policy):
-    if policy == INHERITED_DIAGRAM_POLICY:
+    if policy in INHERITED_POLICIES:
         from .inherited_planning import inherited_source
-        return inherited_source(markdown, split)
+        return inherited_source(markdown, split, bold_question_headings=policy == INHERITED_DIAGRAM_POLICY)
     from .diagram_source_separation import source_projection, v3_description_inventory
     selection = source_projection(markdown, split)
     return selection, v3_description_inventory(markdown, split, selection)
@@ -234,7 +236,7 @@ def _source_inventory(markdown, split, policy):
 
 def _materialize(markdown, split, metadata, *, policy=POLICY):
     policy = _policy(policy)
-    inherited = policy == INHERITED_DIAGRAM_POLICY
+    inherited = policy in INHERITED_POLICIES
     fields = _METADATA_FIELDS | ({"answer_labels"} if policy in NUMBERED_POLICIES else set())
     if policy in DIAGRAM_POLICIES and not inherited:
         fields |= {"diagram_refs"}
@@ -417,7 +419,7 @@ def metadata_from_plan(plan):
         expected |= {"diagram_descriptions", "diagram_coverage", "ambiguous_diagram_refs"}
     if plan.get("policy") in SOURCE_POLICIES:
         expected |= {"source_selection", "shared_context"}
-    if plan.get("policy") == INHERITED_DIAGRAM_POLICY:
+    if plan.get("policy") in INHERITED_POLICIES:
         expected.add("figure_exceptions")
     if set(plan) != expected:
         _fail("a saved plan has missing or unexpected fields.")
@@ -441,11 +443,11 @@ def metadata_from_plan(plan):
         result[-1]["depends_on"] = [labels[value] for value in item["depends_on"]]
         if policy in NUMBERED_POLICIES:
             result[-1]["answer_labels"] = deepcopy(item["answer_labels"])
-        if policy in DIAGRAM_POLICIES and policy != INHERITED_DIAGRAM_POLICY:
+        if policy in DIAGRAM_POLICIES and policy not in INHERITED_POLICIES:
             result[-1]["diagram_refs"] = deepcopy(item["diagram_refs"])
         labels[item["id"]] = item["subproblem"]
     metadata = {"questions": result, "warnings": deepcopy(plan["warnings"])}
-    if policy == INHERITED_DIAGRAM_POLICY:
+    if policy in INHERITED_POLICIES:
         metadata["figure_exceptions"] = deepcopy(plan["figure_exceptions"])
     elif policy in DIAGRAM_POLICIES:
         metadata["ambiguous_diagram_refs"] = deepcopy(plan["ambiguous_diagram_refs"])
@@ -562,7 +564,7 @@ class MarkdownSubquestionStore(MarkdownSplitStore):
 
 
 def _planning_request(markdown, split, policy):
-    if policy == INHERITED_DIAGRAM_POLICY:
+    if policy in INHERITED_POLICIES:
         from .inherited_planning import inherited_request
         selection, inventory = _source_inventory(markdown, split, policy)
         return inherited_request(markdown, split, selection, inventory)

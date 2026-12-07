@@ -83,7 +83,7 @@
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
   function assessmentConcurrencyLabel(assessment) { const units = gradingUnitLabel(assessment?.exam_score, "answers"); return Number.isInteger(assessment?.answer_concurrency) && assessment.answer_concurrency > 1 ? `Up to ${assessment.answer_concurrency} ${units} graded simultaneously` : `${units === "answers" ? "Answers" : "Grading units"} graded sequentially`; }
   function numberedGroups(run) { return run?.subquestion_plan?.policy === "markdown-numbered-groups-v1" || sharedDiagramPlan(run?.subquestion_plan); }
-  function inheritedFigurePlan(plan) { return plan?.policy === "markdown-numbered-groups-diagrams-v4"; }
+  function inheritedFigurePlan(plan) { return ["markdown-numbered-groups-diagrams-v4", "markdown-numbered-groups-diagrams-v5"].includes(plan?.policy); }
   function sharedDiagramPlan(plan) { return inheritedFigurePlan(plan) || ["markdown-numbered-groups-diagrams-v2", "markdown-numbered-groups-diagrams-v3"].includes(plan?.policy); }
   function pythonPipeline(pipeline) { return Object.hasOwn(PYTHON_MODELS, pipeline); }
   function pythonSelected() { return pythonPipeline($("solver-pipeline").value); }

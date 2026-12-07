@@ -39,9 +39,10 @@ Return 1 to 500 targets using this shape:
 """
 
 
-def inherited_source(markdown, split):
-    """Keep v3 masking, with review limited to the selected source."""
-    inventory = v3_description_inventory(markdown, split, selected_only=True)
+def inherited_source(markdown, split, *, bold_question_headings=False):
+    """Limit review to the selected source under the saved boundary policy."""
+    inventory = v3_description_inventory(markdown, split, selected_only=True,
+                                         bold_question_headings=bold_question_headings)
     return inventory["source_selection"], inventory
 
 

@@ -48,7 +48,11 @@ available only for grading preparation and grading. Python is available only to 
 
 ### Shared diagram descriptions
 
-New numbered-question plans use `markdown-numbered-groups-diagrams-v4`.
+New numbered-question plans use `markdown-numbered-groups-diagrams-v5`.
+When a single worked solution starts with a bare solution label, a bold heading
+such as `**Question 18**` can mark the start of the next question if its number
+and position agree with the saved first split. Older plans keep their original
+boundary rules.
 The app identifies extractor `Figure description` blocks and saves their exact
 text with stable IDs, source line ranges and source pages. Each numbered
 subquestion automatically inherits its parent problem’s figures, including

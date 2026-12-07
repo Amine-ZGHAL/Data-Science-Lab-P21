@@ -16,6 +16,7 @@ from .markdown_splitter import _lines, _source_pages
 from .storage import HarnessError
 
 SOURCE_POLICY = "diagram-source-separation-v1"
+BOLD_QUESTION_SOURCE_POLICY = "diagram-source-separation-v2"
 REASON_CODES = frozenset({
     "solution_section", "solution_label", "ambiguous_solution_label",
     "uncertain_solution_boundary", "mixed_description_content",
@@ -25,6 +26,13 @@ REASON_CODES = frozenset({
 })
 
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_BOLD_QUESTION = re.compile(
+    r"^ {0,3}(?P<bold>\*\*|__)Question[ \t]+(?P<number>[0-9]+)[.:]?(?P=bold)"
+    r"[.:]?(?:[ \t]+(?:\*[^*\r\n]+\*|_[^_\r\n]+_))?[ \t]*$", re.I)
+_PROBLEM_NUMBER = re.compile(r"(?:(?:Question|Problem)\s+)?([0-9]+)[.:]?", re.I)
+_SINGLE_SOLUTION = re.compile(
+    r"(?:(?:worked|official|model)\s+)?(?:solution|lösung|musterlösung|corrigé)"
+    r"(?:\s+(?:(?:to|for)\s+(?:the\s+)?)?(?:(?:question|problem)\s+)?[0-9]+(?:\.[0-9]+)*)?", re.I)
 _START = re.compile(r"^\s*(?:\*\*|__)?Figure\s+description(?:\*\*|__)?\s*:(?:\*\*|__)?", re.I)
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _STRONG = re.compile(
@@ -169,7 +177,27 @@ def has_source_body(text):
     return False
 
 
-def source_projection(markdown, split, *, selected_only=False):
+def _bold_question_boundaries(info, parents, block_lines):
+    """Use a distinct, numbered coarse problem to corroborate its printed heading."""
+    boundaries = {}
+    for parent in parents:
+        label = _PROBLEM_NUMBER.fullmatch(str(parent.get("problem", "")).strip())
+        if not label:
+            continue
+        matches = []
+        for number in range(parent["start_line"], parent["end_line"] + 1):
+            line = info[number - 1]
+            if line["depth"] or line["fenced"] or number in block_lines:
+                continue
+            heading = _BOLD_QUESTION.fullmatch(line["visible"].rstrip("\r\n"))
+            if heading and heading["number"] == label[1]:
+                matches.append(number)
+        if len(matches) == 1:
+            boundaries[matches[0]] = parent["start_line"]
+    return boundaries
+
+
+def source_projection(markdown, split, *, selected_only=False, bold_question_headings=False):
     """Describe all explicit solution regions and all source review blockers.
 
     A Markdown heading has a known hierarchical scope, including end-of-file.
@@ -183,6 +211,7 @@ def source_projection(markdown, split, *, selected_only=False):
     info = _metadata(lines)
     blocks = _blocks(lines, info)
     block_lines = {line for block in blocks for line in range(block["start_line"], block["end_line"] + 1)}
+    bold_boundaries = _bold_question_boundaries(info, parents, block_lines) if bold_question_headings else {}
     markers = {}
     for number, item in enumerate(info, 1):
         if item["fenced"] or number in block_lines:
@@ -192,8 +221,11 @@ def source_projection(markdown, split, *, selected_only=False):
         if kind:
             markers[number] = (kind, len(heading.group(1)) if heading else None)
     excluded, review = [], []
+    inside_key = set()
     for number, (kind, level) in markers.items():
         depth = info[number - 1]["depth"]
+        single_solution = (bold_boundaries and level is None and number not in inside_key
+                           and _SINGLE_SOLUTION.fullmatch(_label(info[number - 1]["visible"])))
         end, boundary = len(lines), level is not None
         for index in range(number, len(lines)):
             following = info[index]
@@ -219,6 +251,16 @@ def source_projection(markdown, split, *, selected_only=False):
                 end, boundary = index, True
                 break
             if level is None and index + 1 in markers:
+                if bold_boundaries and not single_solution:
+                    # A bare "Solution:" inside a multi-question answer key
+                    # still belongs to that key until a structural boundary.
+                    inside_key.add(index + 1)
+                end, boundary = index, True
+                break
+            # A repeated question number inside this solution's own parent
+            # cannot close it, even if it looks like a printed heading.
+            next_parent_start = bold_boundaries.get(index + 1)
+            if single_solution and next_parent_start is not None and number < next_parent_start:
                 end, boundary = index, True
                 break
         if kind == "ambiguous":
@@ -272,7 +314,8 @@ def source_projection(markdown, split, *, selected_only=False):
                 excluded.append(region)
         review = relevant
     excluded, review = _canonical(excluded), _canonical(review)
-    return {"policy": SOURCE_POLICY, "status": "blocked" if review else "complete",
+    policy = BOLD_QUESTION_SOURCE_POLICY if bold_question_headings else SOURCE_POLICY
+    return {"policy": policy, "status": "blocked" if review else "complete",
             "excluded_ranges": excluded, "review_ranges": review,
             "reason_counts": _counts(excluded + review)}
 
@@ -280,16 +323,17 @@ def source_projection(markdown, split, *, selected_only=False):
 def masked_source(markdown, projection):
     """Blank all excluded/uncertain original lines; preserve every other byte."""
     lines = _lines(markdown)
-    if not isinstance(projection, dict) or projection.get("policy") != SOURCE_POLICY:
+    if not isinstance(projection, dict) or projection.get("policy") not in (SOURCE_POLICY, BOLD_QUESTION_SOURCE_POLICY):
         raise HarnessError("Source selection policy is invalid; prepare a new run.")
     ranges = [*_checked_ranges(projection.get("excluded_ranges"), len(lines)),
               *_checked_ranges(projection.get("review_ranges"), len(lines))]
     return "".join(_mask(lines, ranges))
 
 
-def v3_description_inventory(markdown, split, projection=None, *, selected_only=False):
+def v3_description_inventory(markdown, split, projection=None, *, selected_only=False, bold_question_headings=False):
     """Approve whole original descriptions only inside unchanged coarse bounds."""
-    expected = source_projection(markdown, split, selected_only=selected_only)
+    expected = source_projection(markdown, split, selected_only=selected_only,
+                                 bold_question_headings=bold_question_headings)
     if projection is not None and projection != expected:
         raise HarnessError("Source selection no longer matches frozen Markdown; prepare a new run.")
     projection = expected
