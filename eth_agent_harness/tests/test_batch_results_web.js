@@ -26,6 +26,11 @@ test("solver and grading retry policies are displayed independently", () => {
   assert.match(continuous, /solver answers retry without an attempt cap, except confirmed HTTP 504/);
   assert.match(continuous, /grading answers get up to two retries/);
   assert.doesNotMatch(continuous, /solver questions get up to two retries/);
+  const limited = retryPolicyText({solver_retry_policy: "until_solved_except_504", solver_retry_limit: 4, grading_retry_policy: "until_graded"});
+  assert.match(limited, /4 retries after its initial attempt/);
+  assert.match(limited, /HTTP 504/);
+  assert.doesNotMatch(limited, /solver answers retry without an attempt cap/);
+  assert.match(limited, /grades retry without an attempt cap/);
 });
 
 test("mean exam percentage differs from explicitly pooled official points", () => {
@@ -48,6 +53,60 @@ test("zero marks remain valid and mixed policies never pool incompatible units",
   assert.equal(scoreText(batch.items[0]).main, "0%");
   assert.equal(modelSummary(batch, "Invented/Model").mean, 50);
   assert.equal(modelSummary(batch, "Invented/Model").weighted, null);
+});
+
+test("a partial run with a zero policy shows its score, grading coverage and zero count", async () => {
+  const partial = {status: "partial", score: score(47, 56, {scoring_basis: "missing_answers_zero", total: 31, graded_count: 29})};
+  const batch = fixture([partial, {score: score(10, 10)}]);
+  assert.equal(itemLabel(partial), "Incomplete");
+  assert.deepEqual(scoreText(partial), {main: "83.93%",
+    detail: "47 / 56 · provisional · 29 / 31 parts graded · 2 unanswered parts counted as zero", complete: true});
+  assert.match(scoreText({...partial, score: {...partial.score, graded_count: 30}}).detail, /1 unanswered part counted as zero$/);
+  const summary = modelSummary(batch, "Invented/Model");
+  assert.equal(summary.completed, 2);
+  assert.equal(summary.missingAnswerScores, 1);
+  assert.equal(summary.mean, (47 / 56 * 100 + 100) / 2);
+  const page = browser(url => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  for (const id of ["batch-matrix", "batch-runs"]) {
+    assert.match(page.elements.get(id).textContent, /83\.93%.*29 \/ 31 parts graded · 2 unanswered parts counted as zero/);
+  }
+  for (const id of ["batch-matrix", "batch-models"]) {
+    assert.match(page.elements.get(id).textContent, /2 \/ 2 exams with scores.*Unanswered parts count as zero in 1 exam/);
+  }
+});
+
+test("queued and active point estimates stay out of means until a percentage is available", () => {
+  const item = {point_resolution_pending: true, status: "queued_grading",
+    grading: {completed_count: 4, total: 4},
+    score: {status: "incomplete", graded_count: 2, total: 4, points: 3, points_are_subtotal: true}};
+  assert.equal(scoreText(item).main, "Point estimate queued");
+  assert.match(scoreText(item).detail, /All answers graded.*3 points subtotal/);
+  item.status = "grading";
+  assert.equal(scoreText(item).main, "Estimating missing points");
+  assert.equal(modelSummary(fixture([item]), "Invented/Model").mean, null);
+  item.status = "interrupted";
+  assert.equal(scoreText(item).main, "Interrupted");
+  item.status = "complete";
+  delete item.point_resolution_pending;
+  item.score = score(8, 10, {scoring_basis: "grader_estimated"});
+  assert.equal(scoreText(item).main, "80%");
+  assert.match(scoreText(item).detail, /provisional · estimated point allocation/);
+  assert.equal(modelSummary(fixture([item]), "Invented/Model").mean, 80);
+});
+
+test("legacy Results distinguishes missing weights from missing or unassessable answers", async () => {
+  const item = {status: "partial", grading: {completed_count: 2, total: 2},
+    score: {status: "incomplete", graded_count: 0, total: 2, pending_count: 2},
+    error: "Some answers or grades are missing. Displayed points are provisional."};
+  const batch = fixture([item]);
+  const view = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(view.elements.get("batch-matrix").textContent, /Point weights missing.*All answers graded/);
+  assert.doesNotMatch(view.elements.get("batch-runs").textContent, /answers or grades are missing/);
+  for (const key of ["unassessable_count", "failed_count", "missing_count", "conflict_count"]) {
+    assert.doesNotMatch(scoreText({...item, score: {...item.score, [key]: 1}}).detail, /All answers graded/);
+  }
 });
 
 test("estimated parent scores retain their warning in means and comparisons", () => {
@@ -75,6 +134,22 @@ test("grouped grading coverage is labelled as units, not separately scored answe
   assert.match(runs, /estimates are not official marks/);
   assert.doesNotMatch(runs, /2 answers with supplied reference solutions/);
   assert.match(view.elements.get("batch-matrix").textContent, /Includes 1 score with estimated point allocations/);
+});
+
+test("original grades appear separately without completing a pending numeric regrade", async () => {
+  const batch = fixture([{exam_id: "one", original_grade_score: {points: 9, total: 10, count: 5},
+    score: score(3, 10, {status: "incomplete", total: 2, graded_count: 1, points_are_subtotal: true,
+      grouped_parent_count: 2, original_question_count: 5, scoring_basis: "grader_estimated"})}]);
+  const open = () => browser(url => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  const view = open(); await settle();
+  for (const id of ["batch-runs", "batch-matrix"]) {
+    assert.match(view.elements.get(id).textContent, /Original grades · 9 \/ 10 \(90%\) · provisional/);
+  }
+  assert.match(view.elements.get("batch-matrix").textContent, /Numeric regrade · Incomplete/);
+  assert.equal(modelSummary(batch, "Invented/Model").mean, null);
+  batch.items[0].original_grade_score.count = 4;
+  const mismatch = open(); await settle();
+  assert.doesNotMatch(mismatch.elements.get("batch-matrix").textContent, /Original grades/);
 });
 
 test("unknown usage stays unknown; observed partial usage is marked partial", () => {
@@ -156,6 +231,7 @@ function browser(fetcher, hash = "") {
   const context = {document, window, URLSearchParams,
     setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {},
     fetch: async (url, options) => { calls.push({url, options}); return {ok: true, json: async () => fetcher(url)}; }};
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), "question-controls.js"), "utf8"), context);
   vm.runInNewContext(fs.readFileSync(sourcePath, "utf8"), context);
   return {elements, calls, timers, windowHandlers};
 }
@@ -197,6 +273,36 @@ test("results distinguish same-model answer selection from grading votes", async
   await settle();
   assert.match(view.elements.get("batch-method").textContent, /same solver model judges and selects one unchanged/);
   assert.match(view.elements.get("batch-method").textContent, /Three independent grading votes/);
+});
+
+test("Plan + verify distinguishes self-checks, final fixes and unfinished work", async () => {
+  const plan_verify = "ple-plan-verify-v1";
+  const batch = fixture([{solver: {plan_verify, plan_verify_counts: {groups: 3, passed: 1, unverified: 1}}}], {plan_verify});
+  const page = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(page.elements.get("batch-method").textContent, /Plan \+ verify.*unverified.*grading votes/);
+  assert.match(page.elements.get("batch-runs").textContent, /1 \/ 3 subquestions passed.*1 unverified/);
+  const view = questionView(), run = numberedRun();
+  run.plan_verify = plan_verify;
+  run.plan_verify_results = Object.fromEntries(["verifier", "fix", "verifier"].map((stage, i) => [`group${i + 1}`, {attempts: [{stage}]}]));
+  view.context.renderMarkdownSubquestionResults(run, true);
+  const records = view.elements.get("question-results").children.filter((node) => node.className === "question-response markdown-question-response");
+  assert.match(records[0].textContent, /Solver check passed/);
+  assert.match(records[1].textContent, /Final fix unverified/);
+  assert.doesNotMatch(records[2].textContent, /Solver check passed/);
+});
+
+test("Python Plan + verify shows stage calls and Python runs separately even when a stage uses no tools", async () => {
+  const plan_verify = "ple-plan-verify-v1", solver_pipeline = "deepseek_python";
+  const plan_verify_counts = {groups: 2, passed: 1, unverified: 1, planner_calls: 4, worker_calls: 5, verifier_calls: 3, fix_calls: 4,
+    planner_python_calls: 1, worker_python_calls: 3, verifier_python_calls: 0, fix_python_calls: 2};
+  const batch = fixture([{solver: {plan_verify, plan_verify_counts}}], {plan_verify, solver_pipeline});
+  const page = browser((url) => url === "/api/exam-batches" ? {batches: [batch]} : batch);
+  await settle();
+  assert.match(page.elements.get("batch-method").textContent, /DeepSeek \+ Python.*Plan \+ verify.*fresh Python session/);
+  const counts = page.elements.get("batch-runs").textContent;
+  assert.match(counts, /tool turns and stage retries.*4 planner · 5 worker · 3 verifier · 4 fix/);
+  assert.match(counts, /Python runs · 1 planner · 3 worker · 0 verifier · 2 fix/);
 });
 
 test("active batch refreshes automatically, and an empty catalog shows no details", async () => {
@@ -309,7 +415,7 @@ function questionView() {
   vm.createContext(context);
   // The extracted refreshState helper uses the same public model constants as
   // the complete app; include those declarations in this synthetic harness.
-  for (const name of ["QWEN_PYTHON_MODEL", "PYTHON_GRADER_MODEL", "PYTHON_MODELS"]) {
+  for (const name of ["QWEN_PYTHON_MODEL", "PYTHON_GRADER_MODEL", "PYTHON_MODELS", "PLAN_VERIFY"]) {
     const declaration = source.match(new RegExp(`^  const ${name} = .*;$`, "m"));
     assert.ok(declaration, `Missing app constant ${name}`);
     vm.runInContext(declaration[0], context);
@@ -336,6 +442,17 @@ test("new-run preparation follows the running server grouping and keeps older se
     await view.context.refreshState();
     assert.equal(view.context.state.markdownSolverMode, expected);
     assert.match(view.context.markdownRunPreparation().note, phrase);
+  }
+});
+
+test("Plan + verify capabilities distinguish Python-enabled and older text-only servers", async () => {
+  const {context} = questionView();
+  for (const [data, text, python] of [[{plan_verify: "ple-plan-verify-v1", plan_verify_python: true}, true, true],
+    [{plan_verify: "ple-plan-verify-v1"}, true, false], [{}, false, false]]) {
+    context.api = async () => data;
+    await context.refreshState();
+    assert.equal(context.state.canPlanVerify, text);
+    assert.equal(context.state.canPlanVerifyPython, python);
   }
 });
 

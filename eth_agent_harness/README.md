@@ -135,6 +135,45 @@ action; comparison batches schedule grading automatically. Python mode rejects
 structured JSON/PDF solving, a model that does not match the selected pipeline, a different grader, and reference-free
 grading instead of silently changing pipelines.
 
+### Plan and verify
+
+For a new Markdown run, choose **Plan + verify (PLE)** under
+**Answer strategy**, or add `--plan-verify` to `exam-run` on the command line.
+For a batch, set `"plan_verify": "ple-plan-verify-v1"` in the launch request.
+Leave it out for the existing default. Three-candidate selection is a separate
+strategy. Standard runs have no Python access. Select Qwen or DeepSeek with
+Python (`--solver qwen_python` or `--solver deepseek_python` on the command
+line) to offer the local calculation tool to every role.
+
+This adapts [Google Research's PLE plan-verify starter](https://github.com/google-research/ple/tree/main/sample_submissions/plan-verify)
+to worked exam answers. It uses the selected solver model for every role.
+The solution planner runs **after** input preparation, once per numbered
+question with all its nested parts. It proposes a method and checks.
+The worker writes a complete answer. A fresh verifier sees the task, plan
+and current answer, without the earlier drafts, critiques or hidden reasoning.
+It returns `PASS` or numbered issues. The worker receives those issues in
+its existing conversation and supplies a full replacement answer.
+
+There are at most two reviews and two revisions. A pass takes three calls
+on the first review or five on the second. A second revision takes six
+calls and is marked **unverified** because no third review follows.
+These counts exclude Python follow-up turns, retries and grading. An empty, truncated or malformed
+review never counts as a pass. Successful stages are saved for recovery.
+The usual request pacing and retry policy apply. No deadline, shell, file
+access or new provider is added. Only the final worker answer reaches the
+existing grader. A verifier pass is a self-check.
+
+In Python mode each role independently decides whether to run calculations
+with the existing isolated tool, including NumPy and SymPy. Tool instructions
+are in the user message. Model replies stream. Each stage opens a session
+only on its first Python call. Variables persist within that stage. Every
+review, revision or retry starts fresh. Worker revisions retain prior written
+answers and reviewer issues. Tool transcripts stay within their stage.
+The configured limits apply per stage attempt (defaults of 8 model turns
+and 6 Python calls). The existing local execution limits still apply.
+Results distinguish model and Python calls for planning, solving, reviewing
+and revising. Failed stages resume without repeating completed stages.
+
 ### Three solvers and a selection judge
 
 Choose **Three solvers + judge** under **Answer strategy** for a new Markdown
@@ -263,6 +302,18 @@ formatting started, the same policy resumes formatting from that exact answer;
 it does not regenerate candidates or repeat the judge. Retries use persisted backoff and the shared request gate;
 attempt counters and histories are never reset.
 
+To cap solver retries per question on a specific batch, send an authenticated
+`POST /api/exam-batches-solver-retry-limit` with
+`{"batch_id":"batch_<id>","solver_retry_limit":4}`. The initial attempt plus
+four retries allows five total attempts per question. Previously recorded
+attempts count toward the limit. Grading follows its own retry policy.
+
+To allow two additional solver retries per question from the time of the request,
+send `{"batch_id":"batch_<id>","solver_retry_limit":2,"from_now":true}` to the
+same endpoint. A retry already in flight can finish before the two new retries.
+A question that has never run gets its initial attempt and up to two retries.
+Repeating this request keeps the original starting counts.
+
 For an existing batch, authenticate the idempotent
 `POST /api/exam-batches-solver-retry-policy` transition with
 `{"batch_id":"batch_<id>","solver_retry_policy":"until_solved_except_504"}`.
@@ -308,9 +359,14 @@ the existing declared related answers pass between groups.
 
 New Python runs record `qwen-python-persistent-v3`: the solver receives Python
 instructions in its initial user message and uses streamed inference. The exam
-system instructions stay the same as Standard solving. A streamed answer is used
-only after normal completion; partial output is never accepted as a finished
-answer, and failed streams do not silently fall back to a nonstreaming request.
+system instructions stay the same as Standard solving. If a solver stream closes
+early, the harness keeps the visible answer text already received. It records
+`stream_interrupted` when the model's normal stop signal was missing, so a saved
+answer can end mid-sentence. Reasoning alone cannot supply an answer. Python
+requests must still be complete, and each verifier response must pass its normal
+checks. If a solver stream stays open, **Use received answer** in the question
+controls ends that individual call using the answer text received so far. It
+appears once eligible answer text is available.
 Saved `qwen-python-v1` and `qwen-python-persistent-v2` runs remain readable and keep
 their original nonstreaming prompts when retried: v1 starts fresh Python processes,
 and v2 retains its persistent interpreter. No saved answers, scores or attempt
@@ -740,8 +796,9 @@ criteria and preserve supplied rubrics. Conflicting printed totals are flagged.
 A parent problem total is counted once and retained
 even when its subparts do not account for all its points. A 10-point problem with
 only 2- and 6-point subparts remains an incomplete subtotal out of 10, never 8/8.
-Missing allocations are not invented, and incomplete allocations have no exam
-percentage. Unsupported or conflicting allocations make the score unavailable.
+The initial assessment leaves missing allocations unresolved. Eligible known
+totals can then be split automatically as described under Model exam score.
+Unsupported or conflicting allocations make the score unavailable.
 When no official points are known, provisional equal weighting remains available.
 Reading evidence, instructions, warnings and separate request usage are saved in
 assessment history, including which source types were read. Older assessments
@@ -777,6 +834,25 @@ only; paths and ambiguous mappings are rejected. Files are neither renamed nor
 matched approximately. The mapping is loaded at startup and used only when
 preparing official grader references. Grading continues to freeze the matched
 PDF hash and problem-specific crops; solver inputs never receive solutions.
+
+The UI and its batches share successful official-solution preparations across
+workspaces using `eth_agent_harness/private/solution_preparations/` in this
+checkout. The first grading run saves the crops and extracted point allocations.
+Concurrent and later runs with the same exam, solution PDF, question plan and
+preparation policy reuse them with zero structuring calls, including when the
+solver model changes. Each workspace keeps its own frozen copy for grading.
+Changed inputs get a fresh preparation, and a failed preparation can be retried.
+
+In an individual run, **Run** solves the exam. **Grade exam** starts grading.
+For Standard Markdown runs with a matching official PDF, Grade exam can use the
+same saved preparation as a batch. If you assign pages yourself or supply
+solution text, the grader reuses the printed points and instructions for each
+unchanged problem. Changing the selected pages or text refreshes the affected
+problem. Every new solver answer receives its own grading votes.
+
+Both results views show a provisional percentage when all point weights are
+known, all returned answers have grades, and the only remaining gaps are solver
+failures. They show the number of graded parts and count unanswered parts as zero.
 
 PDF rendering uses PDFium and Pillow from the shared uv environment. Smaller page
 groups reduce request size; model reasoning and provider limits can still cause
@@ -901,7 +977,7 @@ reasoning before the final answer appears. Early closure often precedes final
 usage metadata, so unavailable token counts stay unknown. Unsupported or failed
 streams fail the attempt without an automatic nonstreaming retry. Standard solver,
 PDF structuring and saved Python v1/v2 requests keep their existing nonstreaming
-behavior; new Python v3 solver runs stream complete model responses as described above.
+behavior. Python v3 solver runs use the stream recovery described above.
 
 ### Model exam score
 
@@ -925,16 +1001,21 @@ The displayed percentage is always provisional. An informational review flag
 alone does not withhold valid marks. A legacy Markdown run without a matching
 question inventory has per-answer assessments only, with no model exam percentage.
 
-#### Resolving missing point allocations (opt-in)
+#### Resolving missing point allocations
 
-For an eligible saved incomplete assessment, **Resolve missing point allocations**
-creates a separate assessment that grades unresolved parent questions as whole
-groups. The grader sees the saved answers for that parent together with its frozen
-grading materials. Known printed totals and weights are preserved; only missing
-allocations are estimated. These estimates are model judgments, not official marks.
-If a parent maximum is also unknown, its estimate is disclosed separately; the
-resulting percentage does not use entirely official weights.
-This action is explicit: ordinary assessments retain the scoring rules above.
+After official-solution grading finishes, individual runs and batches automatically
+request estimates for eligible problems with a known total and missing subpart
+weights. The saved grader (DeepSeek by default) proposes the weights without
+seeing the candidate answers or grades. The harness checks that printed weights
+are unchanged and the allocations sum to the printed total. In a separate
+assessment, the grader then scores the affected problems using the saved answers
+and official materials. A new numeric grade may differ from the first verdict.
+
+Automatic estimation skips unsupported rules, conflicting weights, incomplete
+problems and unknown totals. Older finished assessments stay unchanged. The
+explicit **Resolve missing point allocations** action also supports estimating
+an unknown parent total on eligible saved assessments. That estimate is
+disclosed separately.
 
 Scores that use estimates are labelled **Provisional score · estimated point
 allocation**. Grouped assessments report **grading units**, including whole parent

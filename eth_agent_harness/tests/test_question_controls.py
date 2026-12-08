@@ -1,5 +1,6 @@
 """Synthetic request cancellation; no provider traffic or private fixtures."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import copy_context
 import http.client
 import json
@@ -7,7 +8,7 @@ import socket
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from eth_harness.client import BASE_URL, SwissClient
 from eth_harness.question_controls import (QuestionControls, RequestGroupRestarted,
@@ -16,6 +17,7 @@ from eth_harness.question_controls import (QuestionControls, RequestGroupRestart
                                           wait_if_paused)
 from eth_harness.request_limiter import RateLimitedClient, RequestLimiter
 from eth_harness.storage import HarnessError
+from test_streaming_client import chunk, event
 
 
 def eventually(predicate, timeout=3):
@@ -303,6 +305,8 @@ class QuestionControlTests(unittest.TestCase):
                             if mode != "headers":
                                 self.peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: ' + content_type +
                                                   b'\r\nContent-Length: 100000\r\n\r\n')
+                            if mode == "stream":
+                                self.peer.sendall(event(chunk("Discard this old answer.")))
                             entered.set()
                         else:
                             self.peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: ' + content_type +
@@ -328,6 +332,8 @@ class QuestionControlTests(unittest.TestCase):
                         worker = self.launch(invoke)
                         self.assertTrue(entered.wait(3))
                         self.assertEqual(len(self.target()["network_requests"]), 1)
+                        if mode == "stream":
+                            eventually(lambda: self.target()["network_requests"][0].get("can_accept_received_answer"))
                         self.action("stop")
                         eventually(lambda: self.target()["state"] == "stopped")
                         self.assertEqual(self.target()["network_requests"], [])
@@ -339,6 +345,86 @@ class QuestionControlTests(unittest.TestCase):
                 finally:
                     for resource in sockets:
                         resource.close()
+
+    @contextmanager
+    def held_stream(self, delta, *, buffered_tail=b""):
+        waiting, release = threading.Event(), threading.Event()
+        lines = iter(event(delta).splitlines(keepends=True))
+        tail = iter(buffered_tail.splitlines(keepends=True))
+        response = Mock(status=200)
+        response.getheader.side_effect = {"Content-Type": "text/event-stream"}.get
+
+        def readline():
+            line = next(lines, None)
+            if line is not None:
+                return line
+            waiting.set()
+            release.wait()
+            return next(tail, b"")
+
+        response.readline.side_effect = readline
+        connection = Mock()
+        connection.getresponse.return_value = response
+        connection.sock.shutdown.side_effect = lambda *_: release.set()
+        with patch("eth_harness.client.http.client.HTTPSConnection", return_value=connection), \
+                patch("eth_harness.client.verified_ssl_context", return_value=object()):
+            try:
+                yield SwissClient(BASE_URL, "invented-key", "invented-model"), connection, waiting
+            finally:
+                release.set()
+
+    def test_manually_accept_visible_answer_from_a_stream_waiting_for_more_data(self):
+        visible = "  received answer\nsecond line"
+        delta = chunk(visible, reasoning_content="private thoughts")
+        late = event(chunk("late text after click", finish="stop"))
+        with self.held_stream(delta, buffered_tail=late) as (client, connection, waiting):
+            worker = self.launch(lambda: controlled_call(
+                lambda: client.complete_stream([{"role": "user", "content": "synthetic"}])))
+            self.assertTrue(waiting.wait(3))
+            row = self.target()
+            net = row["network_requests"][0]
+            self.assertTrue(net["can_accept_received_answer"])
+            self.assertNotIn("received answer", json.dumps(row))
+            self.assertNotIn("private thoughts", json.dumps(row))
+            for revision, request_id in ((row["revision"] + 1, net["request_id"]),
+                                         (row["revision"], "0" * 32)):
+                with self.assertRaises(HarnessError):
+                    self.controls.action("job", row["control_id"], "accept_received", revision, request_id=request_id)
+            connection.sock.shutdown.assert_not_called()
+            self.controls.action("job", row["control_id"], "accept_received", row["revision"],
+                                 request_id=net["request_id"])
+            result = self.finish(*worker)
+            self.assertEqual((result.content, result.finish_reason), (visible, "stream_interrupted"))
+            with self.assertRaises(HarnessError):
+                self.controls.action("job", row["control_id"], "accept_received", row["revision"],
+                                     request_id=net["request_id"])
+            connection.request.assert_called_once()
+            connection.sock.settimeout.assert_called_once_with(None)
+
+    def test_manual_accept_is_unavailable_for_reasoning_python_and_grading(self):
+        for phase, delta in (("solving", chunk(reasoning_content="private thoughts")),
+                             ("solving", chunk("<pyth")),
+                             ("solving", chunk("<python>print(1)</python>")),
+                             ("grading", chunk('{"score":'))):
+            with self.subTest(phase=phase):
+                with self.held_stream(delta) as (client, connection, waiting):
+                    messages = [{"role": "user", "content": "synthetic"}]
+                    def invoke():
+                        if phase == "grading":
+                            return client.complete_json(messages, validate=lambda score: score["score"])
+                        return client.complete_stream(messages)
+                    thread, output = self.launch(lambda: controlled_call(invoke), phase=phase)
+                    self.assertTrue(waiting.wait(3))
+                    row = self.target()
+                    net = row["network_requests"][0]
+                    self.assertFalse(net.get("can_accept_received_answer"))
+                    with self.assertRaises(HarnessError):
+                        self.controls.action("job", row["control_id"], "accept_received", row["revision"],
+                                             request_id=net["request_id"])
+                    connection.sock.shutdown.assert_not_called()
+                    self.assertNotIn("result", output)
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
 
     def test_stop_during_connect_sends_no_request_and_waits_for_unwind(self):
         entered, connect_release = threading.Event(), threading.Event()

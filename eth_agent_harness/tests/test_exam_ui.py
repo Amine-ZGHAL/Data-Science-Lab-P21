@@ -425,12 +425,13 @@ class ExamHTTPTests(fixtures.UITestCase):
         self.assertEqual(status, 200)
         self.assertEqual(set(json.loads(body)), {"demo_only", "busy", "active_job", "active_jobs",
                                                 "max_active_jobs", "rate_limit", "can_delete_runs",
-                                                "can_attach_solution_pages", "can_accept_grader_score",
-                                        "markdown_solver_mode", "markdown_answer_formatting", "answer_selection_available", "can_control_questions",
+                                                "can_attach_solution_pages", "can_accept_grader_score", "shared_solution_preparation",
+                                        "markdown_solver_mode", "markdown_answer_formatting", "answer_selection_available", "plan_verify", "plan_verify_python", "can_control_questions",
                                             "python_solver_available", "python_solver_model", "python_solver_pipelines", "python_solver_policy"})
         self.assertIs(json.loads(body)["can_delete_runs"], True)
         self.assertIs(json.loads(body)["can_attach_solution_pages"], True)
         self.assertIs(json.loads(body)["can_accept_grader_score"], True)
+        self.assertIsInstance(json.loads(body)["shared_solution_preparation"], bool)
         self.assertEqual(json.loads(body)["markdown_solver_mode"], "numbered_groups")
         self.assertEqual(json.loads(body)["python_solver_policy"], PYTHON_SOLVER_POLICY)
         self.assertEqual(json.loads(body)["python_solver_pipelines"], {

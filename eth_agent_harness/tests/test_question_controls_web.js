@@ -95,6 +95,22 @@ test("older servers expose no actionable controls", () => {
   assert.equal(b.controls.render({id: "old-job"}, () => { throw new Error("No action"); }), null);
 });
 
+test("use received answer targets only the selected live solver stream", async () => {
+  const b = browser(), current = job("running", 2), control = current.question_controls[0];
+  control.phase = "solving";
+  control.network_requests = [{request_id: "first"}, {request_id: "second", can_accept_received_answer: true}];
+  const sent = [];
+  const render = () => b.controls.render(current, async (route, data) => sent.push([route, plain(data)]));
+  const active = buttons(render());
+  assert.equal(active.length, 3);
+  assert.equal(active[2].textContent, "Use received answer from call 2");
+  await active[2].handlers.click();
+  assert.deepEqual(sent, [["/api/question-control", {job_id: current.id, control_id: control.control_id,
+    action: "accept_received", revision: 2, request_id: "second"}]]);
+  control.phase = "grading";
+  assert.equal(buttons(render()).length, 2);
+});
+
 test("active calls show separate elapsed/activity clocks without declaring a stall", () => {
   const b = browser(), current = job();
   current.question_controls[0].network_requests = [

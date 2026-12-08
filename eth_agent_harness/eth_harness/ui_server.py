@@ -16,16 +16,19 @@ from urllib.parse import urlsplit
 
 from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as ANSWER_FORMATTING_POLICY
 from .python_exam import PIPELINES as PYTHON_PIPELINES, expected_model
-from .python_solver import PYTHON_SOLVER_POLICY
+from .python_solver import PYTHON_SOLVER_POLICY, usable_solver_finish
 from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 from .retry_models import BASE_QWEN_MODEL, QWEN_FP8_MODEL, effective_question_models, validate_override_ancestry
 from .client import ClientError, Completion
 from .question_controls import QuestionControls, job_scope
 from .assessment_store import AssessmentStore, validate_settings
+from .estimated_points import can_auto_group
+from .exam_batches import BATCH_ASSESSMENT
 from .run_deletion import delete_runs, validate_run_ids
 from .run_solutions import RunSolutionStore
 from .grade_acceptance import accept_grader_score as accept_saved_grader_score
-from .exams import ExamStore, _exam_id, _no_symlinks, _read_text
+from .exams import ExamStore, _exam_id, _no_symlinks, _read_text, validate_plan_verify
+from .plan_verify import POLICY as PLAN_VERIFY_POLICY, summary as plan_verify_summary
 from .pdf_pages import PdfLibrary
 from .pdf_runs import prepare_pages, run_pages, validate_plan
 from .grading_preparation import apply_joint_marking, prepare_marking
@@ -92,11 +95,13 @@ class ExamDemoClient:
 
 class UIApp:
     def __init__(self, root: Path, demo_only: bool = False, exam_output: Path | None = None,
-                 pdf_folder: Path | None = None, solution_map: Path | None = None):
+                 pdf_folder: Path | None = None, solution_map: Path | None = None,
+                 shared_solution_cache: Path | None = None):
         self.root = root.resolve()
         self.private = local_area(root, "private")
         self.results = local_area(root, "results")
         self.demo_only = demo_only
+        self.shared_solution_cache = None if demo_only else shared_solution_cache
         self.token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
@@ -256,20 +261,25 @@ class UIApp:
 
     def control_question(self, payload):
         """Control one live question, without loading or changing saved results."""
+        accept_received = isinstance(payload, dict) and payload.get("action") == "accept_received"
+        fields = {"job_id", "control_id", "action", "revision"}
+        if accept_received:
+            fields.add("request_id")
         if (not isinstance(payload, dict)
-                or set(payload) != {"job_id", "control_id", "action", "revision"}
+                or set(payload) != fields
                 or not valid_id(payload.get("job_id"))
                 or not valid_id(payload.get("control_id"))
-                or payload.get("action") not in ("stop", "restart")
+                or (accept_received and not valid_id(payload.get("request_id")))
+                or payload.get("action") not in ("stop", "restart", "accept_received")
                 or type(payload.get("revision")) is not int or payload["revision"] < 0):
-            raise HarnessError("Select a current question and choose Stop or Restart.")
+            raise HarnessError("Select a current question and a supported action.")
         with self._lock:
             if payload["job_id"] not in self._active:
                 raise HarnessError("This job has finished. Refresh its results.")
         # Socket cancellation happens outside the job lock so other jobs and
         # their progress/status requests continue normally.
         self._question_controls.action(payload["job_id"], payload["control_id"],
-                                       payload["action"], payload["revision"])
+                                       payload["action"], payload["revision"], request_id=payload.get("request_id"))
         return {"job_id": payload["job_id"],
                 "question_controls": self._question_controls.snapshot(payload["job_id"])}
 
@@ -293,10 +303,13 @@ class UIApp:
         with self._lock:
             return {"demo_only": self.demo_only, "busy": bool(self._active), "can_delete_runs": True,
                     "can_attach_solution_pages": True,
+                    "shared_solution_preparation": self.shared_solution_cache is not None,
                     "can_accept_grader_score": True,
                     "markdown_solver_mode": "numbered_groups",
                     "markdown_answer_formatting": FULL_RESPONSE_POLICY,
                     "answer_selection_available": True,
+                    "plan_verify": PLAN_VERIFY_POLICY,
+                    "plan_verify_python": True,
                     "can_control_questions": True,
                     "python_solver_available": True,
                     "python_solver_policy": PYTHON_SOLVER_POLICY,
@@ -414,10 +427,23 @@ class UIApp:
                            model=payload["model"].strip() or None)
 
     def exam_run_detail(self, identifier):
-        return self.exam_store.run(identifier)
+        run = self.exam_store.run(identifier)
+        return {**run, **plan_verify_summary(run)}
 
     def run_solution_pages(self, identifier):
-        return self.run_solution_store.selection(self.exam_store.run(identifier))
+        run = self.exam_store.run(identifier)
+        selection = self.run_solution_store.selection(run)
+        if (not self.demo_only and not selection["assignments"]
+                and run.get("answer_formatting_policy") == FULL_RESPONSE_POLICY):
+            from .solution_pdf_preparation import matching_solution_pdf
+            try:
+                matched = matching_solution_pdf(run, self.pdf_library, self.solution_filename_map)
+            except HarnessError:
+                # Manual pages and text references are available without a matching file.
+                pass
+            else:
+                selection["matching_official_pdf"] = matched["filename"]
+        return selection
 
     def save_run_solution_pages(self, payload):
         if self.demo_only:
@@ -465,8 +491,13 @@ class UIApp:
                     "warnings": result.get("warnings", [])}
 
     def exam_assessments(self, identifier):
+        from .exam_scoring import unanswered_report_score
         run = self.exam_store.run(identifier)
         history = self.assessment_store.for_run(run)
+        for assessment in history["assessments"]:
+            report = unanswered_report_score(assessment)
+            if report is not None:
+                assessment["report_score"] = report
         try:
             bundle = self.exam_store.structured_bundle_for_run(run)
             plan = prepare_grading(run, bundle) if bundle is not None else None
@@ -488,6 +519,26 @@ class UIApp:
                                      "missing_count": sum(item["answer_id"] is None for item in plan["inventory"]),
                                      "warnings": plan["warnings"]}
         return history
+
+    def _finish_official_assessment(self, job_id, run, assessment, pipeline):
+        """Use the same job and grader for a scoring-only child of the saved grade."""
+        if not can_auto_group(assessment):
+            return assessment
+        if run.get("execution_mode") == "markdown_subquestions":
+            from .solver_retry_policy import continuous_retry_candidates
+            if any(item["eligible"] for item in continuous_retry_candidates(run)):
+                return assessment
+        self._stage(job_id, "Estimating missing subquestion weights within printed totals")
+        try:
+            return self.assessment_store.resolve_points(
+                assessment["id"], run, pipeline, known_totals_only=True,
+                progress=lambda stage: self._stage(job_id, stage))
+        except (HarnessError, ClientError):
+            # Keep the original grade visible and a manual retry available.
+            with self._lock:
+                self._jobs[job_id]["error"] = (
+                    "Automatic point estimation could not finish. The original assessment is saved.")
+            return assessment
 
     def start_exam_assessment(self, payload):
         if self.demo_only:
@@ -518,6 +569,9 @@ class UIApp:
         cases = (build_structured_cases(run, materials, bundle["questions"]) if plan else build_cases(run, materials))
         cases = self.run_solution_store.apply(run, cases)
         is_test = "test_answers" in payload
+        # Capture ownership before starting the worker. Batches queue their own
+        # durable scoring phase after any outstanding grade and solver retries.
+        estimate = not is_test and not BATCH_ASSESSMENT.get()
         if is_test:
             cases = apply_test_answers(cases, payload["test_answers"])
         if plan is not None:
@@ -542,6 +596,7 @@ class UIApp:
                     self.root, run, self.pdf_library,
                     lambda: self._limited_client(make_client(self.root, "structuring"), job_id),
                     progress=lambda stage: self._stage(job_id, stage),
+                    **({"shared_cache": self.shared_solution_cache} if self.shared_solution_cache is not None else {}),
                     **({"combined": True} if combined else {}),
                     **({"filename_map": self.solution_filename_map} if self.solution_filename_map else {}))
                 if combined:
@@ -561,6 +616,7 @@ class UIApp:
                 # Question-only materials and frozen crop-only maps retain their original reader.
                 prepared = prepare_marking(run, grading_materials, grading_cases, inventory, client,
                                            questions=bundle["questions"] if bundle else None,
+                                           **({"shared_cache": self.shared_solution_cache} if self.shared_solution_cache is not None else {}),
                                            progress=lambda stage: self._stage(job_id, stage))
             grading_materials, grading_cases = prepared["materials"], prepared["cases"]
             inventory = prepared["inventory"]
@@ -571,6 +627,8 @@ class UIApp:
                                         progress=lambda stage: self._stage(job_id, stage),
                                         cases=grading_cases, inventory=inventory,
                                         kind="test" if is_test else "grading", **metadata)
+            if estimate:
+                assessment = self._finish_official_assessment(job_id, run, assessment, pipeline)
             return {"run_id": run["id"], "assessment_id": assessment["id"]}
 
         return self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"], model=model.strip() or None)
@@ -584,10 +642,16 @@ class UIApp:
         """Explicit estimated allocations and whole-parent scoring from saved inputs."""
         if self.demo_only:
             raise HarnessError("Live assessment is disabled in the synthetic demo.")
-        if not isinstance(payload, dict) or set(payload) != {"assessment_id"}:
+        if (not isinstance(payload, dict) or "assessment_id" not in payload
+                or set(payload) - {"assessment_id", "known_totals_only"}
+                or ("known_totals_only" in payload and
+                    (not BATCH_ASSESSMENT.get() or payload["known_totals_only"] is not True))):
             raise HarnessError("Select one saved assessment with unresolved point allocations.")
         parent = self.assessment_store.get(payload["assessment_id"])
         run = self.exam_store.run(parent["run_id"])
+        known_totals_only = payload.get("known_totals_only", False)
+        if known_totals_only and not can_auto_group(parent):
+            raise HarnessError("No eligible printed parent total is available for automatic point estimation.")
         self.assessment_store.point_resolution_source(parent["id"], run)
 
         def worker(job_id):
@@ -597,13 +661,14 @@ class UIApp:
             pipeline_class = MajorityGradingPipeline if parent["prompt_version"] == MAJORITY_PROMPT_VERSION else GradingPipeline
             pipeline = pipeline_class(client, budget=parent["budget"])
             assessment = self.assessment_store.resolve_points(parent["id"], run, pipeline,
+                                        known_totals_only=known_totals_only,
                                         progress=lambda stage: self._stage(job_id, stage))
             return {"run_id": run["id"], "assessment_id": assessment["id"]}
 
         phase_started_at = datetime.now(timezone.utc).isoformat()
         result = self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"],
                              model=parent["model"], assessment_id=parent["id"])
-        if self._batch_manager is not None:
+        if self._batch_manager is not None and not BATCH_ASSESSMENT.get():
             self._batch_manager.bind_point_resolution(parent["id"], result["job_id"], phase_started_at)
         return result
 
@@ -618,7 +683,9 @@ class UIApp:
             raise HarnessError("Select one answer to grade again.")
         parent = self.assessment_store.retryable(payload["assessment_id"], **options)
         # Confirm its solver snapshot remains available for the results screen.
-        self.exam_store.run(parent["run_id"])
+        run = self.exam_store.run(parent["run_id"])
+        # can_auto_group checks the frozen official materials and all substantive grades.
+        estimate = not BATCH_ASSESSMENT.get() and parent.get("kind", "grading") == "grading"
 
         def worker(job_id):
             from .__main__ import make_client
@@ -629,6 +696,8 @@ class UIApp:
             pipeline = pipeline_class(client)
             assessment = self.assessment_store.retry(parent["id"], pipeline,
                                        progress=lambda stage: self._stage(job_id, stage), **options)
+            if estimate:
+                assessment = self._finish_official_assessment(job_id, run, assessment, pipeline)
             return {"run_id": parent["run_id"], "assessment_id": assessment["id"]}
 
         return self._start(worker, kind="assessment", exam_id=parent["exam_id"], run_id=parent["run_id"],
@@ -657,7 +726,7 @@ class UIApp:
         frozen = ("exam_id", "exam_sha256", "exam_filename", "exam_markdown", "model", "reasoning_effort",
                   "source_mode", "execution_mode", "markdown_split", "subquestion_plan", "markdown_question_images",
                   "solver_questions", "question_images", "answer_formatting_policy", "formatter_model", "requested_subquestion_policy",
-                  "solver_pipeline", "python_settings", "python_policy", "answer_selection", "solver_input_policy",
+                  "solver_pipeline", "python_settings", "python_policy", "answer_selection", "plan_verify", "solver_input_policy",
                   "course_retrieval", "course_passages")
         current, seen = run, set()
         while current["id"] != source["id"]:
@@ -710,6 +779,7 @@ class UIApp:
                 material["rubric"] = [_criterion(*printed)]
             materials.append(material)
         cases = build_structured_cases(run, materials, run["solver_questions"])
+        estimate = not BATCH_ASSESSMENT.get()
 
         def worker(job_id):
             from .__main__ import make_client
@@ -724,6 +794,8 @@ class UIApp:
             assessment = self.assessment_store.continue_run(
                 parent["id"], run, materials, continued_cases, inventory, pipeline,
                 progress=lambda stage: self._stage(job_id, stage))
+            if estimate:
+                assessment = self._finish_official_assessment(job_id, run, assessment, pipeline)
             return {"run_id": run["id"], "assessment_id": assessment["id"]}
 
         return self._start(worker, kind="assessment", exam_id=run["exam_id"], run_id=run["id"],
@@ -757,7 +829,7 @@ class UIApp:
                              if item["question_id"] == payload[field]), {})
             frozen = selected.get("solver_request") or {}
             if (parent.get("answer_formatting_policy") == ANSWER_FORMATTING_POLICY
-                    and frozen.get("status") == "ok" and frozen.get("finish_reason") == "stop"
+                    and frozen.get("status") == "ok" and usable_solver_finish(frozen)
                     and frozen.get("raw_response", "").strip()):
                 from .markdown_subquestion_runs import retry_affected_ids
                 # Descendant work may need Python even if this answer is saved.
@@ -844,7 +916,7 @@ class UIApp:
         validate_solver_input_policy(solver_input_policy)
         required = {"exam_id", "model"}
         if (not isinstance(payload, dict) or not required <= set(payload)
-                or set(payload) - required - {"reasoning_effort", "budget", "solver_pipeline", "python_settings", "answer_selection", "course_chunks"}):
+                or set(payload) - required - {"reasoning_effort", "budget", "solver_pipeline", "python_settings", "answer_selection", "plan_verify", "course_chunks"}):
             raise HarnessError("An exam run accepts an exam, model, output budget, reasoning effort and optional Python settings.")
         if not valid_id(payload["exam_id"]):
             raise HarnessError("Select an available extracted exam.")
@@ -882,6 +954,7 @@ class UIApp:
         elif "python_settings" in payload or python_policy is not None:
             raise HarnessError("Python call limits require a Python solver pipeline.")
         exam = self.exam_store.exam(payload["exam_id"])
+        plan_verify = validate_plan_verify({**payload, **python_options}, exam)
         course_options = {}
         if "course_chunks" in payload:
             from .course_retrieval import valid_course_filename
@@ -913,7 +986,7 @@ class UIApp:
             # Construct a structuring client only when split or dependency planning is needed.
             def preparation_factory():
                 return self._limited_client(make_client(self.root, "structuring"), job_id)
-            selection_options = {}
+            selection_options = {"plan_verify": plan_verify} if plan_verify is not None else {}
             if selection is not None:
                 def judge_factory():
                     return self._limited_client(make_client(self.root, "judge", model=client.model), job_id)
@@ -1209,10 +1282,13 @@ class LocalServer(ThreadingHTTPServer):
         super().server_close()
 
 
+DEFAULT_SHARED_SOLUTION_CACHE = Path(__file__).resolve().parents[1] / "private" / "solution_preparations"
+
+
 def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_folder=None,
-                solution_map=None) -> LocalServer:
+                solution_map=None, shared_solution_cache=DEFAULT_SHARED_SOLUTION_CACHE) -> LocalServer:
     app = UIApp(root, demo_only, exam_output=exam_output, pdf_folder=pdf_folder,
-                solution_map=solution_map)
+                solution_map=solution_map, shared_solution_cache=shared_solution_cache)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "LocalHarness"
@@ -1337,6 +1413,8 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                             or payload["solver_retry_policy"] != "until_solved_except_504"):
                         raise HarnessError("Select a saved batch and the retry-until-solved-except-504 policy.")
                     result = app.batch_manager.enable_continuous_solving(payload)
+                elif self.path == "/api/exam-batches-solver-retry-limit":
+                    result = app.batch_manager.set_solver_retry_limit(payload)
                 elif self.path == "/api/exam-batches-solutions":
                     if not isinstance(payload, dict) or set(payload) != {"batch_id"}:
                         raise HarnessError("Select a saved batch to grade with its official solution PDFs.")

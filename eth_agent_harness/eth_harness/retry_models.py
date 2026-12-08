@@ -21,7 +21,7 @@ def override_models(record, model):
 def _supported_source(record):
     from .markdown_subquestions import NUMBERED_POLICIES
     plan = record.get("subquestion_plan")
-    return (record.get("model") == BASE_QWEN_MODEL
+    return (record.get("model") == BASE_QWEN_MODEL and record.get("plan_verify") is None
             and (record.get("answer_formatting_policy"), record.get("formatter_model")) in
                 ((FULL_RESPONSE_POLICY, None), (FORMAT_POLICY, BASE_QWEN_MODEL))
             and record.get("solver_pipeline") == "qwen_python"
@@ -62,6 +62,8 @@ def effective_question_model(record, question_id, role="solver"):
 
 def validate_retry_model_override(record, question_id, model_override):
     """Allow an FP8 failed-leaf retry, or its explicit return to original Qwen."""
+    if record.get("plan_verify") is not None:
+        raise HarnessError("A plan-and-verify retry must use the original solver endpoint.")
     validate_question_model_overrides(record)
     if model_override not in (QWEN_FP8_MODEL, BASE_QWEN_MODEL) or not _supported_source(record):
         raise HarnessError("This endpoint override is only supported for a saved Qwen Python v3 retry.")

@@ -14,6 +14,7 @@ import json
 import re
 
 from .question_solver import REQUEST_FIELDS, _request, validate_request_record
+from .python_solver import usable_solver_finish
 from .question_controls import RequestGroupRestarted, request_group_scope
 from .storage import HarnessError, digest, finite_number, strict_json
 
@@ -102,7 +103,7 @@ def _validate_request(request, *, candidate):
 
 
 def _successful(request):
-    return request["status"] == "ok" and request["finish_reason"] == "stop" and bool(request["raw_response"].strip())
+    return request["status"] == "ok" and usable_solver_finish(request) and bool(request["raw_response"].strip())
 
 
 def _decision(raw, candidate_ids=(1, 2, 3)):

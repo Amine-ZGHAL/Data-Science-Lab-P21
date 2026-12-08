@@ -38,7 +38,8 @@ function browser() {
     fetch() { return new Promise(() => {}); },
     setTimeout() {}, clearTimeout() {}, URLSearchParams,
   });
-  const exports = "globalThis.testApp = {state, examRunPayload, syncControls, syncAssessmentControls, syncGraderChoice, renderJobs, renderPythonSummary, pythonCountsLabel};";
+  vm.runInContext(fs.readFileSync(path.join(web, "question-controls.js"), "utf8"), context);
+  const exports = "globalThis.testApp = {state, examRunPayload, syncControls, syncAssessmentControls, syncGraderChoice, renderJobs, renderPythonSummary, renderPlanVerifySummary, pythonCountsLabel};";
   assert.ok(source.endsWith("})();\n"));
   vm.runInContext(source.slice(0, -6) + exports + "\n})();\n", context);
   const app = context.testApp;
@@ -77,6 +78,65 @@ test("three-solver selection cannot silently fall back for unsupported inputs or
     assert.throws(() => b.examRunPayload(), /Markdown exam/);
     b.syncControls();
     assert.equal(b.nodes.get("three-solver-option").disabled, true);
+  }
+});
+
+test("Plan + verify is opt-in, keeps the chosen model and reports verifier passes separately", () => {
+  const b = browser(), policy = "ple-plan-verify-v1";
+  b.state.canPlanVerify = true;
+  b.nodes.get("solver-model").value = "Invented/Solver";
+  b.nodes.get("answer-strategy").value = policy;
+  b.syncControls();
+  assert.equal(b.nodes.get("plan-verify-option").disabled, false);
+  assert.match(b.nodes.get("answer-strategy-note").textContent, /fresh conversation.*unverified.*no overall time limit/);
+  assert.deepEqual(plain(b.examRunPayload()), {exam_id: "invented-exam", model: "Invented/Solver", reasoning_effort: null, plan_verify: policy});
+  b.renderPlanVerifySummary({plan_verify: policy, plan_verify_counts: {groups: 3, passed: 1, unverified: 1, planner_calls: 3, worker_calls: 2, verifier_calls: 3, fix_calls: 2}});
+  const summary = b.nodes.get("run-plan-verify-summary");
+  assert.match(content(summary), /1 \/ 3 subquestions passed.*1 unverified.*3 planner.*2 worker.*3 verifier.*2 fix/);
+  assert.doesNotMatch(content(summary), /Python/);
+  b.renderPlanVerifySummary({});
+  assert.equal(summary.hidden, true);
+});
+
+test("Plan + verify works with either Python model and applies the limits to each stage", () => {
+  for (const [pipeline, model] of [["qwen_python", "SwissAI-Research/Qwen/Qwen3.8-27B"],
+    ["deepseek_python", "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"]]) {
+    const b = browser();
+    Object.assign(b.state, {canPlanVerify: true, canPlanVerifyPython: true, canPythonSolver: true, canDeepSeekPython: true});
+    b.nodes.get("solver-pipeline").value = pipeline;
+    b.nodes.get("answer-strategy").value = "ple-plan-verify-v1";
+    b.nodes.get("python-call-limit").value = "2";
+    b.syncControls();
+    assert.equal(b.nodes.get("plan-verify-option").disabled, false);
+    assert.equal(b.nodes.get("run-button").disabled, false);
+    assert.match(b.nodes.get("answer-strategy-note").textContent, /planner, worker and verifier.*each worker fix.*fresh Python session.*variables reset/);
+    for (const id of ["python-model-limit-label", "python-call-limit-label"]) assert.match(b.nodes.get(id).textContent, /per stage/);
+    const payload = plain(b.examRunPayload());
+    assert.deepEqual(payload, {exam_id: "invented-exam", model, reasoning_effort: null, solver_pipeline: pipeline,
+      plan_verify: "ple-plan-verify-v1", python_settings: {max_model_calls: 8, max_python_calls: 2}});
+    b.renderPythonSummary(payload);
+    assert.match(content(b.nodes.get("run-python-summary")), /8 model calls and 2 Python runs per stage/);
+    b.nodes.get("answer-strategy").value = "";
+    b.syncControls();
+    assert.equal(Object.hasOwn(b.examRunPayload(), "plan_verify"), false);
+    assert.match(b.nodes.get("python-call-limit-label").textContent, /per subquestion/);
+  }
+});
+
+test("Plan + verify blocks unsupported servers, inputs and Python modes without falling back", () => {
+  for (const [available, exam, pipeline] of [[false, {}, ""], [true, {structured_questions: {}}, ""],
+    [true, {source_mode: "pdf_pages"}, ""], [true, {}, "qwen_python"], [true, {}, "deepseek_python"]]) {
+    const b = browser();
+    b.state.canPlanVerify = available;
+    b.state.canPythonSolver = true;
+    b.state.canDeepSeekPython = true;
+    Object.assign(b.state.exam, exam);
+    b.nodes.get("solver-pipeline").value = pipeline;
+    b.nodes.get("answer-strategy").value = "ple-plan-verify-v1";
+    b.syncControls();
+    assert.equal(b.nodes.get("plan-verify-option").disabled, true);
+    assert.equal(b.nodes.get("run-button").disabled, true);
+    assert.throws(() => b.examRunPayload(), /Markdown exam and local server support/);
   }
 });
 

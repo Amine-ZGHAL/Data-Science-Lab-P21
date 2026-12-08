@@ -86,7 +86,9 @@ def parser():
     exam_run.add_argument("--model", default="", help="Standard solver model ID")
     exam_run.add_argument("--course-chunks", help="Course JSONL filename from results/course_chunks")
     exam_run.add_argument("--solver", choices=("baseline", "qwen_python", "deepseek_python"), default="baseline")
-    exam_run.add_argument("--three-solvers", action="store_true", help="Use the three-candidate answer strategy")
+    strategy = exam_run.add_mutually_exclusive_group()
+    strategy.add_argument("--plan-verify", action="store_true", help="Plan, solve and review each numbered group with the selected solver")
+    strategy.add_argument("--three-solvers", action="store_true", help="Use the three-candidate answer strategy")
     demo = sub.add_parser("demo", help="Offline synthetic fixture; no key, network or real model")
     demo.add_argument("--name", default="offline-demo")
     check = sub.add_parser("validate", help="Validate private inputs locally without showing content")
@@ -174,6 +176,9 @@ def dispatch(args, root=ROOT):
         payload = {"exam_id": _exam_id(args.exam), "model": args.model, "solver_pipeline": args.solver}
         if args.course_chunks is not None:
             payload["course_chunks"] = args.course_chunks
+        if getattr(args, "plan_verify", False):
+            from .plan_verify import POLICY
+            payload["plan_verify"] = POLICY
         if args.three_solvers:
             from .answer_selection import CANDIDATE_COUNT, POLICY
             payload["answer_selection"] = {"policy": POLICY, "candidate_count": CANDIDATE_COUNT}

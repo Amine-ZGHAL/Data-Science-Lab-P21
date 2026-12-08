@@ -10,6 +10,38 @@ from .storage import HarnessError, finite_number
 INVENTORY_FIELDS = {"question_id", "answer_id", "problem", "subproblem", "max_points", "rubric_max_points"}
 POINT_GROUP_FIELDS = {"id", "max_points", "supported"}
 VERDICT_FRACTIONS = {"correct": 1.0, "partially_correct": 0.5, "incorrect": 0.0}
+_SUBTOTAL_WARNING = "Some answers remain unscored. Any points shown are a subtotal; the exam percentage is unavailable."
+
+
+def unanswered_report_score(assessment):
+    """Calculate a display-only percentage from a validated, finished assessment."""
+    score = assessment.get("exam_score") or {}
+    if (assessment.get("kind", "grading") != "grading" or assessment.get("status") not in {"complete", "partial"}
+            or score.get("status") != "incomplete" or score.get("policy") != "provided_points"
+            or score.get("scoring_basis") or not score.get("failed_count")
+            or any(score.get(k) != 0 for k in ("pending_count", "missing_count", "conflict_count", "unassessable_count"))):
+        return None
+    rows = score.get("items") or []
+    graded = [row for row in rows if row["status"] == "graded"]
+    unanswered = [row for row in rows if row["status"] == "solver_failed"
+                  and row["answer_id"] is None and row["points"] is None]
+    if (len(rows) != score["total"] or not graded or len(graded) != score["graded_count"]
+            or len(unanswered) != score["failed_count"] or len(graded) + len(unanswered) != len(rows)
+            or any(not finite_number(row["max_points"]) or row["max_points"] <= 0 for row in rows)):
+        return None
+    maximum, points = score["max_points"], score["points"]
+    inventory = assessment.get("grading_context", {}).get("inventory", [])
+    if [item["question_id"] for item in inventory] != [row["question_id"] for row in rows]:
+        return None
+    _, _, _, incomplete, conflicts, _ = _weights(inventory, [row["max_points"] for row in rows])
+    if (not finite_number(maximum) or maximum <= 0 or not finite_number(points) or not 0 <= points <= maximum
+            or incomplete or conflicts):
+        return None
+    warnings = [w for w in score["warnings"] if w != _SUBTOTAL_WARNING]
+    warnings.append(f"{len(graded)} of {len(rows)} parts graded. Each unanswered part counts as zero in the provisional exam score.")
+    return {**{key: value for key, value in score.items() if key != "items"}, "status": "complete",
+            "percent": points / maximum * 100, "scoring_basis": "missing_answers_zero",
+            "points_are_subtotal": False, "warnings": warnings}
 
 
 def validate_inventory(inventory: object) -> list[dict]:
@@ -204,7 +236,7 @@ def build_exam_score(inventory: list, results: list, *, grouped_scoring=None) ->
     if status == "unavailable":
         warnings.append("Printed points and rubric totals conflict; an exam score cannot be calculated.")
     elif status == "incomplete":
-        warnings.append("Some answers remain unscored. Any points shown are a subtotal; the exam percentage is unavailable.")
+        warnings.append(_SUBTOTAL_WARNING)
     score = {"status": status, "label": "Provisional exam score", "policy": policy,
             "points": points, "max_points": maximum,
             "percent": (points / maximum) * 100 if status == "complete" else None,

@@ -362,20 +362,66 @@ class PythonSolverTests(unittest.TestCase):
         self.assertEqual(tool.calls, [])
 
     def test_malformed_or_mixed_requests_never_execute_or_become_final_answers(self):
-        invalid = ("<python></python>", "<python>print(5)", "</python>",
-                   "<python>print(5)</python> extra", "Before <python>print(5)</python>",
-                   "<python>print(5)</python><python>print(6)</python>",
-                   "<Python>print(5)</Python>", "<python a='b'>print(5)</python>",
-                   "```python\n<python>print(5)</python>\n```")
-        for response in invalid:
+        invalid = {"<python></python>": "empty_block", "<python>print(5)": "missing_close_tag",
+                   "</python>": "missing_open_tag", "<python>print(5)</python> extra": "surrounding_text",
+                   "Before <python>print(5)</python>": "surrounding_text",
+                   "<python>print(5)</python><python>print(6)</python>": "repeated_marker",
+                   "<Python>print(5)</Python>": "invalid_tags", "<python a='b'>print(5)</python>": "invalid_tags",
+                   "```python\n<python>print(5)</python>\n```": "surrounding_text"}
+        for response, expected_issue in invalid.items():
             with self.subTest(response=response):
                 tool = Tool()
-                record = solve_python(Client(response), QUESTION, python_tool=tool)
+                record = solve_python(Client(response), QUESTION, python_tool=tool, max_model_calls=1)
                 self.assertEqual(record["status"], "failed")
                 self.assertEqual(record["error_code"], "invalid_tool_request")
+                self.assertEqual(record["tool_format_issue"], expected_issue)
                 self.assertEqual(record["python_calls"], 0)
                 self.assertEqual(tool.calls, [])
                 self.assertIsNone(record["prediction"])
+
+    def test_malformed_turn_can_be_corrected_without_executing_the_rejected_code(self):
+        rejected = "First I will calculate <python>print('REJECTED_CODE')</python>"
+        for repaired, expected_python in ((["The answer is five."], []),
+                                          (["<python>print(5)</python>", "The answer is five."], ["print(5)"])):
+            with self.subTest(repaired=repaired[0]):
+                client, tool = Client(rejected, *repaired), Tool()
+                record = solve_python(client, QUESTION, python_tool=tool, max_model_calls=len(repaired) + 1)
+                self.assertEqual(record["status"], "ok")
+                self.assertEqual(record["prediction"]["answer"], "The answer is five.")
+                self.assertEqual(tool.calls, expected_python)
+                self.assertEqual(record["model_calls"], client.stream_calls)
+                self.assertEqual(record["model_calls"], len(repaired) + 1)
+                self.assertEqual(record["python_calls"], len(expected_python))
+                self.assertEqual(record["tool_format_issue"], "surrounding_text")
+                self.assertNotIn("REJECTED_CODE", json.dumps(record))
+                retry_messages, _ = client.calls[1]
+                self.assertEqual(retry_messages[-2], {"role": "assistant", "content": rejected})
+                self.assertEqual(retry_messages[-1]["role"], "user")
+                self.assertIn("No code from that reply was executed", retry_messages[-1]["content"])
+                self.assertEqual("resend exactly one" in retry_messages[-1]["content"], bool(expected_python))
+
+    def test_a_second_malformed_tool_turn_stops_even_with_budget_remaining(self):
+        rejected = "First <python>print('REJECTED_CODE')</python>"
+        client, tool = Client(rejected, "<python>print('REJECTED_CODE')", "must never run"), Tool()
+        record = solve_python(client, QUESTION, python_tool=tool, max_model_calls=3)
+        self.assertEqual(record["error_code"], "invalid_tool_request")
+        self.assertEqual(record["tool_format_issue"], "missing_close_tag")
+        self.assertEqual(record["model_calls"], 2)
+        self.assertEqual(record["usage"], {"input_tokens": 20, "output_tokens": 10})
+        self.assertEqual(client.stream_calls, 2)
+        self.assertEqual(tool.calls, [])
+        self.assertIsNone(record["prediction"])
+        self.assertNotIn("REJECTED_CODE", json.dumps(record))
+
+    def test_older_policies_keep_their_single_malformed_turn(self):
+        for policy in (LEGACY_PYTHON_SOLVER_POLICY, PERSISTENT_PYTHON_SOLVER_POLICY):
+            with self.subTest(policy=policy):
+                tool = Tool()
+                client = Client("<python>print(5)", "must never run")
+                record = solve_python(client, QUESTION, python_tool=tool, python_policy=policy)
+                self.assertEqual(record["error_code"], "invalid_tool_request")
+                self.assertEqual(len(client.calls), 1)
+                self.assertEqual(tool.calls, [])
 
     def test_python_code_in_a_freeform_final_is_not_executed(self):
         response = "The implementation is:\n```python\nprint(2 + 3)\n```"
@@ -398,6 +444,28 @@ class PythonSolverTests(unittest.TestCase):
         self.assertEqual(record["error_code"], "incomplete_response")
         self.assertEqual(record["usage"], {"input_tokens": 12, "output_tokens": 8})
         self.assertEqual(tool.calls, [])
+
+    def test_interrupted_python_turns_require_a_complete_standalone_tool_request(self):
+        for response in ("<pyth", "<python>print(5)", "prefix <python>print(5)</python>"):
+            with self.subTest(response=response):
+                tool = Tool()
+                client = Client(Completion(response, 12, 8, "stream_interrupted"))
+                record = solve_python(client, QUESTION, python_tool=tool, max_model_calls=1)
+                self.assertEqual(record["status"], "failed")
+                self.assertIsNone(record["prediction"])
+                if response == "<pyth":
+                    self.assertEqual(record["tool_format_issue"], "incomplete_tag")
+                self.assertEqual(tool.calls, [])
+                self.assertEqual(client.stream_calls, 1)
+
+        tool = Tool()
+        client = Client(Completion("<python>print(5)</python>", 12, 8, "stream_interrupted"),
+                        Completion("5", 12, 1, "stream_interrupted"))
+        record = solve_python(client, QUESTION, python_tool=tool)
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["prediction"]["answer"], "5")
+        self.assertEqual(tool.calls, ["print(5)"])
+        self.assertEqual(client.stream_calls, 2)
 
     def test_api_error_counts_attempt_and_leaves_usage_unknown(self):
         client = Client("<python>print(5)</python>", RuntimeError("PROVIDER_SECRET"))
@@ -622,7 +690,7 @@ class PythonSolverTests(unittest.TestCase):
             with self.subTest(code=code):
                 tool = Tool()
                 record = solve_python(Client("<python>x = 1</python>", response), QUESTION,
-                                      python_tool=tool)
+                                      python_tool=tool, max_model_calls=2)
                 self.assertEqual(record["error_code"], code)
                 self.assertEqual(tool.sessions_opened, 1)
                 self.assertEqual(tool.sessions_closed, 1)

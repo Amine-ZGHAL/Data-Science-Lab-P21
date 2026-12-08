@@ -24,8 +24,9 @@ import time
 from typing import Callable
 from urllib.parse import urlsplit
 
-from .question_controls import (check_cancelled, network_request_scope,
+from .question_controls import (check_cancelled, network_request_scope, offer_received_solver_answer,
                                 record_network_activity, register_cancel)
+from .python_tool_syntax import contains_tool_marker
 
 
 BASE_URL = "https://api.swissai.svc.cscs.ch/v1"
@@ -354,7 +355,7 @@ class SwissClient:
         timeout_phase = "establishing HTTPS"
         transport_phase = "tls_setup"
         activity_registration = network_request_scope()
-        activity_registration.__enter__()
+        activity = activity_registration.__enter__()
         try:
             connection = http.client.HTTPSConnection(
                 API_HOST, port=443, timeout=self.connect_timeout, context=verified_ssl_context()
@@ -369,6 +370,8 @@ class SwissClient:
                     except (OSError, ValueError):
                         pass
 
+            if activity is not None:
+                activity.abort_read = abort_request
             cancel_registration = register_cancel(abort_request)
             cancel_registration.__enter__()
             check_cancelled()
@@ -588,27 +591,49 @@ class SwissClient:
             finish_reason=finish_reason,
         )
 
-    def complete_stream(self, messages: list[dict], max_tokens: int | None = None) -> Completion:
-        """Read a complete streamed answer before exposing any content to callers.
+    @contextmanager
+    def _solver_stream_response(self, payload, parts):
+        try:
+            with self._response("POST", "chat/completions", payload, accept="text/event-stream") as response:
+                yield response
+        except ClientError as exc:
+            # Keep validated content only when an established response was cut
+            # off while reading. Provider and protocol failures remain errors.
+            if (exc.transport_phase != "read_body" or exc.transport_error not in {
+                    "tls_eof", "socket_timeout", "remote_disconnected", "incomplete_response_body",
+                    "connection_reset", "connection_aborted", "broken_pipe", "network_unreachable", "socket_error",
+            } or not any(part.strip() for part in parts)):
+                raise
 
-        This differs from the grader's early JSON acceptance: a solver/tool
-        response needs both a normal terminal finish and the stream's [DONE].
-        Reasoning is discarded; only bounded metadata describes an empty answer.
-        No local timeout, output cap, alternate host or implicit retry is added.
-        """
+    def complete_stream(self, messages: list[dict], max_tokens: int | None = None) -> Completion:
+        """Return visible solver text and mark it when the stream closed before a normal stop."""
         payload = self._completion_payload(messages, max_tokens, stream=True)
         parts: list[str] = []
         input_tokens = output_tokens = reasoning_tokens = None
-        reasoning_present = finished = done = False
+        reasoning_present = finished = False
+        chosen = None
+
+        def offer(*, choose):
+            # Freeze the exact prefix at the user's click. The UI sees only
+            # whether a choice exists; model text stays in the solver worker.
+            nonlocal chosen
+            stopped = finished
+            text = "".join(parts)
+            if not text.strip() or contains_tool_marker(text, interrupted=True):
+                return False
+            if choose:
+                chosen = Completion(text, input_tokens, output_tokens, "stop" if stopped else "stream_interrupted")
+            return True
+
         try:
-            with self._response("POST", "chat/completions", payload, accept="text/event-stream") as response:
+            with self._solver_stream_response(payload, parts) as response:
                 content_type = response.getheader("Content-Type")
                 if (not isinstance(content_type, str)
                         or content_type.split(";", 1)[0].strip().lower() != "text/event-stream"):
                     raise ClientError("API did not return an event stream.", code="unsupported_stream")
-                for event in self._stream_events(response):
-                    if event == "[DONE]":
-                        done = True
+                offer_received_solver_answer(offer)
+                for event in self._stream_events(response, solver_eof=True, accepted=lambda: chosen is not None):
+                    if chosen is not None or event == "[DONE]":
                         break
                     try:
                         chunk = json.loads(event, parse_constant=_reject_constant,
@@ -651,7 +676,7 @@ class SwissClient:
                     if finished:
                         # Some providers retain an empty choice in the final
                         # usage chunk. Its validated bookkeeping adds no answer
-                        # content; keep the terminal state and still require DONE.
+                        # content; keep the terminal state and record the usage.
                         if isinstance(usage, dict) and delta == {} and finish is None:
                             continue
                         raise ClientError("API returned an invalid streaming choice sequence.", code="invalid_fields")
@@ -678,14 +703,17 @@ class SwissClient:
                     if delta.get("content"):
                         parts.append(delta["content"])
                     finished = finish == "stop"
-            if not finished or not done:
-                raise ClientError("Stream ended without a complete terminal answer.", code="incomplete_stream")
+            check_cancelled()
+            if chosen is not None:
+                return chosen
             content = "".join(parts)
             if not content.strip():
+                if not finished:
+                    raise ClientError("Stream ended without a complete terminal answer.", code="incomplete_stream")
                 raise EmptyAnswerError(finish_reason="stop", input_tokens=input_tokens, output_tokens=output_tokens,
                                       reasoning_present=reasoning_present or bool(reasoning_tokens),
                                       reasoning_tokens=reasoning_tokens)
-            return Completion(content, input_tokens, output_tokens, "stop")
+            return Completion(content, input_tokens, output_tokens, "stop" if finished else "stream_interrupted")
         finally:
             parts.clear()
 
@@ -788,24 +816,45 @@ class SwissClient:
         raise ClientError("Stream ended without a complete valid grading answer. No retry was attempted.", code="incomplete_stream")
 
     @staticmethod
-    def _stream_events(response):
+    def _stream_events(response, *, solver_eof=False, accepted=None):
         """Read UTF-8 SSE events, including comments and multiline data."""
         data: list[str] = []
         event_type = ""
         while True:
             line = response.readline()
-            if not line:
+            # Socket shutdown can return a buffered fragment. Once the user
+            # accepted a prefix, no subsequent bytes belong to that result.
+            if accepted is not None and accepted():
                 return
-            record_network_activity("read_body", received_bytes=len(line))
+            if not line:
+                if not solver_eof or not (data or event_type):
+                    return
+                # A solver connection can end after the final data line but
+                # before its blank delimiter. Only a whole event can contribute.
+                if event_type in ("", "message") and data:
+                    pending = "\n".join(data)
+                    if pending != "[DONE]":
+                        try:
+                            json.loads(pending)
+                        except (ValueError, RecursionError):
+                            return
+            else:
+                record_network_activity("read_body", received_bytes=len(line))
             try:
                 text = line.decode("utf-8").removesuffix("\n").removesuffix("\r")
-            except UnicodeError:
+            except UnicodeDecodeError as exc:
+                if (solver_eof and event_type in ("", "message") and not line.endswith((b"\r", b"\n"))
+                        and exc.reason == "unexpected end of data" and exc.end == len(line)):
+                    # The final SSE line was cut off inside a code point.
+                    return
                 raise ClientError("API returned invalid streaming text. No retry was attempted.", code="invalid_json") from None
             if not text:
                 if event_type not in ("", "message"):
                     raise ClientError("API returned a streaming event error; details were suppressed. No retry was attempted.", code="provider_error")
                 if data:
                     yield "\n".join(data)
+                if not line:
+                    return
                 data = []
                 event_type = ""
                 continue

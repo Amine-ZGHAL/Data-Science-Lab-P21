@@ -107,6 +107,24 @@ class BatchHTTPTests(UIHTTPTests):
         self.assertEqual(status, 400)
         self.assertNotIn(b"SYNTHETIC-PRIVATE-ERROR", body)
 
+    def test_solver_retry_limit_requires_session_and_uses_selected_batch(self):
+        path = "/api/exam-batches-solver-retry-limit"
+        payload = {"batch_id": "batch_fixture", "solver_retry_limit": 4}
+        self.manager.set_solver_retry_limit.return_value = {"id": "batch_fixture", "solver_retry_limit": 4}
+        self.assertEqual(self.request(path, "POST", payload, authenticated=False)[0], 400)
+        self.manager.set_solver_retry_limit.assert_not_called()
+        status, _, body = self.request(path, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), self.manager.set_solver_retry_limit.return_value)
+        self.manager.set_solver_retry_limit.assert_called_once_with(payload)
+
+        self.manager.set_solver_retry_limit.reset_mock()
+        prospective = {"batch_id": "batch_fixture", "solver_retry_limit": 2, "from_now": True}
+        self.assertEqual(self.request(path, "POST", prospective, authenticated=False)[0], 400)
+        self.manager.set_solver_retry_limit.assert_not_called()
+        self.assertEqual(self.request(path, "POST", prospective)[0], 200)
+        self.manager.set_solver_retry_limit.assert_called_once_with(prospective)
+
     def test_diagnostic_solver_retry_requires_local_session_and_exact_selection(self):
         path = "/api/exam-batches-solver-diagnostics"
         payload = {"batch_id": "batch_fixture", "item_id": "selected_entry", "question_ids": ["A"],

@@ -215,15 +215,34 @@ def _eligible(descriptor, marking):
     return _marking_exclusion(descriptor, marking) is None
 
 
-def can_group(assessment):
+def can_group(assessment, *, known_totals_only=False):
     """Pure assessment preflight; false for grouped, incomplete, or unsafe inputs."""
     try:
         if not isinstance(assessment, dict) or assessment.get("grouped_scoring") is not None:
             return False
         _, _, inventory, marking = _originals(assessment["materials"], assessment["cases"],
             assessment["grading_context"]["inventory"], assessment.get("printed_marking"))
-        return any(_eligible(item, marking) for item in grouping_candidates(inventory))
+        return any((not known_totals_only or item["total"] is not None) and _eligible(item, marking)
+                   for item in grouping_candidates(inventory))
     except (HarnessError, KeyError, TypeError):
+        return False
+
+
+def can_auto_group(assessment):
+    """Split known totals only after every saved answer has an official grade."""
+    if (not isinstance(assessment, dict) or assessment.get("kind", "grading") != "grading"
+            or assessment.get("status") != "complete" or assessment.get("grouped_scoring") is not None):
+        return False
+    try:
+        cases, results = assessment["cases"], assessment["results"]
+        if (len(cases) != len(results)
+                or {case["question_id"] for case in cases} != {r["question_id"] for r in results}
+                or any(not (c.get("reference_images") or c.get("reference_solution")) for c in cases)
+                or any(r.get("status") not in ("graded", "needs_review")
+                       or r.get("verdict") not in ("correct", "partially_correct", "incorrect") for r in results)):
+            return False
+        return can_group(assessment, known_totals_only=True)
+    except (AttributeError, KeyError, TypeError):
         return False
 
 
@@ -528,7 +547,8 @@ def validate_grouped_inputs(metadata, materials, cases, inventory):
     return deepcopy(expected)
 
 
-def prepare_grouped_scoring(run, materials, cases, inventory, marking, client, progress=None):
+def prepare_grouped_scoring(run, materials, cases, inventory, marking, client, progress=None, *,
+                            known_totals_only=False):
     """Allocate absent weights blindly, then build detached whole-parent cases.
 
     No implicit retry, token limit, solver call, file read or credential access.
@@ -544,6 +564,9 @@ def prepare_grouped_scoring(run, materials, cases, inventory, marking, client, p
         candidates = grouping_candidates(inventory)
         sources = _source_groups(run, cases, inventory, None)
         for descriptor in candidates:
+            if known_totals_only and descriptor["total"] is None:
+                metadata["warnings"].append("A problem without a known total was left unchanged.")
+                continue
             if not _eligible(descriptor, marking):
                 metadata["warnings"].append("A parent with conflicting or unsupported printed marking was left unchanged.")
                 continue
