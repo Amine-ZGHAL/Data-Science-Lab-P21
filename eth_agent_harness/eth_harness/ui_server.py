@@ -315,7 +315,9 @@ class UIApp:
                 "warnings": list(self.exam_store.history_warnings)}
 
     def exam_detail(self, identifier):
-        exam = self.exam_store.exam(identifier)
+        # The exam page displays structured previews. Markdown diagrams are
+        # loaded when preparing a run and displayed with the saved results.
+        exam = self.exam_store.exam(identifier, include_markdown_images=False)
         if not self.demo_only and exam.get("available") and exam.get("structured_questions") is None and exam.get("source_mode") != "pdf_pages":
             from .course_retrieval import list_course_files
             exam["course_chunk_files"] = list_course_files(self.root)

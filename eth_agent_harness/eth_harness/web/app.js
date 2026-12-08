@@ -237,8 +237,14 @@
   }
   function renderJobs() {
     const jobs = [...state.jobs.values()]; state.busy = !!jobs.length;
-    $("job-status").hidden = !jobs.length;
-    $("job-stage").textContent = jobs.length === 1 ? jobs[0].stage || "Starting request…" : `${jobs.length} of ${state.maxActiveJobs} runs active`;
+    const panel = $("job-status");
+    panel.hidden = !jobs.length;
+    if (!jobs.length) panel.open = false;
+    const count = `${jobs.length} of ${state.maxActiveJobs} runs active`;
+    if ($("job-stage").textContent !== count) $("job-stage").textContent = count;
+    const preview = $("job-preview");
+    preview.hidden = jobs.length !== 1;
+    preview.textContent = jobs.length === 1 ? jobs[0].stage || "Starting request…" : "";
     $("job-limit").textContent = `Shared limit: ${state.rateLimit} API requests per minute. Waiting requests queue automatically.`;
     const list = $("job-list"); list.replaceChildren();
     jobs.forEach((job) => {
@@ -1992,15 +1998,18 @@
     if (state.exam?.id === id) { state.pdfMode = false; renderExam(); closeSidebar(); return; }
     if (!(await canLeave())) return;
     const version = ++state.viewVersion; errorAt("page-error");
+    const opening = $("exam-opening");
+    opening.dataset.version = String(version); opening.hidden = false;
+    closeSidebar(); $("main-scroll").scrollTop = 0;
     try {
       const exam = await api(`/api/exams/${encodeURIComponent(id)}`);
       if (version !== state.viewVersion) return;
       state.exam = exam; state.pdfMode = false; state.run = null; state.draft = []; state.dirty = false; state.selectedRuns.clear(); resetAssessments(); resetRunSolutionPages();
       $("run-delete-status").textContent = ""; errorAt("run-delete-error");
       $("run-detail").hidden = true; $("exam-preview").open = false;
-      renderExam(); closeSidebar(); $("main-scroll").scrollTop = 0;
-      if (exam.runs?.length) await selectRun(exam.runs[0].id, false);
+      renderExam();
     } catch (error) { if (version === state.viewVersion) errorAt("page-error", error.message); }
+    finally { if (opening.dataset.version === String(version)) opening.hidden = true; }
   }
   async function selectRun(id, protect = true) {
     if (protect && !(await canLeave())) return;

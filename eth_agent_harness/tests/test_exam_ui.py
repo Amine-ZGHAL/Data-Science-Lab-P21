@@ -223,6 +223,16 @@ class ExamUIWorkflowTests(fixtures.UITestCase):
         self.assertEqual([answer["id"] for answer in record["answers"]],
                          ["md_1_q_1_part_1", "md_1_q_1_part_2", "md_2_q_1_part_1"])
 
+    def test_markdown_exam_page_skips_solver_image_inventory(self):
+        with patch("eth_harness.exams.load_markdown_images", return_value=[]) as load_images:
+            detail = self.app.exam_detail(self.exam_id)
+            self.assertTrue(detail["available"])
+            self.assertEqual(detail["image_inventory"], [])
+            load_images.assert_not_called()
+
+            self.app.exam_store.exam(self.exam_id)
+            load_images.assert_called_once()
+
     def test_missing_source_keeps_history_but_cannot_start_new_run(self):
         identifier = self.run_exam()
         (self.output / "invented.paddle.md").unlink()
