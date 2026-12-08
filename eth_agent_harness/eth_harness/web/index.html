@@ -23,11 +23,18 @@
   </aside>
   <main class="workspace">
     <header class="topbar"><div class="topbar-left"><button id="menu-button" class="icon-button mobile-only" aria-label="Open navigation" aria-expanded="false">☰</button><span class="workspace-title">Experiments</span><span class="topbar-divider">/</span><span id="topbar-label">Exam library</span></div><span class="connection-badge"><span class="status-dot"></span><span id="connection-label">Connecting locally…</span></span></header>
+    <details id="job-status" class="job-status" hidden>
+      <summary class="job-summary"><span class="spinner" aria-hidden="true"></span><strong id="job-stage" role="status">Active runs</strong><span id="job-preview" class="job-preview" hidden></span></summary>
+      <div class="job-status-content" role="region" aria-label="Run progress" tabindex="0">
+        <div id="job-list" class="job-list"></div>
+        <p id="job-limit" class="field-hint"></p>
+      </div>
+    </details>
     <div id="main-scroll" class="main-scroll">
       <div id="page-error" class="inline-error" role="alert" hidden></div>
+      <div id="exam-opening" class="notice" role="status" hidden>Opening exam…</div>
       <div id="catalog-warning" class="notice warning" role="status" hidden></div>
       <div id="demo-notice" class="notice" hidden><span class="notice-symbol" aria-hidden="true">i</span><div><strong>Synthetic demo mode</strong><span>Explore the workflow without an API key or real exam data.</span></div><button id="demo-button" class="secondary-button" type="button">Open demo ↗</button></div>
-      <div id="job-status" class="job-status" role="status" aria-live="polite" hidden><span class="spinner" aria-hidden="true"></span><div class="job-status-content"><strong id="job-stage">Starting baseline…</strong><div id="job-list" class="job-list"></div><p id="job-limit" class="field-hint"></p></div></div>
       <div id="job-results" class="job-results" aria-label="Recently finished runs" hidden></div>
       <section id="welcome" class="welcome" aria-labelledby="welcome-title">
         <div class="eyebrow"><span class="spark" aria-hidden="true">✳</span> THE EXAM WORKSPACE</div>

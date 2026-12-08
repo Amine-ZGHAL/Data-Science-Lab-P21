@@ -671,7 +671,7 @@ class ExamStore:
             item["warnings"] = list(self.history_warnings)
         return sorted(catalog.values(), key=lambda item: (item["title"].casefold(), item["id"]))
 
-    def exam(self, exam_id: str) -> dict:
+    def exam(self, exam_id: str, *, include_markdown_images: bool = True) -> dict:
         if not isinstance(exam_id, str) or EXAM_ID.fullmatch(exam_id) is None:
             raise HarnessError("Invalid exam identifier.")
         sources = self._sources()
@@ -700,10 +700,11 @@ class ExamStore:
                     image_error = str(exc)
             else:
                 markdown = _read_text(path, MAX_EXAM_BYTES)
-                try:
-                    image_inventory = load_markdown_images(path, markdown)
-                except HarnessError as exc:
-                    image_error = str(exc)
+                if include_markdown_images:
+                    try:
+                        image_inventory = load_markdown_images(path, markdown)
+                    except HarnessError as exc:
+                        image_error = str(exc)
             if not markdown.strip():
                 raise HarnessError("The extracted exam is empty.")
             if MAX_EXAM_BYTES is not None and len(markdown.encode("utf-8")) > MAX_EXAM_BYTES:
