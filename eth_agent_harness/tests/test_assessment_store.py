@@ -265,6 +265,27 @@ class AssessmentStoreTests(unittest.TestCase):
             self.assertFalse(pipeline.calls)
         self.assertFalse(self.store.area.exists())
 
+    def test_latest_history_validates_only_the_latest_needed_records(self):
+        older = self.store.assess(self.run, materials(), FakePipeline())
+        latest = self.store.assess(self.run, materials(), FakePipeline())
+        unrelated = {**self.run, "id": "run_" + "d" * 32, "exam_id": "exam_" + "e" * 32}
+        self.store.assess(unrelated, materials(), FakePipeline())
+        with patch.object(self.store, "get", wraps=self.store.get) as load:
+            detail = self.store.for_run(self.run, latest_only=True)
+            load.assert_called_once_with(latest["id"])
+        self.assertEqual(detail, {"assessments": [latest], "materials": materials(), "warnings": []})
+        self.assertEqual(self.store.for_run(self.run)["assessments"], [latest, older])
+
+    def test_latest_history_reuses_missing_materials_and_skips_custom_tests(self):
+        self.store.assess(self.run, materials(), FakePipeline())
+        latest = self.store.assess(self.run, materials()[:1], FakePipeline())
+        self.store.assess(self.run, materials(), FakePipeline(), kind="test")
+        # A valid legacy export may have the metadata fields in another order.
+        path = self.store._path(latest["id"])
+        path.write_text(json.dumps(latest, sort_keys=True))
+        detail = self.store.for_run(self.run, latest_only=True)
+        self.assertEqual(detail, {"assessments": [latest], "materials": materials(), "warnings": []})
+
     def test_corrupt_record_preserved_but_never_retried(self):
         record = self.store.assess(self.run, materials(), FakePipeline())
         corrupt = copy.deepcopy(record)

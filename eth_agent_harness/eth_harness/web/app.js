@@ -11,7 +11,7 @@
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
     busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false, fullResponse: false,
     jobs: new Map(), jobTimers: new Map(), finishedJobs: [], submitting: false, maxActiveJobs: 4, rateLimit: 10, partSequence: 0, loadingModels: false, leaveResolve: null,
-    assessments: [], materials: [], materialsDirty: false, assessmentLoading: false,
+    assessments: [], materials: [], materialsDirty: false, assessmentLoading: false, fullAssessmentHistory: false,
     assessmentVersion: 0, pendingMaterials: null, structured: null,
     customAnswers: [], customDirty: false, pendingTest: null,
     pdfMode: false, canAttachSolutionPages: false, solutionPages: emptyRunSolutionPages(),
@@ -1079,6 +1079,7 @@
   }
   function resetAssessments() {
     state.assessmentVersion++; state.assessments = []; state.materials = []; state.materialsDirty = false; state.assessmentLoading = false; state.pendingMaterials = null; state.structured = null;
+    state.fullAssessmentHistory = false;
     state.customAnswers = []; state.customDirty = false; state.pendingTest = null;
     errorAt("custom-test-error"); $("custom-test-panel").open = false;
     assessmentError(); $("assessment-panel").open = false; $("human-review-panel").open = false;
@@ -1322,9 +1323,12 @@
   function renderAssessmentHistory() {
     const container = $("assessment-history"); container.replaceChildren();
     const tests = $("custom-test-history"); tests.replaceChildren();
+    $("refresh-assessments").textContent = state.fullAssessmentHistory ? "Refresh history" : "Load full history";
+    $("refresh-tests").textContent = state.fullAssessmentHistory ? "Refresh test history" : "Load test history";
     const answers = new Map((state.run?.answers || []).map((answer) => [answer.id, answer]));
     if (!latestGrading()) container.append(element("p", "empty-history", "No model assessments for this run yet. Your manual grades remain independent."));
-    if (!state.assessments.some(isTestAssessment)) tests.append(element("p", "empty-history", "No custom-answer tests yet. Tests stay separate from the exam’s assessment history."));
+    if (!state.assessments.some(isTestAssessment)) tests.append(element("p", "empty-history", state.fullAssessmentHistory
+      ? "No custom-answer tests yet." : "Load test history to see saved custom-answer tests."));
     state.assessments.forEach((assessment) => {
       const isTest = isTestAssessment(assessment); const target = isTest ? tests : container;
       const entry = element("details", "assessment-record"); entry.open = target.children.length === 0;
@@ -1420,13 +1424,14 @@
     });
     syncAssessmentControls();
   }
-  async function loadAssessments(prefill = false) {
+  async function loadAssessments(prefill = false, fullHistory = state.fullAssessmentHistory) {
     if (!state.run) return;
     const runId = state.run.id; const version = ++state.assessmentVersion;
     state.assessmentLoading = true; syncAssessmentControls();
     try {
-      const data = await api(`/api/exam-assessments/${encodeURIComponent(runId)}`);
+      const data = await api(`/api/exam-assessments/${encodeURIComponent(runId)}${fullHistory ? "" : "/latest"}`);
       if (state.run?.id !== runId || version !== state.assessmentVersion) return;
+      state.fullAssessmentHistory = fullHistory;
       state.assessments = data.assessments || [];
       state.structured = data.structured || null;
       const pending = state.pendingMaterials;
@@ -2199,7 +2204,10 @@
       }
       trackJob({id: result.job_id, exam_id: examId, run_id: runId, kind: "assessment", title, model,
         stage: customTest ? "Testing custom answers · up to four at once, with concurrent votes…" : "Assessing answers · up to four at once, with concurrent votes…"});
-      if (state.run?.id === runId) await loadAssessments();
+      if (state.run?.id === runId) {
+        if (customTest) state.fullAssessmentHistory = true;
+        await loadAssessments();
+      }
     } catch (error) { showError(error.message); }
     finally { state.submitting = false; syncControls(); }
   }
@@ -2208,7 +2216,7 @@
   $("custom-select-all").addEventListener("click", () => {
     state.customAnswers.forEach((item) => { item.selected = true; }); renderCustomAnswers();
   });
-  $("refresh-tests").addEventListener("click", () => { errorAt("custom-test-error"); loadAssessments(); });
+  $("refresh-tests").addEventListener("click", () => { errorAt("custom-test-error"); loadAssessments(false, true); });
   $("grade-exam").addEventListener("click", () => startAssessment(true));
   $("human-review").addEventListener("click", () => openHumanReview());
   $("accept-grader-score").addEventListener("click", requestAcceptGraderScore);
@@ -2223,7 +2231,7 @@
   $("assessment-select-all").addEventListener("click", () => {
     state.materials.forEach((item) => { item.selected = true; }); renderMaterials();
   });
-  $("refresh-assessments").addEventListener("click", () => { assessmentError(); loadAssessments(); });
+  $("refresh-assessments").addEventListener("click", () => { assessmentError(); loadAssessments(false, true); });
   $("grade-form").addEventListener("submit", async (event) => {
     event.preventDefault(); if (!state.run || state.saving) return;
     errorAt("grade-error");

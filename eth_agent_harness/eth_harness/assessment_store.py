@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import uuid
 
 from .exams import EXAM_ID, RUN_ID, MAX_RUN_BYTES, _no_symlinks, _read_text
@@ -32,6 +33,15 @@ MAX_RECORD_BYTES = MAX_RUN_BYTES
 MAX_ANSWER_CONCURRENCY = 4
 IMAGE_FIELDS = ("images", "reference_images")
 IMAGE_DESCRIPTOR_FIELDS = {"path", "sha256", "mime_type"}
+HISTORY_WARNING = "Some saved assessments could not be loaded. Their files were preserved locally."
+# The writer puts these fields before the potentially large grading snapshots.
+HISTORY_HEADER = re.compile(
+    rb'\s*\{\s*"id"\s*:\s*"assessment_[0-9a-f]{32}"\s*,'
+    rb'\s*"run_id"\s*:\s*"run_[0-9a-f]{32}"\s*,'
+    rb'\s*"exam_id"\s*:\s*"exam_[0-9a-f]{32}"\s*,'
+    rb'\s*"exam_sha256"\s*:\s*"[0-9a-f]{64}"\s*,'
+    rb'\s*"created_at"\s*:\s*"[^"\\]{1,80}"\s*(?=,)'
+)
 
 
 def _pack_images(record):
@@ -285,12 +295,8 @@ class AssessmentStore:
             raise HarnessError("This saved assessment is missing, incomplete or damaged.") from None
         return record
 
-    def _history(self):
+    def _history_ids(self):
         _no_symlinks(self.area)
-        self.history_warnings = []
-        if not self.area.exists():
-            return []
-        records = []
         count = 0
         try:
             with os.scandir(self.area) as entries:
@@ -302,28 +308,94 @@ class AssessmentStore:
                     count += 1
                     if count > 10000:
                         raise HarnessError("Assessment history exceeds the 10000-file limit.")
-                    try:
-                        records.append(self.get(entry.name[:-5]))
-                    except HarnessError:
-                        self.history_warnings = ["Some saved assessments could not be loaded. Their files were preserved locally."]
+                    yield entry.name[:-5]
+        except FileNotFoundError:
+            return
         except OSError:
             raise HarnessError("Cannot list the local assessment history.") from None
+
+    def _history(self):
+        self.history_warnings = []
+        records = []
+        for identifier in self._history_ids():
+            try:
+                records.append(self.get(identifier))
+            except HarnessError:
+                self.history_warnings = [HISTORY_WARNING]
         return sorted(records, key=lambda record: record["created_at"], reverse=True)
 
-    def for_run(self, run):
-        history = self._history()
-        answer_labels = {answer["id"]: {key: answer[key] for key in ("problem", "subproblem")}
-                         for answer in run["answers"]}
+    def _history_header(self, identifier):
+        path = self._path(identifier)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise HarnessError(HISTORY_WARNING)
+                match = HISTORY_HEADER.match(stream.read(1024))
+            if match:
+                header = strict_json(match[0].decode("ascii") + "}")
+                if header["id"] == identifier:
+                    datetime.fromisoformat(header["created_at"])
+                    return header
+        except (OSError, ValueError):
+            raise HarnessError(HISTORY_WARNING) from None
+        return None
+
+    def _latest_history(self, run, answer_labels):
+        candidates, warnings = [], []
+        for identifier in self._history_ids():
+            try:
+                header = self._history_header(identifier)
+                # Older or reordered JSON can still be read by the normal loader.
+                record = self.get(identifier) if header is None else None
+                metadata = record if header is None else header
+                if metadata["run_id"] == run["id"] or self._same_exam(metadata, run):
+                    candidates.append((metadata["created_at"], identifier, metadata["run_id"], record))
+            except HarnessError:
+                warnings = [HISTORY_WARNING]
+        latest = None
         materials = {}
-        for record in history:
+        for _, identifier, run_id, record in sorted(candidates, key=lambda item: item[0], reverse=True):
+            if run_id != run["id"] and len(materials) == len(answer_labels):
+                continue
+            try:
+                record = record if record is not None else self.get(identifier)
+            except HarnessError:
+                warnings = [HISTORY_WARNING]
+                continue
             if record.get("kind", "grading") == "test":
                 continue
-            grouped_ids = {group["representative_id"] for group in record.get("grouped_scoring", {}).get("groups", [])}
-            if record["exam_id"] == run["exam_id"] and record["exam_sha256"] == run["exam_sha256"]:
-                for item in record["materials"]:
-                    if (item["answer_id"] not in grouped_ids and item["answer_id"] in answer_labels and
-                            record["answer_labels"][item["answer_id"]] == answer_labels[item["answer_id"]]):
-                        materials.setdefault(item["answer_id"], item)
+            if latest is None and record["run_id"] == run["id"]:
+                latest = record
+            self._reuse_materials(record, run, answer_labels, materials)
+            if latest is not None and len(materials) == len(answer_labels):
+                break
+        return {"assessments": [latest] if latest is not None else [],
+                "materials": list(materials.values()), "warnings": warnings}
+
+    @staticmethod
+    def _same_exam(record, run):
+        return record["exam_id"] == run["exam_id"] and record["exam_sha256"] == run["exam_sha256"]
+
+    def _reuse_materials(self, record, run, answer_labels, materials):
+        if record.get("kind", "grading") == "test" or not self._same_exam(record, run):
+            return
+        grouped_ids = {group["representative_id"] for group in record.get("grouped_scoring", {}).get("groups", [])}
+        for item in record["materials"]:
+            identifier = item["answer_id"]
+            if (identifier not in grouped_ids and identifier in answer_labels
+                    and record["answer_labels"][identifier] == answer_labels[identifier]):
+                materials.setdefault(identifier, item)
+
+    def for_run(self, run, *, latest_only=False):
+        answer_labels = {answer["id"]: {key: answer[key] for key in ("problem", "subproblem")}
+                         for answer in run["answers"]}
+        if latest_only:
+            return self._latest_history(run, answer_labels)
+        history = self._history()
+        materials = {}
+        for record in history:
+            self._reuse_materials(record, run, answer_labels, materials)
         return {"assessments": [record for record in history if record["run_id"] == run["id"]],
                 "materials": list(materials.values()), "warnings": list(self.history_warnings)}
 

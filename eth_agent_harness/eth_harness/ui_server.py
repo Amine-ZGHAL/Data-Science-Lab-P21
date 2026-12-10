@@ -466,9 +466,9 @@ class UIApp:
             return {"deleted_run_ids": result["deleted_ids"], "deleted_assessments": result["assessment_count"],
                     "warnings": result.get("warnings", [])}
 
-    def exam_assessments(self, identifier):
+    def exam_assessments(self, identifier, *, latest_only=False):
         run = self.exam_store.run(identifier)
-        history = self.assessment_store.for_run(run)
+        history = self.assessment_store.for_run(run, latest_only=latest_only)
         try:
             bundle = self.exam_store.structured_bundle_for_run(run)
             plan = prepare_grading(run, bundle) if bundle is not None else None
@@ -1291,7 +1291,9 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                 elif path.startswith("/api/run-solution-pages/"):
                     self._send(200, app.run_solution_pages(path.removeprefix("/api/run-solution-pages/")))
                 elif path.startswith("/api/exam-assessments/"):
-                    self._send(200, app.exam_assessments(path.removeprefix("/api/exam-assessments/")))
+                    identifier = path.removeprefix("/api/exam-assessments/")
+                    latest_only = identifier.endswith("/latest")
+                    self._send(200, app.exam_assessments(identifier.removesuffix("/latest"), latest_only=latest_only))
                 elif re.fullmatch(r"/api/jobs/[a-f0-9]{32}", path):
                     self._send(200, app.job(path.rsplit("/", 1)[1]))
                 elif path.startswith("/api/runs/"):
