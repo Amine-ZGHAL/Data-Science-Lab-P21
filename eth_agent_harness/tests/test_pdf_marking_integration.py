@@ -9,13 +9,14 @@ import unittest
 from unittest.mock import patch
 
 from eth_harness.pdf_pages import PdfLibrary
+from eth_harness.pdf_runs import run_pages
 from eth_harness.client import Completion
 from eth_harness.grading_pipeline import _BallotClient
 from marking_fixtures import is_marking
 from eth_harness.ui_server import UIApp
 from test_multimodal_grading import StreamingClient, image_urls, text_content
 from test_pdf_runs import PdfFixtures, response
-from test_question_solver import completed
+from test_question_solver import FakeClient, completed
 from test_request_limiter import auto_advance_limiter
 
 
@@ -152,6 +153,23 @@ class PdfMarkingIntegrationTests(PdfFixtures, unittest.TestCase):
                 self.assertIn(image["data_url"], repr(messages))
         self.assertTrue(all(budget is None for _, budget in client.calls))
         self.assertEqual(self.app.exam_store.run(self.run["id"]), self.run)
+
+    def test_individual_pdf_runs_reuse_printed_points_for_selected_exam_and_solution_pages(self):
+        self.app.shared_solution_cache = self.base / "shared-solutions"
+        first = grader(*self.readings(), *[marks(0) for _ in range(6)])
+        saved = self.assess(first)
+        self.assertEqual(sum(is_marking(messages) for messages, _ in first.calls), 2)
+        solver = FakeClient(completed(response("1", ("",))), completed(response("2", ("",))))
+        other_id = run_pages(self.store, self.prepared_pages, solver, concurrency=1)
+        self.assertNotEqual(other_id, self.run["id"])
+        self.run = self.store.run(other_id)
+        second = grader(*[marks(0) for _ in range(6)])
+        repeated = self.assess(second)
+        self.assertEqual(repeated["status"], "complete")
+        self.assertEqual(saved["exam_score"], repeated["exam_score"])
+        self.assertEqual([group["api_calls"] for group in repeated["printed_marking"]["batches"]], [0, 0])
+        self.assertEqual(len(second.calls), 6)
+        self.assertFalse(any(is_marking(messages) for messages, _ in second.calls))
 
     def test_browsing_does_not_read_points_and_wrong_answer_test_uses_same_marking(self):
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("No model while browsing")), \

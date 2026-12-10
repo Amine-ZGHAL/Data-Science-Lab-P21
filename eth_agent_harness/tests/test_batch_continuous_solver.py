@@ -200,6 +200,187 @@ class ContinuousSolverTests(unittest.TestCase):
         self.assertEqual(original, self.app.assessment_store.assessments[original["id"]])
         self.assertEqual(["A"] * 4, [p["question_id"] for kind, p in self.app.calls if kind == "solver_retry"])
 
+    def test_four_retries_after_first_attempt_per_question(self):
+        self.item["solver_attempt_counts"] = {"A": 1, "B": 3, "C": 1}
+        self.run["markdown_results"][1]["error"] = fixtures.SECRET
+        self.enable()
+        self.manager.set_solver_retry_limit({"batch_id": self.batch["id"], "solver_retry_limit": 4})
+        original_grade = deepcopy(self.previous)
+        for _ in range(6):  # A has four retries left and B has two.
+            self.assertEqual("queued", self.current()["status"])
+            self.due()
+            self.assertEqual("solver_retry", self.app.calls[-1][0])
+            child = self.finish_solver()
+            child["markdown_results"][1]["error"] = fixtures.SECRET
+            self.manager.tick()
+            self.finish_grading()
+            self.manager.tick()
+        targets = [p["question_id"] for kind, p in self.app.calls if kind == "solver_retry"]
+        self.assertCountEqual(["A"] * 4 + ["B"] * 2, targets)
+        self.assertEqual({"A": 5, "B": 5, "C": 1}, self.current()["solver_attempt_counts"])
+        self.assertEqual("partial", self.current()["status"])
+        self.assertEqual(original_grade, self.app.assessment_store.get(original_grade["id"]))
+        self.assertEqual({"C": 1}, self.current()["grading_attempt_counts"])
+
+    def cap_two_more(self):
+        return self.manager.set_solver_retry_limit({"batch_id": self.batch["id"],
+                                                   "solver_retry_limit": 2, "from_now": True})
+
+    def test_two_more_retries_freezes_distinct_counts_across_reload_and_repeat(self):
+        self.item["solver_attempt_counts"].update(A=100, B=17)
+        self.run["markdown_results"][1]["error"] = fixtures.SECRET
+        self.enable()
+        self.assertEqual("queued", self.current()["status"])
+        prior_grade = deepcopy(self.previous)
+        before = self.current()
+        self.cap_two_more()
+        self.assertEqual(before["attempts"], self.current()["attempts"])
+        original_baseline = deepcopy(self.current()["solver_retry_baseline"])
+        for index in range(4):
+            self.due()
+            child = self.finish_solver()
+            child["markdown_results"][1]["error"] = fixtures.SECRET
+            self.manager.tick()
+            self.finish_grading()
+            self.manager.tick()
+            if index == 0:
+                self.manager.close()
+                self.manager = BatchManager(self.app, autostart=False)
+                self.addCleanup(self.manager.close)
+                self.cap_two_more()
+                self.assertEqual(original_baseline, self.current()["solver_retry_baseline"])
+        self.assertCountEqual(["A", "A", "B", "B"], [p["question_id"] for kind, p in self.app.calls
+                                                   if kind == "solver_retry"])
+        self.assertEqual({"A": 102, "B": 19, "C": 1}, self.current()["solver_attempt_counts"])
+        self.assertEqual("partial", self.current()["status"])
+        self.assertEqual(before["grading_attempt_counts"], self.current()["grading_attempt_counts"])
+        self.assertEqual(prior_grade, self.app.assessment_store.get(prior_grade["id"]))
+
+    def test_inflight_retry_finishes_before_two_more_retries_begin(self):
+        self.item["solver_attempt_counts"]["A"] = 100
+        self.enable()
+        self.due()
+        in_flight = self.current()
+        self.assertEqual("solving", in_flight["status"])
+        self.cap_two_more()
+        self.assertEqual(in_flight["job_id"], self.current()["job_id"])
+        self.assertEqual(in_flight["attempts"], self.current()["attempts"])
+        for index in range(3):
+            if index:
+                self.due()
+            self.finish_solver()
+            self.manager.tick()
+            self.finish_grading()
+            self.manager.tick()
+        self.assertEqual(["A"] * 3, [p["question_id"] for kind, p in self.app.calls if kind == "solver_retry"])
+        self.assertEqual(103, self.current()["solver_attempt_counts"]["A"])
+        self.assertEqual("partial", self.current()["status"])
+
+    def test_delayed_activation_uses_request_time_snapshot_instead_of_current_count(self):
+        self.item["solver_attempt_counts"]["A"] = 102
+        self.enable()
+        record = self.manager._records[self.batch["id"]]
+        item = record["items"][0]
+        row = {"exam_id": item["exam_id"], "counts": {"A": 100, "B": 3, "C": 1}, "status": "solving",
+               "job_id": "old_job", "run_id": self.run["id"], "started": "2026-12-08T09:00:00+00:00",
+               "retry_phase": "solver", "target": "A", "affected": ["A"]}
+        snapshot = {"batch_id": record["id"], "activated_at": "2026-12-08T09:01:00+00:00",
+                    "additional_retries": 2, "items": {item["id"]: row}}
+        BatchManager.install_solver_retry_baseline(record, snapshot)
+        BatchManager.install_solver_retry_baseline(record, deepcopy(snapshot))
+        self.manager._save(record)
+        self.assertEqual(101, self.current()["solver_retry_baseline"]["A"])
+        self.assertEqual(102, self.current()["solver_attempt_counts"]["A"])
+        self.due()
+        self.finish_solver()
+        self.manager.tick()
+        self.finish_grading()
+        self.manager.tick()
+        self.assertEqual(103, self.current()["solver_attempt_counts"]["A"])
+        self.assertEqual("partial", self.current()["status"])
+        self.assertEqual(["A"], [p["question_id"] for kind, p in self.app.calls if kind == "solver_retry"])
+
+    def test_first_attempt_for_blocked_child_still_leaves_two_retries(self):
+        self.run["subquestion_plan"]["questions"][1]["depends_on"] = ["A"]
+        self.run["markdown_results"][1].update(status="failed", api_calls=0, blocked_by=["A"], answers=[],
+                                               raw_response="")
+        self.item["solver_attempt_counts"].pop("B")
+        self.enable()
+        self.cap_two_more()
+        for index in range(3):
+            self.due()
+            child = self.finish_solver("ok")
+            child["markdown_results"][1]["error"] = fixtures.SECRET
+            self.manager.tick()
+            self.finish_grading(new_answer=index == 0)
+            self.manager.tick()
+        self.assertEqual(["A", "B", "B"], [p["question_id"] for kind, p in self.app.calls if kind == "solver_retry"])
+        self.assertEqual(3, self.current()["solver_attempt_counts"]["B"])
+        self.assertEqual("partial", self.current()["status"])
+
+    def test_absolute_cap_replaces_prospective_limit_without_reopening_completed_work(self):
+        self.item["solver_attempt_counts"]["A"] = 100
+        self.enable()
+        self.cap_two_more()
+        self.manager.set_solver_retry_limit({"batch_id": self.batch["id"], "solver_retry_limit": 4})
+        self.assertNotIn("solver_retry_baseline", self.current())
+        self.assertEqual("partial", self.current()["status"])
+        self.assertEqual(100, self.current()["solver_attempt_counts"]["A"])
+        self.assertFalse(any(kind == "solver_retry" for kind, _ in self.app.calls))
+
+    def test_prospective_zero_retries_still_allows_ongoing_grading_repairs(self):
+        self.item["grading_attempt_counts"]["C"] = 11
+        self.previous["results"][0] = self.result("C", "unassessable")
+        self.enable()
+        self.manager.set_solver_retry_limit({"batch_id": self.batch["id"], "solver_retry_limit": 0,
+                                             "from_now": True})
+        self.assertEqual(("queued_grading", "C"), (self.current()["status"], self.current()["retry_question_id"]))
+        self.due()
+        self.assertEqual("grader_retry", self.app.calls[-1][0])
+        self.finish_grading()
+        self.manager.tick()
+        self.assertEqual(12, self.current()["grading_attempt_counts"]["C"])
+        self.assertEqual(3, self.current()["solver_attempt_counts"]["A"])
+
+    def test_limiting_queued_over_budget_retry_preserves_history_across_reload(self):
+        self.record["solver_retry_policy"] = CONTINUOUS_SOLVER_RETRY_POLICY
+        self.item["solver_attempt_counts"]["A"] = 19
+        self.item["score"] = deepcopy(self.previous["exam_score"])
+        self.enable()
+        before = self.current()
+        self.assertEqual(("queued", "A"), (before["status"], before["retry_question_id"]))
+        payload = {"batch_id": self.batch["id"], "solver_retry_limit": 4}
+        self.manager.set_solver_retry_limit(payload)
+        after = self.manager.set_solver_retry_limit(payload)
+        self.assertEqual(4, after["solver_retry_limit"])
+        self.assertEqual("partial", after["items"][0]["status"])
+        for field in ("solver_attempt_counts", "grading_attempt_counts", "attempts",
+                      "run_id", "assessment_id", "score"):
+            self.assertEqual(before[field], after["items"][0][field], field)
+        recovered = BatchManager(self.app, autostart=False)
+        self.addCleanup(recovered.close)
+        recovered.tick()
+        saved = recovered.get(self.batch["id"])
+        self.assertEqual(4, saved["solver_retry_limit"])
+        self.assertEqual(after["items"], saved["items"])
+        self.assertEqual([], [p for kind, p in self.app.calls if kind == "solver_retry"])
+
+    def test_exhausted_solver_budget_still_allows_unresolved_grading(self):
+        self.record["solver_retry_policy"] = CONTINUOUS_SOLVER_RETRY_POLICY
+        self.item["solver_attempt_counts"]["A"] = 5
+        self.item["grading_attempt_counts"]["C"] = 11
+        self.previous["results"][0] = self.result("C", "unassessable")
+        self.enable()
+        self.manager.set_solver_retry_limit({"batch_id": self.batch["id"], "solver_retry_limit": 4})
+        self.assertEqual(("queued_grading", "C"),
+                         (self.current()["status"], self.current()["retry_question_id"]))
+        self.due()
+        self.assertEqual("grader_retry", self.app.calls[-1][0])
+        self.finish_grading()
+        self.manager.tick()
+        self.assertEqual("partial", self.current()["status"])
+        self.assertEqual(12, self.current()["grading_attempt_counts"]["C"])
+
     def test_confirmed_504_stops_after_new_failure(self):
         self.enable()
         self.due()
@@ -370,6 +551,24 @@ class ContinuousSolverTests(unittest.TestCase):
         self.manager.tick()
         self.assertEqual({"A": 4, "B": 3, "C": 1}, self.current()["solver_attempt_counts"])
         self.assertEqual(self.previous["id"], self.app.calls[-1][1]["assessment_id"])
+
+    def test_over_budget_interrupted_solver_with_no_new_result_finishes_from_parent(self):
+        self.record["solver_retry_policy"] = CONTINUOUS_SOLVER_RETRY_POLICY
+        self.item["solver_attempt_counts"]["A"] = 19
+        self.interrupted_solver()
+        before = self.current()
+        self.manager.set_solver_retry_limit({"batch_id": self.batch["id"], "solver_retry_limit": 4})
+        payload = {"batch_id": self.batch["id"], "item_ids": [self.item["id"]]}
+        recovered = self.manager.retry_unfinished_solving(payload)
+        self.assertEqual(recovered, self.manager.retry_unfinished_solving(payload))
+        after = recovered["items"][0]
+        self.assertEqual("partial", after["status"])
+        self.assertEqual(self.run["id"], after["run_id"])
+        self.assertEqual(self.previous["id"], after["assessment_id"])
+        self.assertEqual(before["solver_attempt_counts"], after["solver_attempt_counts"])
+        self.assertEqual(before["attempts"], after["attempts"])
+        self.manager.tick()
+        self.assertEqual(2, len(self.app.calls))
 
     def test_interrupted_cycle_with_returned_504_preserves_attempt_without_retry(self):
         child = self.interrupted_solver(returned_504=True)

@@ -20,6 +20,7 @@ import time
 import uuid
 
 from .storage import HarnessError, finite_number, strict_json
+from .plan_verify import POLICY as PLAN_VERIFY_POLICY, summary as plan_verify_summary
 from .python_exam import is_python_pipeline
 from .solver_inputs import DEFAULT_SOLVER_INPUT_POLICY, validate_solver_input_policy
 from .client import ClientError, EmptyAnswerError
@@ -324,6 +325,25 @@ def _validate_question_execution(record: dict) -> None:
             raise HarnessError("The saved exam status does not match its question results.")
 
 
+def validate_plan_verify(options, exam=None):
+    policy = options.get("plan_verify")
+    if policy is None:
+        return None
+    if policy != PLAN_VERIFY_POLICY:
+        raise HarnessError("Choose a supported plan-and-verify policy.")
+    if options.get("answer_selection") is not None or options.get("question_model_overrides"):
+        raise HarnessError("Plan and verify requires one fixed solver model across all stages.")
+    pipeline = options.get("solver_pipeline", "baseline")
+    if pipeline != "baseline":
+        from .python_solver import PYTHON_SOLVER_POLICY
+        if not is_python_pipeline(pipeline) or options.get("python_policy") != PYTHON_SOLVER_POLICY:
+            raise HarnessError("Plan and verify requires Standard or the current streaming Python solver.")
+    if exam is not None and (exam.get("structured") or exam.get("structured_questions") is not None
+                             or exam.get("source_mode") == "pdf_pages"):
+        raise HarnessError("Select an extracted Markdown exam for plan and verify.")
+    return policy
+
+
 def _validate_record(record, run_id: str) -> None:
     required = {"id", "exam_id", "exam_title", "exam_filename", "exam_sha256",
                 "exam_markdown", "created_at", "model", "budget", "status", "error",
@@ -345,6 +365,13 @@ def _validate_record(record, run_id: str) -> None:
     if any(key in record for key in ("solver_pipeline", "python_settings", "python_policy", "python_counts", "question_model_overrides")):
         from .python_exam import validate_python_configuration
         validate_python_configuration(record, allow_unprepared=True)
+    if validate_plan_verify(record, record) is not None:
+        from .markdown_subquestions import NUMBERED_POLICIES
+        if (record.get("execution_mode") != "markdown_subquestions"
+                or record.get("requested_subquestion_policy") not in NUMBERED_POLICIES):
+            raise HarnessError("Plan and verify requires full-response numbered Markdown execution.")
+    elif "plan_verify_results" in record:
+        raise HarnessError("Plan-and-verify results require their saved policy.")
     if any(key in record for key in ("answer_selection", "answer_selection_results")):
         if record.get("execution_mode") != "markdown_subquestions":
             raise HarnessError("Answer selection requires numbered Markdown execution.")
@@ -466,6 +493,7 @@ def _run_summary(record: dict) -> dict:
             **({key: deepcopy(record[key]) for key in
                 ("solver_pipeline", "python_settings", "python_policy", "python_counts")}
                if is_python_pipeline(record.get("solver_pipeline")) else {}),
+            **plan_verify_summary(record),
             **({"answer_selection": deepcopy(record["answer_selection"]),
                 "answer_selection_counts": run_selection_summary(record)}
                if "answer_selection" in record else {}),
@@ -789,8 +817,9 @@ class ExamStore:
                         raise HarnessError("Invalid Markdown solver ancestry.")
                     seen.add(parent_id)
                     parent_path = parent_record_path(parent_id)
-                    if record.get("answer_selection") is None and not parent_path.exists():
-                        # Non-selection retries stand alone after parent
+                    if (record.get("answer_selection") is None and record.get("plan_verify") is None
+                            and not parent_path.exists()):
+                        # Single-stage retries stand alone after parent
                         # deletion. Compare frozen policies when available.
                         break
                     parent = strict_json(_read_text(parent_path, MAX_RUN_BYTES))
@@ -802,6 +831,11 @@ class ExamStore:
                         raise HarnessError("A retry cannot change its saved solver input policy.")
                     if any(parent.get(key) != current.get(key) for key in ("course_retrieval", "course_passages")):
                         raise HarnessError("A retry cannot change its saved course passages.")
+                    if parent.get("plan_verify") != current.get("plan_verify"):
+                        raise HarnessError("A retry cannot change its saved plan-and-verify policy.")
+                    if current.get("plan_verify") is not None:
+                        from .markdown_subquestion_runs import validate_plan_verify_ancestry
+                        validate_plan_verify_ancestry(parent, current)
                     if record.get("answer_selection") is not None:
                         validate_selection_ancestry(parent, current)
                     current = parent
@@ -916,7 +950,8 @@ class ExamStore:
         record.update(id="run_" + uuid.uuid4().hex, parent_id=parent["id"],
                       retried_part={"question_id": question_id} if question_id is not None else {"batch_id": batch_id},
                       created_at=_now(), status="running", error=None,
-                      budget=parent["budget"] if (is_python_pipeline(parent.get("solver_pipeline")) or parent.get("answer_selection") is not None) else None,
+                      budget=parent["budget"] if (is_python_pipeline(parent.get("solver_pipeline")) or parent.get("answer_selection") is not None
+                                                  or parent.get("plan_verify") is not None) else None,
                       grading={"revision": 0, "finalized": False, "items": [], "summary": _summary([], False)},
                       grade_history=[])
         if model_override is not None:
@@ -1016,7 +1051,7 @@ class ExamStore:
                  preparation_client=None, preparation_factory=None,
                  formatter_client=None, formatter_factory=None,
                  solver_pipeline: str = "baseline", python_settings=None, python_policy=None,
-                 answer_selection=None, judge_client=None, judge_factory=None,
+                 answer_selection=None, judge_client=None, judge_factory=None, plan_verify=None,
                  solver_input_policy=DEFAULT_SOLVER_INPUT_POLICY, course_chunks=None) -> str:
         validate_solver_input_policy(solver_input_policy)
         if (type(per_question) is not bool or type(markdown_groups) is not bool
@@ -1051,6 +1086,11 @@ class ExamStore:
         elif judge_client is not None or judge_factory is not None:
             raise HarnessError("A judge requires the three-candidate selection policy.")
         exam = self.exam(exam_id)
+        if plan_verify is not None:
+            validate_plan_verify({"plan_verify": plan_verify, "solver_pipeline": solver_pipeline,
+                                  "answer_selection": answer_selection, "python_policy": python_policy}, exam)
+            if not markdown_numbered_groups or formatter_client is not None or formatter_factory is not None:
+                raise HarnessError("Plan and verify requires full-response numbered Markdown execution.")
         course_rows = None
         if course_chunks is not None:
             if not markdown_numbered_groups or exam.get("structured_questions") is not None:
@@ -1078,6 +1118,8 @@ class ExamStore:
                   "latency_seconds": 0, "api_calls": 1, "finish_reason": None,
                   "grading": {"revision": 0, "finalized": False, "items": [],
                               "summary": _summary([], False)}, "grade_history": []}
+        if plan_verify is not None:
+            record.update(plan_verify=plan_verify, plan_verify_results={})
         if answer_selection is not None:
             record.update(answer_selection=deepcopy(answer_selection), answer_selection_results={})
         if course_rows is not None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from .python_pipeline import RequestCountingClient, validate_limits
+from .python_tool_syntax import TOOL_FORMAT_HINTS
 from .python_solver import (PYTHON_SOLVER_POLICIES, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL, DEEPSEEK_SOLVER_MODEL,
                             solve_python, validate_failure_diagnostics)
 from .request_limiter import RateLimitedClient
@@ -27,7 +28,7 @@ DEFAULT_SETTINGS = {"max_model_calls": 8, "max_python_calls": 6}
 METRIC_FIELDS = {"policy", "limits", "counts", "error_code", "http_status"}
 ERROR_CODES = {None, "api_error", "incomplete_response", "empty_response",
                "invalid_tool_request", "model_call_limit", "python_call_limit",
-               "python_unavailable", "invalid_tool_result", "internal_error"}
+               "python_unavailable", "invalid_tool_result", "internal_error", "invalid_review"}
 
 
 def expected_model(pipeline):
@@ -134,7 +135,7 @@ def _counted_client(client, on_request):
 
 def solve_python_request(client, identifier, content, settings, *, budget=None,
                          python_policy=PYTHON_SOLVER_POLICY, solver_input_policy=None, course_context=False,
-                         preserve_whitespace=False):
+                         preserve_whitespace=False, role_system=None, role_history=None):
     """Return a complete solver response plus strictly typed call metadata."""
     require_python_client(client)
     settings = validate_python_settings(settings)
@@ -173,11 +174,16 @@ def solve_python_request(client, identifier, content, settings, *, budget=None,
     if course_context:
         from .course_retrieval import COURSE_INSTRUCTIONS
         task_instructions += COURSE_INSTRUCTIONS
+    if role_system is not None:
+        if not isinstance(role_system, str) or not role_system or role_history is None:
+            raise HarnessError("A Python role requires its system prompt and conversation.")
+        task_instructions = role_system
     result = solve_python(_counted_client(client, request_started),
                           {"id": identifier, "_content": deepcopy(content), "_sha256": digest(content)},
                           python_tool=client.python_tool, model=client.model, budget=budget, progress=progress,
                           task_instructions=task_instructions, python_policy=python_policy,
-                          solver_input_policy=solver_input_policy, preserve_whitespace=preserve_whitespace, **settings)
+                          solver_input_policy=solver_input_policy, preserve_whitespace=preserve_whitespace,
+                          **({"role_history": role_history} if role_system is not None else {}), **settings)
     counts.update({key: result[key] for key in ("model_calls", "python_calls", "python_failures")})
     metrics = {"policy": result["policy"], "limits": dict(settings),
                "counts": dict(counts), "error_code": result.get("error_code"),
@@ -186,11 +192,13 @@ def solve_python_request(client, identifier, content, settings, *, budget=None,
         metrics["solver_model"] = client.model
     if result.get("failure_diagnostics") is not None:
         metrics["failure_diagnostics"] = deepcopy(result["failure_diagnostics"])
+    if "tool_format_issue" in result:
+        metrics["tool_format_issue"] = result["tool_format_issue"]
     return {
         "status": result["status"], "error": result.get("error"),
         "raw_response": result["prediction"]["answer"] if result["prediction"] is not None else "",
         "usage": result["usage"], "latency_seconds": result["latency_seconds"],
-        "api_calls": result["model_calls"], "finish_reason": "stop" if result["status"] == "ok" else None,
+        "api_calls": result["model_calls"], "finish_reason": result.get("finish_reason"),
         "response_diagnostics": None,
         "python_metrics": metrics,
     }
@@ -201,11 +209,15 @@ def validate_python_metrics(request, settings, *, python_policy=PYTHON_SOLVER_PO
     if (not isinstance(python_policy, str) or python_policy not in PYTHON_SOLVER_POLICIES
             or not isinstance(metrics, dict)
             or not METRIC_FIELDS <= set(metrics)
-            or set(metrics) - METRIC_FIELDS - {"failure_diagnostics", "solver_model"}
+            or set(metrics) - METRIC_FIELDS - {"failure_diagnostics", "solver_model", "tool_format_issue"}
             or metrics["policy"] != python_policy or metrics["limits"] != settings
             or (metrics["error_code"] is not None and not isinstance(metrics["error_code"], str))
             or metrics["error_code"] not in ERROR_CODES):
         raise HarnessError("Invalid saved Python solver metrics.")
+    if "tool_format_issue" in metrics and (
+            python_policy != PYTHON_SOLVER_POLICY or not isinstance(metrics["tool_format_issue"], str)
+            or metrics["tool_format_issue"] not in TOOL_FORMAT_HINTS):
+        raise HarnessError("Invalid saved Python request format diagnostic.")
     if "solver_model" in metrics and (metrics["solver_model"] not in (BASE_QWEN_MODEL, QWEN_FP8_MODEL)
                                       or python_policy != PYTHON_SOLVER_POLICY):
         raise HarnessError("Invalid saved Python solver model override.")
@@ -234,6 +246,13 @@ def validate_python_metrics(request, settings, *, python_policy=PYTHON_SOLVER_PO
 
 def python_counts(record):
     counts = dict.fromkeys(COUNTERS, 0)
+    if record.get("plan_verify") is not None:
+        from .plan_verify import checkpoint_requests
+        for checkpoint in record["plan_verify_results"].values():
+            for request in checkpoint_requests(checkpoint):
+                for key in COUNTERS:
+                    counts[key] += request["python_metrics"]["counts"][key]
+        return counts
     if record.get("answer_selection") is not None:
         from .answer_selection import checkpoint_python_counts
         for checkpoint in record.get("answer_selection_results", {}).values():
@@ -355,6 +374,10 @@ def python_run_status(record):
         elif part["status"] in failed and not missing:
             stages["unclassified_failed"] += 1
     selection_metadata = {}
+    if record.get("plan_verify") is not None:
+        from .plan_verify import summary
+        counts = python_counts(record)
+        selection_metadata = summary(record)
     if record.get("answer_selection") is not None:
         from .answer_selection import run_selection_summary
         candidates = [request for checkpoint in record.get("answer_selection_results", {}).values()

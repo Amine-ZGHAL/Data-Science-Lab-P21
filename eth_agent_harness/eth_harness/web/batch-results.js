@@ -9,6 +9,7 @@
   const shortModel = (model) => String(model || "Unknown model").split("/").at(-1);
   const groupedScore = (score) => Number.isInteger(score?.grouped_parent_count) && score.grouped_parent_count > 0;
   const estimatedScore = (score) => score?.scoring_basis === "grader_estimated";
+  const missingAnswersZero = (score) => score?.scoring_basis === "missing_answers_zero";
   const gradingUnits = (score, fallback = "parts") => groupedScore(score) ? "grading units" : fallback;
   function scoringNotes(score) {
     const notes = [];
@@ -32,15 +33,32 @@
     return {solver, grading, solverTotal: solver.reduce((sum, item) => sum + item.retries, 0), gradingTotal: grading.reduce((sum, item) => sum + item.retries, 0)};
   }
   function retryPolicyText(batch, compact = false) {
-    const solver = batch.solver_retry_policy === "until_solved_except_504"
+    let solver = batch.solver_retry_policy === "until_solved_except_504"
       ? "Failed solver answers retry without an attempt cap, except confirmed HTTP 504 failures."
       : "Failed solver questions get up to two retries, plus any explicitly authorized extra attempts.";
+    if (Number.isInteger(batch.solver_retry_limit)) {
+      const count = batch.solver_retry_limit;
+      const cap = `Each solver question has a limit of ${count} ${count === 1 ? "retry" : "retries"} after its initial attempt.`;
+      solver = batch.solver_retry_policy === "until_solved_except_504"
+        ? `${cap} A confirmed HTTP 504 stops retries for that question.`
+        : `${solver} ${cap}`;
+    }
     const grading = batch.grading_retry_policy === "until_graded"
       ? "Failed, unfinished or unassessable grades retry without an attempt cap until a grade is obtained."
       : "Failed grading answers get up to two retries after the initial attempt.";
     return `${solver} ${grading}${compact ? "" : " Valid incorrect answers are kept. Successful answers, candidates and substantive grades are preserved. Retries share the request limit and preserve prior attempts. Missing answers or unknown point allocations can still leave the exam score incomplete."}`;
   }
+  function unknownWeights(item) {
+    const grade = item?.grading, score = item?.score;
+    return score?.status === "incomplete" && !estimatedScore(score) && score.total > 0
+      && grade?.completed_count === score.total && !grade.failed_count
+      && !score.failed_count && !score.missing_count && !score.unassessable_count && !score.conflict_count;
+  }
   function itemLabel(item) {
+    if (item?.point_resolution_pending && !TERMINAL.has(item.status)) {
+      return item.status === "queued_grading" ? "Point estimate queued" : "Estimating missing points";
+    }
+    if (item?.status === "partial" && unknownWeights(item)) return "Point weights missing";
     if (item?.retry_phase && !TERMINAL.has(item.status)) {
       const phase = item.retry_phase === "preparation" ? "preparation" : item.retry_phase === "solver" ? "solver" : "grading";
       return ["queued", "queued_grading"].includes(item.status) ? `Waiting to retry ${phase}` : `Retrying ${phase}`;
@@ -97,7 +115,8 @@
     const maximum = complete.reduce((total, item) => total + item.score.max_points, 0);
     return {
       total: (batch.exams || []).length, completed: complete.length,
-      estimatedRuns: complete.filter((item) => estimatedScore(item.score)).length,
+      missingAnswerScores: complete.filter((item) => missingAnswersZero(item.score)).length,
+      estimatedRuns: complete.filter((item) => estimatedScore(item.score) || item.score.scoring_basis === "saved_verdicts_estimated").length,
       groupedRuns: items.filter((item) => groupedScore(item.score)).length,
       mixedRuns: items.filter((item) => mixedEndpointText(item)).length,
       mean: complete.length ? complete.reduce((total, item) => total + item.score.percent, 0) / complete.length : null,
@@ -116,10 +135,44 @@
       calls: sumKnown(metrics.map((metric) => metric.api_calls)),
     };
   }
+  function originalGradeText(item) {
+    const score = item?.score;
+    if (!estimatedScore(score) || !groupedScore(score) || score.estimated_total_count > 0) return "";
+    let original = item.original_grade_score;
+    if (original === undefined && item.run_id && item.assessment_id) {
+      // Older running servers omit the aggregate. Use only a summary from
+      // this exact saved run and assessment, never a previous regrade.
+      try {
+        original = JSON.parse(window.sessionStorage.getItem(`original-score:${item.run_id}:${item.assessment_id}`));
+      } catch { return ""; }
+    }
+    if (!finite(original?.points) || !finite(original.total) || original.total <= 0 ||
+        original.points < 0 || original.points > original.total + 1e-8 ||
+        !finite(score.max_points) || Math.abs(original.total - score.max_points) > 1e-8 ||
+        !Number.isInteger(original.count) || original.count <= 0 || original.count !== score.original_question_count) return "";
+    return `Original grades · ${number(original.points, 3)} / ${number(original.total, 3)} (${number(100 * original.points / original.total)}%) · provisional, estimated weights`;
+  }
   function scoreText(item) {
     const score = item?.score;
+    if (completeScore(item || {}) && missingAnswersZero(score)) {
+      const missing = score.total - score.graded_count;
+      const coverage = `${number(score.graded_count, 0)} / ${number(score.total, 0)} ${gradingUnits(score)} graded`;
+      const zeros = `${number(missing, 0)} unanswered ${missing === 1 ? "part" : "parts"} counted as zero`;
+      return {main: `${number(score.percent, 2)}%`, detail: `${number(score.points, 2)} / ${number(score.max_points, 2)} · provisional · ${coverage} · ${zeros}`, complete: true};
+    }
+    if (completeScore(item || {}) && ["saved_verdicts", "saved_verdicts_estimated"].includes(score.scoring_basis)) {
+      const basis = score.scoring_basis === "saved_verdicts_estimated" ? "estimated from saved verdicts" : "from saved verdicts";
+      return {main: `${number(score.percent, 2)}%`, detail: `${number(score.points, 2)} / ${number(score.max_points, 2)} · provisional · ${basis}`, complete: true};
+    }
     const estimate = estimatedScore(score) ? " · estimated point allocation" : "";
     if (completeScore(item || {})) return {main: `${number(score.percent)}%`, detail: `${number(score.points)} / ${number(score.max_points)} · provisional${estimate}`, complete: true};
+    const missingWeights = unknownWeights(item);
+    if ((item?.point_resolution_pending && !TERMINAL.has(item.status)) || missingWeights) {
+      const subtotal = score?.points_are_subtotal && finite(score.points) ? ` · ${number(score.points)} points subtotal` : "";
+      return {main: itemLabel(item), detail: (missingWeights
+        ? "All answers graded · point weights needed for a percentage"
+        : "Provisional percentage pending") + subtotal, complete: false};
+    }
     if (score?.points_are_subtotal && finite(score.points)) return {main: "Incomplete", detail: `${number(score.points)} / ${number(score.max_points)} subtotal${estimate}`, complete: false};
     if (score?.status === "unavailable") return {main: "Score unavailable", detail: "Point allocations conflict", complete: false};
     return {main: itemLabel(item), detail: score ? `${score.graded_count || 0} / ${score.total || 0} ${gradingUnits(score)} scored${estimate}` : "No exam score yet", complete: false};
@@ -218,7 +271,9 @@
       (batch.models || []).forEach((model) => {
         const item = (batch.items || []).find((entry) => entry.exam_id === exam.exam_id && entry.model === model);
         const cell = node("td"), display = scoreText(item);
-        appendText(cell, "strong", display.main, display.complete ? "" : "batch-pending");
+        const original = originalGradeText(item);
+        if (original) appendText(cell, "strong", original);
+        appendText(cell, "strong", original ? `Numeric regrade · ${display.main}` : display.main, display.complete ? "" : "batch-pending");
         appendText(cell, "small", display.detail);
         if (item?.score?.policy === "equal_weight") appendText(cell, "small", "Equal weight per question");
         if (item?.score && item.score.status !== "complete") appendText(cell, "small", `${item.score.graded_count || 0} / ${item.score.total || 0} ${gradingUnits(item.score)} scored`);
@@ -230,21 +285,32 @@
           if (retries.solverTotal || retries.gradingTotal) appendText(cell, "small", `Retries: ${retries.solverTotal} solver · ${retries.gradingTotal} grading`);
           if (item.retry_phase && !TERMINAL.has(item.status) && display.main !== itemLabel(item)) appendText(cell, "small", itemLabel(item));
         }
-        if (item) { const link = runLink(item); if (link) cell.append(link); }
+        if (item) {
+          const link = runLink(item); if (link) cell.append(link);
+          if (!original && item.original_grade_score === undefined && estimatedScore(item.score) &&
+              groupedScore(item.score) && !item.score.estimated_total_count && runURL(item)) {
+            const fallback = appendText(cell, "a", "Check original grades");
+            fallback.href = `${runURL(item)}&returnBatch=${encodeURIComponent(batch.id)}`;
+          }
+        }
         row.append(cell);
       });
       body.append(row);
     });
     table.append(body);
-    const foot = node("tfoot"), row = node("tr"); appendText(row, "th", "Mean of completed exams").scope = "row";
+    const foot = node("tfoot"), row = node("tr"); appendText(row, "th", "Mean of available exam scores").scope = "row";
     (batch.models || []).forEach((model) => {
       const summary = modelSummary(batch, model), cell = node("td");
       appendText(cell, "strong", finite(summary.mean) ? `${number(summary.mean)}%` : "—");
-      appendText(cell, "small", `${summary.completed} / ${summary.total} complete scores`);
+      appendText(cell, "small", `${summary.completed} / ${summary.total} exams with scores`);
+      if (summary.missingAnswerScores) appendText(cell, "small", zeroPolicySummary(summary));
       if (summary.estimatedRuns) appendText(cell, "small", `Includes ${summary.estimatedRuns} ${summary.estimatedRuns === 1 ? "score" : "scores"} with estimated point allocations`);
       row.append(cell);
     });
     foot.append(row); table.append(foot);
+  }
+  function zeroPolicySummary(summary) {
+    return `Unanswered parts count as zero in ${summary.missingAnswerScores} ${summary.missingAnswerScores === 1 ? "exam" : "exams"}`;
   }
   function renderModels(batch) {
     const table = $("batch-models"); table.replaceChildren(); appendText(table, "caption", "Model coverage, failures and usage");
@@ -255,7 +321,8 @@
     (batch.models || []).forEach((model) => {
       const summary = modelSummary(batch, model), row = node("tr"), name = appendText(row, "th", shortModel(model)); name.scope = "row"; name.title = model;
       if (summary.mixedRuns) appendText(name, "small", `Includes ${summary.mixedRuns} ${summary.mixedRuns === 1 ? "exam" : "exams"} with mixed endpoints`);
-      const coverage = appendText(row, "td", `${summary.completed} / ${summary.total} complete`);
+      const coverage = appendText(row, "td", `${summary.completed} / ${summary.total} exams with scores`);
+      if (summary.missingAnswerScores) appendText(coverage, "small", zeroPolicySummary(summary));
       if (finite(summary.weighted)) appendText(coverage, "small", `${number(summary.weighted)}% pooled points (${number(summary.points)} / ${number(summary.maximum)})`);
       if (summary.failedRuns) appendText(coverage, "small", `${summary.failedRuns} failed or interrupted runs`);
       if (summary.estimatedRuns) appendText(coverage, "small", `${summary.estimatedRuns} complete scores use estimated point allocations`);
@@ -280,6 +347,9 @@
       const solver = item.solver, grading = item.grading;
       appendText(status, "span", solver ? `Solver: ${solver.completed_count || 0} / ${solver.question_count || 0} parts completed · ${solver.failed_count || 0} failed${solver.blocked_count ? ` · ${solver.blocked_count} blocked` : ""}` : "Solver waiting");
       card.append(status);
+      if (solver?.plan_verify === "ple-plan-verify-v1") {
+        appendText(card, "p", window.QuestionControls.planVerifyCounts(solver.plan_verify_counts), "field-hint");
+      }
       if (solver?.answer_selection?.policy === "three-solver-judge-v1") {
         const counts = solver.answer_selection_counts;
         appendText(card, "p", counts
@@ -288,6 +358,15 @@
       }
       const endpoints = endpointRetryText(item); if (endpoints) appendText(card, "p", endpoints, "field-hint");
       appendText(card, "p", gradingReferences(item).text, "field-hint");
+      if (completeScore(item) && missingAnswersZero(item.score)) {
+        const display = scoreText(item);
+        appendText(card, "p", `${display.main} · ${display.detail}`, "field-hint");
+      }
+      const original = originalGradeText(item);
+      if (original) {
+        appendText(card, "strong", original);
+        appendText(card, "p", `All ${item.score.original_question_count} original verdicts count as full credit or zero. Only a complete numeric regrade counts toward the batch average.`, "field-hint");
+      }
       scoringNotes(item.score).forEach((text) => appendText(card, "p", text, "field-hint"));
       if (item.retry_phase && item.retry_question_id && !TERMINAL.has(item.status)) appendText(card, "p", `Retry target: ${item.retry_question_id}`, "field-hint");
       const retries = retrySummary(item);
@@ -336,7 +415,9 @@
         });
         card.append(history);
       }
-      if (item.error) appendText(card, "p", item.error, "field-hint batch-run-error");
+      // Older campaigns used the same error for missing answers and missing weights.
+      const genericError = item.error === "Some answers or grades are missing. Displayed points are provisional.";
+      if (item.error && !(genericError && unknownWeights(item))) appendText(card, "p", item.error, "field-hint batch-run-error");
       (item.score?.warnings || []).forEach((warning) => appendText(card, "p", warning, "field-hint"));
       $("batch-runs").append(card);
     });
@@ -347,7 +428,8 @@
     const reasoning = batch.reasoning_effort ? ` · Solver reasoning: ${batch.reasoning_effort}` : "";
     const pipeline = batch.solver_pipeline === "deepseek_python" ? "DeepSeek + Python"
       : batch.solver_pipeline === "qwen_python" ? "Qwen + Python" : "Standard baseline";
-    const selection = batch.answer_selection?.policy === "three-solver-judge-v1"
+    const selection = batch.plan_verify === "ple-plan-verify-v1" ? ` · Plan + verify (PLE). ${window.QuestionControls.planVerifyDescription(batch.solver_pipeline)}`
+      : batch.answer_selection?.policy === "three-solver-judge-v1"
       ? " · Three solver candidates per numbered subquestion. The same solver model judges and selects one unchanged for grading"
       : "";
     $("batch-method").textContent = `${pipeline}${selection} · ${batch.models?.length || 0} models · ${batch.exams?.length || 0} exams${reasoning} · Grader: ${batch.grader_model || "Configured grader"} · Three independent grading votes per question for full responses. Each part has its own grade. All requests share the local rate limit.`;

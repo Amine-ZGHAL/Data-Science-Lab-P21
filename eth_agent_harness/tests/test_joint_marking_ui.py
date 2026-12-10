@@ -69,11 +69,27 @@ class JointMarkingTests(unittest.TestCase):
 
 
 class JointMarkingUITests(test_ui.UITestCase):
+    def test_individual_grading_offers_only_a_unique_match_without_assigned_pages(self):
+        run = {"id": "invented", "exam_filename": "example.md", "answer_formatting_policy": "full-response-v1"}
+        self.app.solution_filename_map = {"example.md": "official.pdf"}
+        entry = {"filename": "official.pdf", "id": "invented-pdf"}
+        with patch.object(self.app.exam_store, "run", return_value=run), \
+                patch.object(self.app.run_solution_store, "selection", side_effect=lambda _: dict(assignments=[])) as selection, \
+                patch.object(self.app.pdf_library, "catalog", return_value=[entry]) as catalog, \
+                patch.object(self.app.pdf_library, "document", side_effect=AssertionError("Only list filenames")):
+            self.assertEqual(self.app.run_solution_pages(run["id"])["matching_official_pdf"], "official.pdf")
+            catalog.return_value = [entry, {**entry, "filename": "Official.PDF"}]
+            self.assertNotIn("matching_official_pdf", self.app.run_solution_pages(run["id"]))
+            selection.side_effect = lambda _: dict(assignments=[{"answer_id": "a", "pages": [1]}])
+            catalog.side_effect = AssertionError("Keep explicitly selected pages")
+            self.assertNotIn("matching_official_pdf", self.app.run_solution_pages(run["id"]))
+
     def test_full_response_assessment_skips_separate_point_reader(self):
         output = self.root / "invented"
         output.mkdir()
         (output / "numbered.md").write_text(fixtures.NUMBERED_EXAM)
-        self.app = fixtures.UIApp(self.root, exam_output=output)
+        cache = self.root / "shared-solutions"
+        self.app = fixtures.UIApp(self.root, exam_output=output, shared_solution_cache=cache)
         self.app._request_limiter = auto_advance_limiter()
         self.exam_id = self.app.state()["exams"][0]["id"]
         run, _ = fixtures.NumberedGroupUIWorkflowTests.solve(self)
@@ -96,6 +112,7 @@ class JointMarkingUITests(test_ui.UITestCase):
                     {"run_id": run["id"], "model": grader.model, "solution_pdf": True}))
             prepare.assert_called_once()
             self.assertTrue(prepare.call_args.kwargs["combined"])
+            self.assertEqual(prepare.call_args.kwargs["shared_cache"], cache)
             separate.assert_not_called()
             saved = self.app.assessment_store.get(job["assessment_id"])
             self.assertEqual(saved["printed_marking"]["batches"][0]["api_calls"], int(not reuse))

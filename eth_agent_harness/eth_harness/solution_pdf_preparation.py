@@ -117,6 +117,16 @@ def expected_solution_filename(run, filename_map=None):
     return "Exam_" + match.group(1) + "_sol.pdf"
 
 
+def matching_solution_pdf(run, library, filename_map=None):
+    """Look up the configured official filename without opening the PDF."""
+    filename = expected_solution_filename(run, filename_map)
+    matches = [item for item in library.catalog() if item["filename"].casefold() == filename.casefold()]
+    if len(matches) != 1 or (filename_map and run["exam_filename"] in filename_map
+                             and matches[0]["filename"] != filename):
+        raise HarnessError("The matching official solution PDF is missing or ambiguous in the configured exams folder.")
+    return matches[0]
+
+
 def _inventory(run):
     document = validate_questions(run.get("solver_questions"))
     return [{field: item[field] for field in ("question_id", "problem", "subproblem")}
@@ -312,6 +322,39 @@ def _write_bytes(directory, name, raw):
             pass
 
 
+def _map_for_document(entry, key, document, inventory, policy):
+    source = validate_document(entry.get("document") if isinstance(entry, dict) else None)
+    if source["sha256"] != document["sha256"] or source["page_count"] != document["page_count"]:
+        raise HarnessError("The saved preparation belongs to a different solution PDF.")
+    entry = _validate_entry(entry, key, source, inventory, policy)
+    # Identical PDFs in different catalogs have different local IDs.
+    return {**entry, "document": document}
+
+
+class SharedSolutionMapStore(MarkdownSplitStore):
+    """One validated, candidate-independent preparation per key across workspaces."""
+
+    def __init__(self, area):
+        self.area = Path(os.path.abspath(area))
+
+    def resolve(self, key, document, inventory, create, *, policy):
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise HarnessError("Invalid shared solution preparation key.")
+        with self._locked(key) as directory:
+            name = key + ".json"
+            entry = _read_json(directory, name)
+            if entry is not None:
+                return _map_for_document(entry, key, document, inventory, policy), True
+            entry = _validate_entry(create(), key, document, inventory, policy)
+            self._write(directory, name, entry)
+            return entry, False
+
+    def seed(self, key, document, inventory, entry, *, policy):
+        """Publish a previously frozen preparation without replacing an existing one."""
+        _, reused = self.resolve(key, document, inventory, lambda: entry, policy=policy)
+        return not reused
+
+
 class SolutionPdfMapStore(MarkdownSplitStore):
     """Private cached crops, with serialized creation and atomic manifest writes."""
 
@@ -340,17 +383,28 @@ class SolutionPdfMapStore(MarkdownSplitStore):
                 for image in opened:
                     image.close()
 
-    def resolve(self, key, document, inventory, create, *, policy=POLICY):
+    def resolve(self, key, document, inventory, create, *, policy=POLICY, shared_cache=None, bound=False):
         try:
+            shared = SharedSolutionMapStore(shared_cache) if shared_cache is not None else None
+            if shared and shared.area == self.area:
+                shared = None
             with self._locked(key) as directory:
                 name = key + ".json"
                 saved = _read_json(directory, name)
                 if saved is not None:
-                    return _validate_entry(saved, key, document, inventory, policy), True
-                entry = _validate_entry(create(), key, document, inventory, policy)
+                    entry = _map_for_document(saved, key, document, inventory, policy)
+                    if shared:
+                        shared.seed(key, document, inventory, entry, policy=policy)
+                    return entry, True
+                if bound:
+                    raise HarnessError("The saved official solution split is unavailable.")
+                if shared:
+                    entry, reused = shared.resolve(key, document, inventory, create, policy=policy)
+                else:
+                    entry, reused = _validate_entry(create(), key, document, inventory, policy), False
                 self._artifacts(entry)
                 self._write(directory, name, entry)
-                return entry, False
+                return entry, reused
         except HarnessError:
             raise
         except (OSError, UnicodeError, ValueError, TypeError, KeyError):
@@ -425,20 +479,17 @@ def _split_legacy(library, document, groups, client, progress):
     return selected, page_images, calls
 
 
-def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, *, filename_map=None, combined=False):
+def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, *, filename_map=None, combined=False,
+                             shared_cache=None):
     """Split the matching PDF, bind problem crops to answers, return metadata only."""
     StructuredAnswerAdapter().adapt(run)
     identifier, digest = _identity(run)
     inventory = _inventory(run)
     groups = _groups(inventory)
     assignments = _answer_assignments(run, inventory, groups)
-    filename = expected_solution_filename(run, filename_map)
-    explicit = filename_map is not None and run["exam_filename"] in filename_map
-    matches = [item for item in library.catalog() if item["filename"].casefold() == filename.casefold()]
-    if len(matches) != 1:
-        raise HarnessError("The matching official solution PDF is missing or ambiguous in the configured exams folder.")
-    document = validate_document(library.document(matches[0]["id"]))
-    if (document["filename"] != filename if explicit else document["filename"].casefold() != filename.casefold()):
+    matched = matching_solution_pdf(run, library, filename_map)
+    document = validate_document(library.document(matched["id"]))
+    if document["id"] != matched["id"] or document["filename"] != matched["filename"]:
         raise HarnessError("The selected official solution PDF changed before preparation.")
     bindings = _RunBindings(root)
     previous = None
@@ -460,8 +511,6 @@ def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, 
         raise HarnessError("This run is already bound to a different official solution snapshot.")
 
     def create():
-        if previous is not None:
-            raise HarnessError("The saved official solution split is unavailable.")
         client = client_factory()
         model = getattr(client, "model", None)
         if not bounded_text(model, 512):
@@ -495,7 +544,8 @@ def prepare_run_solution_pdf(root, run, library, client_factory, progress=None, 
             entry["printed_marking"] = marking
         return entry
 
-    entry, reused = SolutionPdfMapStore(root).resolve(key, document, inventory, create, policy=policy)
+    entry, reused = SolutionPdfMapStore(root).resolve(key, document, inventory, create, policy=policy,
+                                                       shared_cache=shared_cache, bound=previous is not None)
     try:
         with bindings._locked(identifier) as directory:
             existing = _read_json(directory, identifier + ".json")

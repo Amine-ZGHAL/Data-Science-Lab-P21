@@ -63,6 +63,21 @@ class QuestionControlHTTPTests(fixtures.UITestCase):
                 "job_id": self.job_id, "control_id": "b" * 32, "action": "restart", "revision": 0})[0], 400)
         action.assert_not_called()
 
+    def test_accept_received_requires_an_authenticated_request_scoped_action(self):
+        payload = {"job_id": self.job_id, "control_id": "b" * 32, "action": "accept_received",
+                   "request_id": "c" * 32, "revision": 1}
+        with patch.object(self.app._question_controls, "action") as action:
+            for invalid in ({k: v for k, v in payload.items() if k != "request_id"},
+                            {**payload, "request_id": "untrusted/path"}, {**payload, "action": "stop"}):
+                self.assertEqual(self.request("/api/question-control", "POST", invalid)[0], 400)
+            self.assertEqual(self.request("/api/question-control", "POST", payload, authenticated=False)[0], 400)
+            action.assert_not_called()
+            self.assertEqual(self.request("/api/question-control", "POST", payload)[0], 200)
+            action.assert_called_once()
+            args, kwargs = action.call_args
+            self.assertEqual(args[:4], (self.job_id, payload["control_id"], "accept_received", 1))
+            self.assertEqual(args[4] if len(args) == 5 else kwargs["request_id"], payload["request_id"])
+
     def test_unexpected_exception_returns_no_private_diagnostic(self):
         with patch.object(self.app._question_controls, "action", side_effect=RuntimeError("invented-private-sentinel")):
             status, _, body = self.request("/api/question-control", "POST", {

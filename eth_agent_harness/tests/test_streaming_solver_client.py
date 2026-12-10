@@ -5,6 +5,8 @@ import json
 import unittest
 
 from eth_harness.client import API_HOST, BASE_URL, ClientError, EmptyAnswerError, SwissClient
+from eth_harness.question_controls import request_group_scope
+from eth_harness.storage import HarnessError
 import test_streaming_client
 from test_streaming_client import chunk, event
 
@@ -20,7 +22,7 @@ class FullSolverStreamTests(unittest.TestCase):
     def complete(self, max_tokens=None):
         return self.client.complete_stream(self.messages, max_tokens=max_tokens)
 
-    def test_full_final_content_and_usage_require_terminal_stop_and_done(self):
+    def test_normal_stream_preserves_final_content_and_usage(self):
         body = (event(chunk(reasoning_content="private invented reasoning"))
                 + event(chunk("Invented ")) + event(chunk("answer", finish="stop", tool_calls=[]))
                 + event({"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 9,
@@ -94,7 +96,7 @@ class FullSolverStreamTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "invalid_fields")
                 self.assert_closed_once()
 
-    def test_usage_trailer_cannot_replace_stop_or_done(self):
+    def test_visible_answer_and_usage_survive_missing_terminal_markers(self):
         trailer = {"object": "chat.completion.chunk", "choices": [
             {"index": 0, "delta": {}, "finish_reason": None}],
             "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
@@ -103,9 +105,10 @@ class FullSolverStreamTests(unittest.TestCase):
                 self.factory.reset_mock()
                 self.set_stream(event(chunk("Invented answer", finish="stop" if has_stop else None))
                                 + event(trailer) + (DONE if has_done else b""))
-                with self.assertRaises(ClientError) as caught:
-                    self.complete()
-                self.assertEqual(caught.exception.code, "incomplete_stream")
+                result = self.complete()
+                self.assertEqual(result.content, "Invented answer")
+                self.assertEqual(result.finish_reason, "stop" if has_stop else "stream_interrupted")
+                self.assertEqual((result.input_tokens, result.output_tokens), (11, 7))
                 self.assert_closed_once()
 
     def test_wire_matches_nonstreaming_payload_except_stream_and_uses_same_unlimited_tls_transport(self):
@@ -131,19 +134,29 @@ class FullSolverStreamTests(unittest.TestCase):
         self.assertEqual(payload, self.client._completion_payload(self.messages, 100_000_000, stream=True))
         self.assertNotIn("stream_options", payload)
 
-    def test_partial_python_text_never_returns_before_both_terminal_markers(self):
-        for body in (event(chunk("<python>print(7)</python>")),
-                     event(chunk("<python>print(7)</python>", finish="stop")),
-                     event(chunk("<python>print(7)</python>")) + DONE,
-                     event(chunk("<python>print(7)")) + DONE):
-            with self.subTest(body_bytes=len(body)):
+    def test_no_visible_answer_is_returned_from_unfinished_stream(self):
+        for body in (b"", DONE, event(chunk("   ")),
+                     event(chunk(reasoning_content="private reasoning")) + DONE):
+            with self.subTest(body=body):
                 self.factory.reset_mock()
                 self.set_stream(body)
                 with self.assertRaises(ClientError) as caught:
                     self.complete()
                 self.assertEqual(caught.exception.code, "incomplete_stream")
-                self.assertNotIn("print", str(caught.exception))
+                self.assertNotIn("private reasoning", str(caught.exception))
                 self.assert_closed_once()
+
+    def test_final_valid_content_event_is_kept_at_eof_without_blank_line(self):
+        self.set_stream(event(chunk("Invented ")) + event(chunk("answer")).rstrip(b"\n"))
+        result = self.complete()
+        self.assertEqual((result.content, result.finish_reason), ("Invented answer", "stream_interrupted"))
+        self.assert_closed_once()
+
+    def test_torn_final_frame_contributes_no_text(self):
+        self.set_stream(event(chunk("visible")) + b'data: {"choices":[{"delta":{"content":"private')
+        result = self.complete()
+        self.assertEqual((result.content, result.finish_reason), ("visible", "stream_interrupted"))
+        self.assert_closed_once()
 
     def test_empty_and_reasoning_only_terminal_streams_keep_only_safe_usage(self):
         for reasoning in (None, "private invented reasoning"):
@@ -194,7 +207,7 @@ class FullSolverStreamTests(unittest.TestCase):
         for value, code in cases:
             with self.subTest(code=code):
                 self.factory.reset_mock()
-                self.set_stream(event(value) + DONE)
+                self.set_stream(event(chunk("visible prefix")) + event(value) + DONE)
                 with self.assertRaises(ClientError) as caught:
                     self.complete()
                 self.assertEqual(caught.exception.code, code)
@@ -221,20 +234,42 @@ class FullSolverStreamTests(unittest.TestCase):
         for body in invalid:
             with self.subTest(case=invalid.index(body)):
                 self.factory.reset_mock()
-                self.set_stream(body + DONE)
+                self.set_stream(event(chunk("visible prefix")) + body + DONE)
                 with self.assertRaises(ClientError) as caught:
                     self.complete()
                 self.assertNotIn("private", str(caught.exception))
                 self.assert_closed_once()
 
-    def test_interrupted_body_keeps_typed_transport_failure_and_closes_connection(self):
-        self.response.readline.side_effect = [*event(chunk("<python>print(7)</python>")).splitlines(keepends=True),
+    def test_body_disconnect_preserves_only_received_visible_content(self):
+        self.response.readline.side_effect = [*event(chunk("visible", reasoning_content="private")).splitlines(keepends=True),
+                                              http.client.IncompleteRead(b"private body")]
+        result = self.complete()
+        self.assertEqual((result.content, result.finish_reason), ("visible", "stream_interrupted"))
+        self.assert_closed_once()
+
+    def test_body_disconnect_without_answer_keeps_typed_transport_failure(self):
+        self.response.readline.side_effect = [*event(chunk(reasoning_content="private reasoning")).splitlines(keepends=True),
                                             http.client.IncompleteRead(b"private body")]
         with self.assertRaises(ClientError) as caught:
             self.complete()
         self.assertEqual((caught.exception.code, caught.exception.transport_error, caught.exception.transport_phase),
                          ("connection_error", "incomplete_response_body", "read_body"))
         self.assertNotIn("private", str(caught.exception))
+        self.assert_closed_once()
+
+    def test_explicit_cancellation_cannot_return_a_received_answer_prefix(self):
+        lines = iter(event(chunk("discard this prefix")).splitlines(keepends=True))
+        with request_group_scope() as group:
+            def readline():
+                line = next(lines, None)
+                if line is not None:
+                    return line
+                group.abort()
+                return b""
+
+            self.response.readline.side_effect = readline
+            with self.assertRaises(HarnessError):
+                self.complete()
         self.assert_closed_once()
 
     def test_wrong_content_type_does_not_read_provider_body(self):

@@ -7,7 +7,10 @@ marks is separate from judging work and never changes the saved solver run.
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
+import json
 import math
+from pathlib import Path
 import time
 
 from .exam_scoring import validate_inventory
@@ -15,6 +18,8 @@ from .grading_contracts import (bounded_text, validate_case, validate_materials,
                                 validate_rubric, valid_question_id)
 from .grading_pipeline import _TrackedClient
 from .grading_strategies import _complete_json
+from .image_assets import validate_image_snapshots
+from .markdown_split_store import MarkdownSplitStore
 from .storage import HarnessError, finite_number, valid_id
 from .structured_exams import _question_text, validate_questions
 
@@ -101,6 +106,9 @@ def validate_marking(marking):
     joint = marking["policy"] == JOINT_POLICY
     for index, batch in enumerate(marking["batches"]):
         fields = BATCH_FIELDS | ({"source_kinds"} if marking["policy"] != LEGACY_POLICY else set())
+        reused = marking["policy"] == POLICY and isinstance(batch, dict) and batch.get("reused") is True
+        if reused:
+            fields = fields | {"reused"}
         if (not isinstance(batch, dict) or set(batch) != fields
                 or not valid_id(batch["batch_id"]) or batch["batch_id"] in batches
                 or not isinstance(batch["status"], str) or batch["status"] not in {"read", "needs_review", "failed"}
@@ -123,8 +131,8 @@ def validate_marking(marking):
             raise HarnessError("Duplicate or excessive saved printed marking targets.")
         questions.update(identifiers)
         batches.add(batch["batch_id"])
-        if joint:
-            if ((index and batch["api_calls"] != 0)
+        if joint or reused:
+            if (((reused or index) and batch["api_calls"] != 0)
                     or (batch["api_calls"] == 0 and (batch["latency_seconds"] != 0
                                                      or any(v != 0 for v in batch["usage"].values())))
                     or batch["status"] != marking_status(response)
@@ -286,12 +294,86 @@ def _source_groups(run, cases, inventory, questions):
     return result
 
 
-def prepare_marking(run, materials, cases, inventory, client, *, progress=None, questions=None):
+class _PrintedMarkingStore(MarkdownSplitStore):
+    """Share just the source reader's validated response across assessments."""
+
+    def __init__(self, shared_cache):
+        self.area = Path(shared_cache).absolute() / "printed_marking"
+
+    def resolve(self, source, expected, read):
+        from .solution_pdf_preparation import _read_json
+        key = hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False,
+                                        separators=(",", ":")).encode()).hexdigest()
+        with self._locked(key) as directory:
+            name = key + ".json"
+            entry = _read_json(directory, name)
+            if entry is not None:
+                if not isinstance(entry, dict) or set(entry) != {"key", "response"} or entry["key"] != key:
+                    raise HarnessError("Invalid saved printed marking preparation.")
+                return _response(entry["response"], expected), True
+            response = read()
+            if response is not None:
+                self._write(directory, name, {"key": key, "response": response})
+            return response, False
+
+
+def _read_marking_group(run, batch, maxima, client, store):
+    targets = batch["questions"]
+    expected = [item["question_id"] for item in targets]
+    data = {"page_group": batch["label"], "questions": targets, "question_sources": batch["question_sources"],
+            "reference_solutions": batch["reference_solutions"]}
+    tracked = _TrackedClient(client)
+    elapsed = 0
+
+    def read():
+        nonlocal elapsed
+        started = time.monotonic()
+        try:
+            return _complete_json(tracked, MARKING_SYSTEM, data, None, validate=lambda value: _response(value, expected),
+                                  images=images, reference_images=references)
+        except Exception:
+            return None
+        finally:
+            elapsed = round(time.monotonic() - started, 4)
+
+    reused = False
+    try:
+        images = validate_image_snapshots(_images(batch["images"]))
+        references = validate_image_snapshots(_images(batch["reference_images"]))
+    except HarnessError:
+        response = None
+    else:
+        if store is None:
+            response = read()
+        else:
+            def image_keys(snapshots):
+                return [{k: image[k] for k in ("path", "sha256", "mime_type")} for image in snapshots]
+
+            source = {"policy": POLICY, "prompt": MARKING_SYSTEM, "exam_sha256": run.get("exam_sha256"),
+                      "data": data, "images": image_keys(images), "reference_images": image_keys(references),
+                      "max_points": [maxima[question_id] for question_id in expected]}
+            response, reused = store.resolve(source, expected, read)
+    if response is None:
+        response, status = _failed(targets), "failed"
+    else:
+        by_id = {item["question_id"]: item for item in response["questions"]}
+        response["questions"] = [by_id[question_id] for question_id in expected]
+        status = marking_status(response)
+    kinds = [name for name, field in zip(SOURCE_KINDS, ("question_sources", "images", "reference_solutions", "reference_images"))
+             if batch[field]]
+    result = {"batch_id": batch["id"], "source_kinds": kinds, "status": status, **response,
+              "usage": dict(tracked.usage), "api_calls": tracked.api_calls, "latency_seconds": elapsed}
+    if reused:
+        result["reused"] = True
+    return result
+
+
+def prepare_marking(run, materials, cases, inventory, client, *, progress=None, questions=None, shared_cache=None):
     """Read each whole problem's official sources, then enrich detached inputs.
 
     Existing rubrics win. Missing maxima preserve the usual provisional fallback;
     unsupported rules are exposed for review rather than converted to invented
-    criteria. No output-token cap, automatic retry, file read or key access occurs.
+    criteria. A configured private cache shares successful source reads across runs.
     """
     detached = deepcopy({"materials": materials, "cases": cases, "inventory": inventory, "marking": None})
     if inventory is None:
@@ -303,30 +385,12 @@ def prepare_marking(run, materials, cases, inventory, client, *, progress=None, 
     batches = _source_groups(run, detached["cases"], detached["inventory"], questions)
     if not batches:
         return detached
+    store = _PrintedMarkingStore(shared_cache) if shared_cache is not None else None
+    maxima = {item["question_id"]: item["max_points"] for item in detached["inventory"]}
     for index, batch in enumerate(batches, 1):
-        targets = batch["questions"]
-        kinds = [name for name, field in zip(SOURCE_KINDS, ("question_sources", "images", "reference_solutions", "reference_images"))
-                 if batch[field]]
         if progress:
             progress(f"Reading printed points: problem group {index} of {len(batches)}")
-        tracked, started = _TrackedClient(client), time.monotonic()
-        try:
-            response = _complete_json(tracked, MARKING_SYSTEM,
-                                      {"page_group": batch["label"], "questions": targets,
-                                       "question_sources": batch["question_sources"],
-                                       "reference_solutions": batch["reference_solutions"]}, None,
-                                      validate=lambda value: _response(value, [item["question_id"] for item in targets]),
-                                      images=_images(batch["images"]),
-                                      reference_images=_images(batch["reference_images"]))
-            by_id = {item["question_id"]: item for item in response["questions"]}
-            response["questions"] = [by_id[item["question_id"]] for item in targets]
-            status = marking_status(response)
-        except Exception:
-            response, status = _failed(targets), "failed"
-        saved = {"batch_id": batch["id"], "source_kinds": kinds, "status": status, **response,
-                 "usage": dict(tracked.usage), "api_calls": tracked.api_calls,
-                 "latency_seconds": round(time.monotonic() - started, 4)}
-        marking["batches"].append(saved)
+        marking["batches"].append(_read_marking_group(run, batch, maxima, client, store))
     labels = {batch["id"]: batch["label"] for batch in batches}
     return _apply_marking(detached, marking, labels)
 

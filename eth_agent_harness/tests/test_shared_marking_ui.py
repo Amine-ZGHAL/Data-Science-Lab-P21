@@ -98,11 +98,84 @@ class SharedMarkingUITests(RunSolutionsFixtures):
         self.solver_calls = deepcopy(self.solver.calls)
         self.initial_run = deepcopy(self.run)
 
-    def assess(self, client):
+    def assess(self, client, *, run_id=None, materials=None):
+        request = {"run_id": run_id or self.run_id, "model": client.model}
+        if materials is not None:
+            request["materials"] = materials
         with patch("eth_harness.__main__.make_client", return_value=client) as factory:
-            self.finish(self.app, self.app.start_exam_assessment({"run_id": self.run_id, "model": client.model}))
+            job = self.finish(self.app, self.app.start_exam_assessment(request))
         factory.assert_called_once_with(self.root, "grader", model=client.model)
-        return self.app.assessment_store.for_run(self.run)["assessments"][0]
+        return self.app.assessment_store.get(job["assessment_id"])
+
+    def test_grade_exam_reuses_manual_solution_pages_for_other_answers_and_preserves_their_rubric(self):
+        self.app.shared_solution_cache = self.root / "shared-solutions"
+        materials = self.materials()
+        supplied = {"id": "printed_points", "description": "Award for the given method.", "max_points": 2}
+        materials[0]["rubric"] = [supplied]
+        first_grader = SharedGrader()
+        first = self.assess(first_grader, materials=materials)
+        markdown, _ = markdown_fixtures.synthetic_exam(1)
+        second_run = markdown_fixtures.MarkdownRunTests.record(self, markdown)
+        solver = markdown_fixtures.ProblemClient({"1": completed(markdown_fixtures.answer_response(answer="SECOND_CANDIDATE"))})
+        run_markdown(self.app.exam_store, second_run, solver, self.splitter)
+        self.app.save_run_solution_pages({"run_id": second_run["id"], "document_id": self.document_id,
+            "assignments": self.app.run_solution_pages(self.run_id)["assignments"]})
+        second_grader = SharedGrader()
+        updated = deepcopy(materials)
+        updated[0]["rubric"][0]["description"] = "Check the stated method and its units."
+        second = self.assess(second_grader, run_id=second_run["id"], materials=updated)
+
+        self.assertEqual((len(first_grader.marking_calls), len(second_grader.marking_calls)), (1, 0))
+        self.assertEqual((len(first_grader.calls), len(second_grader.calls)), (6, 6))
+        self.assertEqual((first["status"], second["status"]), ("complete", "complete"))
+        self.assertEqual(first["exam_score"], second["exam_score"])
+        self.assertEqual(first["cases"][0]["rubric"], [supplied])
+        self.assertEqual(second["cases"][0]["rubric"], updated[0]["rubric"])
+        self.assertIn("SECOND_CANDIDATE", str(second_grader.calls))
+        marking = second["printed_marking"]["batches"][0]
+        self.assertEqual((marking["api_calls"], marking["latency_seconds"], marking["usage"]),
+                         (0, 0, {"input_tokens": 0, "output_tokens": 0}))
+        manifests = list(self.app.shared_solution_cache.rglob("*.json"))
+        self.assertTrue(manifests)
+        for file in manifests:
+            data = file.read_text()
+            self.assertNotIn("CANDIDATE_ONLY", data)
+            self.assertNotIn("SECOND_CANDIDATE", data)
+
+    def test_grade_exam_rereads_changed_pages_and_reference_text(self):
+        self.app.shared_solution_cache = self.root / "shared-solutions"
+        original = self.assess(SharedGrader(), materials=self.materials())
+        self.app.save_run_solution_pages({"run_id": self.run_id, "document_id": self.document_id,
+            "assignments": [{"answer_id": answer["id"], "pages": [2]} for answer in self.run["answers"]]})
+        grader = SharedGrader()
+        edited = self.assess(grader, materials=self.materials())
+        self.assertEqual(len(grader.marking_calls), 1)
+        self.assertNotEqual(original["cases"][0]["reference_images"], edited["cases"][0]["reference_images"])
+        materials = self.materials()
+        materials[0]["reference_solution"] = "Official erratum for the invented example."
+        other = SharedGrader()
+        self.assess(other, materials=materials)
+        self.assertEqual(len(other.marking_calls), 1)
+        self.assess(other, materials=materials)
+        self.assertEqual(len(other.marking_calls), 1)
+
+    def test_failed_printed_points_read_is_retried_on_next_individual_assessment(self):
+        self.app.shared_solution_cache = self.root / "shared-solutions"
+        failing = SharedGrader()
+        complete = failing.complete_json
+
+        def fail_preparation(messages, *args, **kwargs):
+            if is_marking(messages):
+                raise ClientError("INVENTED_MARKING_FAILURE")
+            return complete(messages, *args, **kwargs)
+
+        with patch.object(failing, "complete_json", side_effect=fail_preparation):
+            first = self.assess(failing)
+        self.assertEqual(first["printed_marking"]["batches"][0]["status"], "failed")
+        recovered = SharedGrader()
+        self.assertEqual(self.assess(recovered)["status"], "complete")
+        self.assertEqual(len(recovered.marking_calls), 1)
+        self.assertEqual(self.assess(recovered)["printed_marking"]["batches"][0]["api_calls"], 0)
 
     def test_markdown_solution_pdf_points_are_read_before_votes_and_used_for_actual_partial_credit(self):
         client = SharedGrader()

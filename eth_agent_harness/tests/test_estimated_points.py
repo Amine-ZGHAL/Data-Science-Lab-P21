@@ -202,6 +202,43 @@ class EstimatedPointsTests(unittest.TestCase):
             prepare_grouped_scoring(*inputs, client)
         self.assertEqual(client.calls, [])
 
+    def test_automatic_estimation_requires_finished_official_grades_and_known_totals(self):
+        from eth_harness.estimated_points import can_auto_group
+        def assessment(**kwargs):
+            _, materials, cases, inventory, marking = fixture(**kwargs)
+            return dict(status="complete", materials=materials, cases=cases,
+                        grading_context={"inventory": inventory}, printed_marking=marking,
+                        results=[dict(status="needs_review", verdict="incorrect",
+                                      question_id=c["question_id"]) for c in cases])
+        self.assertTrue(can_auto_group(assessment()))
+        self.assertFalse(can_auto_group(assessment(parent=None)))
+        self.assertFalse(can_auto_group(assessment(supported=False)))
+        self.assertFalse(can_auto_group(assessment(missing=True)))
+        for changes in (dict(kind="test"), dict(status="running"), dict(results=[]), dict(grouped_scoring={})):
+            self.assertFalse(can_auto_group(dict(assessment(), **changes)))
+        for changes in (dict(verdict="unassessable"), dict(status="failed"), dict(question_id="wrong")):
+            record = assessment()
+            record["results"][0].update(changes)
+            self.assertFalse(can_auto_group(record))
+        record = assessment()
+        record["cases"][0].update(reference_images=[], reference_solution="")
+        self.assertFalse(can_auto_group(record))
+
+    def test_automatic_estimation_skips_unknown_totals_in_a_mixed_exam(self):
+        inputs = fixture()
+        material = dict(answer_id="other", question="Another question", rubric=[], reference_solution="Key")
+        inputs[1].append(material)
+        inputs[2].append(dict(question_id="other", question="Another question", context="",
+                              answer={"text": "A", "selected_option": None}, rubric=[], reference_solution="Key"))
+        inputs[3].append(dict(question_id="other_q", answer_id="other", problem="2", subproblem="",
+                              max_points=None, rubric_max_points=None, solver_status="ok"))
+        client = StreamingClient(proposal())
+        result = prepare_grouped_scoring(*inputs, client, known_totals_only=True)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(len(result["grouped_scoring"]["groups"]), 1)
+        self.assertEqual(result["materials"][-1], material)
+        self.assertIsNone(result["inventory"][-1]["max_points"])
+
     def test_preflight_and_detachment(self):
         inputs = fixture()
         assessment = {"materials": inputs[1], "cases": inputs[2], "grading_context": {"inventory": inputs[3]},

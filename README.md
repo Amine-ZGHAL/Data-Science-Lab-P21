@@ -71,8 +71,11 @@ not establish that the content is correct.
 Older runs, manually attached pages and runs without automatic solution PDF
 matching keep the existing grader pass to read printed marks by problem.
 Explicit maxima become numeric grading criteria. Supplied rubrics are preserved. If no official
-points are known, provisional equal weighting is available. Partially known point
-allocations keep scores incomplete, and conflicting allocations make them unavailable.
+points are known, provisional equal weighting is available. After official-solution
+grading, the grader automatically splits eligible known problem totals when subpart
+weights are missing. A separate provisional score preserves the original grades
+and labels estimated weights. Unresolved or conflicting allocations can still
+prevent an exam percentage.
 A problem total is never copied to every subpart. Reading details and warnings are saved with
 the assessment. Start a new assessment to use this on an older run or after
 attaching solution pages. Existing assessments and retries keep their frozen materials.

@@ -8,7 +8,7 @@ from .preparation_diagnostics import preparation_status
 
 FROZEN_FIELDS = ("exam_id", "exam_title", "exam_filename", "exam_sha256", "exam_markdown",
                  "model", "budget", "reasoning_effort", "solver_pipeline", "python_settings",
-                 "python_policy", "solver_input_policy", "answer_selection",
+                 "python_policy", "solver_input_policy", "answer_selection", "plan_verify",
                  "answer_formatting_policy", "formatter_model", "requested_subquestion_policy", "course_retrieval")
 
 
@@ -46,7 +46,7 @@ def validate_unfinished_preparation(parent, child):
                    ("markdown_split", "question_preparation", "structuring_model",
                     "subquestion_plan", "subquestion_preparation", "subquestion_structuring_model"))
             or any(child.get(field) for field in
-                   ("answers", "markdown_results", "answer_selection_results", "grade_history",
+                   ("answers", "markdown_results", "answer_selection_results", "plan_verify_results", "grade_history",
                     "markdown_question_images", "question_images", "markdown_preflight_error"))
             or any(field in child for field in
                    ("solver_questions", "markdown_answer_questions", "markdown_question_statuses"))

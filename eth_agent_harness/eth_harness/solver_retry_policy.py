@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .python_solver import CLIENT_ERROR_CODES, PYTHON_SOLVER_POLICIES
+from .python_solver import CLIENT_ERROR_CODES, PYTHON_SOLVER_POLICIES, usable_solver_finish
 from .storage import HarnessError
 
 
@@ -22,6 +22,7 @@ _MESSAGES = {
     "The model returned reasoning without a final answer. No retry was attempted.": "empty_answer",
     "The model completed the request with an empty final answer. No retry was attempted.": "empty_answer",
     "The model reached an output limit before returning a final answer. The service's output and context limits still apply. No retry was attempted.": "output_limit",
+    "Expected PASS or a numbered list of issues.": "invalid_review",
     "The solver returned an empty answer. No formatting request was sent.": "empty_answer",
     "Model refused the request or content was filtered.": "refused",
     "API returned invalid JSON.": "invalid_json",
@@ -82,6 +83,10 @@ def failure_diagnostic(part):
         status = int(match.group(1))
         return {"code": "http_504" if status == 504 else "http_error", "stage": stage, "http_status": status}
     code = _MESSAGES.get(error, "unknown") if isinstance(error, str) else "unknown"
+    if (code == "unknown" and stage == "solver" and isinstance(metrics, dict)
+            and isinstance(metrics.get("policy"), str) and metrics["policy"] in PYTHON_SOLVER_POLICIES
+            and metrics.get("error_code") == "invalid_review"):
+        code = "invalid_review"
     if isinstance(error, str) and _TIMEOUT.fullmatch(error):
         code = "timeout"
     return {"code": code, "stage": stage, "http_status": None}
@@ -187,7 +192,7 @@ def _current_group_state(run, identifier, part):
                 if not isinstance(request, dict):
                     invalid = True
                 elif request.get("status") == "ok":
-                    if (request.get("finish_reason") == "stop"
+                    if (usable_solver_finish(request)
                             and isinstance(request.get("raw_response"), str)
                             and request["raw_response"].strip()):
                         protected = True
@@ -343,7 +348,8 @@ def continuous_retry_candidates(run, *, recovery_targets=None):
                 and type(part.get("api_calls")) is int and part["api_calls"] == 0
                 and part.get("answers", []) == [] and part.get("raw_response", "") == ""
                 and not part.get("solver_request") and not part.get("formatting")
-                and identifier not in run.get("answer_selection_results", {}))
+                and identifier not in run.get("answer_selection_results", {})
+                and identifier not in run.get("plan_verify_results", {}))
 
     result = []
     for question in questions:
@@ -469,7 +475,8 @@ def unattempted_retry_candidates(run):
     for question in questions:
         identifier = question["id"]
         affected = retry_affected_ids(run, identifier)
-        if any((target in parts and not structures.get(target, {}).get("canonical_pending_wrapper"))
+        if any(target in run.get("plan_verify_results", {})
+               or (target in parts and not structures.get(target, {}).get("canonical_pending_wrapper"))
                or (target in checkpoints and not structures.get(target, {}).get("empty_selection_checkpoint"))
                for target in affected):
             continue

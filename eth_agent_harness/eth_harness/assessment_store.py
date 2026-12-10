@@ -440,8 +440,11 @@ class AssessmentStore:
                 or parent["exam_sha256"] != run["exam_sha256"]
                 or not can_group(parent)):
             raise HarnessError("Select a finished assessment with unresolved point allocations and saved answers.")
+        history = self.for_run(run)
+        if history.get("warnings"):
+            raise HarnessError("Check unreadable assessment history before estimating point allocations.")
         if any(child.get("parent_id") == identifier and child.get("grouped_scoring") is not None
-               for child in self.for_run(run)["assessments"]):
+               for child in history["assessments"]):
             raise HarnessError("This assessment already has a saved point-resolution child; use that assessment.")
         if run.get("execution_mode") == "markdown_subquestions":
             from .solver_retry_policy import continuous_retry_candidates
@@ -449,22 +452,25 @@ class AssessmentStore:
                 raise HarnessError("Finish recoverable solver work before freezing parent-level point allocations.")
         return parent
 
-    def resolve_points(self, identifier, run, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY):
+    def resolve_points(self, identifier, run, pipeline, progress=None, *, concurrency=MAX_ANSWER_CONCURRENCY,
+                       known_totals_only=False):
         """Freeze estimated allocations, then grade only the affected parent groups.
 
-        This explicit transition never modifies solver answers or old grades.
+        This transition never modifies solver answers or old grades.
         Unaffected cases, grades, images and marking evidence remain unchanged.
         """
-        from .estimated_points import prepare_grouped_scoring
+        from .estimated_points import can_auto_group, prepare_grouped_scoring
         self._validate_concurrency(concurrency)
         parent = self.point_resolution_source(identifier, run)
+        if known_totals_only and not can_auto_group(parent):
+            raise HarnessError("Automatic allocation requires completed grades and known problem totals.")
         if (pipeline.client.model != parent["model"]
                 or getattr(pipeline, "prompt_version", PROMPT_VERSION) != parent["prompt_version"]
                 or pipeline.budget != parent["budget"]):
             raise HarnessError("Point resolution must retain the saved grader and grading method.")
         prepared = prepare_grouped_scoring(run, parent["materials"], parent["cases"],
                                           parent["grading_context"]["inventory"], parent.get("printed_marking"),
-                                          pipeline.client, progress=progress)
+                                          pipeline.client, progress=progress, known_totals_only=known_totals_only)
         grouped = prepared["grouped_scoring"]
         if not grouped or not grouped["groups"]:
             raise HarnessError("No complete parent question has safely resolvable point allocations.")

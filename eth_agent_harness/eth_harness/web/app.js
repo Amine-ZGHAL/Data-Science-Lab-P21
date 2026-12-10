@@ -7,6 +7,8 @@
   const PYTHON_GRADER_MODEL = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017";
   const PYTHON_MODELS = {qwen_python: QWEN_PYTHON_MODEL, deepseek_python: PYTHON_GRADER_MODEL};
   const PYTHON_LABELS = {qwen_python: "Qwen + Python", deepseek_python: "DeepSeek + Python"};
+  const PLAN_VERIFY = "ple-plan-verify-v1";
+  const PLAN_REQUIREMENTS = "Plan + verify requires a Markdown exam and local server support for the selected mode. Change the mode, exam or answer strategy to continue.";
   const state = {
     exams: [], exam: null, run: null, draft: [], dirty: false, saving: false,
     busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false, fullResponse: false,
@@ -17,7 +19,8 @@
     pdfMode: false, canAttachSolutionPages: false, solutionPages: emptyRunSolutionPages(),
     selectedRuns: new Set(), deletingRuns: false, pendingDeleteRuns: [], canDeleteRuns: false,
     canAcceptGraderScore: false, pendingAcceptedScore: null,
-    canPythonSolver: false, canDeepSeekPython: false, canAnswerSelection: false, standardSolverModel: null, standardGraderModel: null,
+    canPythonSolver: false, canDeepSeekPython: false, canAnswerSelection: false, canPlanVerify: false, canPlanVerifyPython: false,
+    standardSolverModel: null, standardGraderModel: null,
     standardReasoningEffort: null, standardReasoningHint: null, courseSelections: new Map(),
     pdf: {documents: [], document: null, solution: null, batches: [], sequence: 0, loading: false, libraryLoaded: false, previewLoading: false, previewVersion: 0, images: [], previewPages: [], dirty: false},
   };
@@ -77,7 +80,7 @@
   }
   function pointResolutionEligible(assessment) {
     return !!assessment && !isTestAssessment(assessment) && assessment.status !== "running" && !assessment.grouped_scoring
-      && assessment.exam_score?.status === "incomplete" && !assessment.exam_score.conflict_count;
+      && !assessment.report_score && assessment.exam_score?.status === "incomplete" && !assessment.exam_score.conflict_count;
   }
   function reasoningLabel(run) { return `Reasoning: ${run?.reasoning_effort || "provider default"}`; }
   function pdfConcurrencyLabel(run) { return Number.isInteger(run?.solver_concurrency) && run.solver_concurrency > 1 ? `Up to ${run.solver_concurrency} simultaneous` : "Sequential requests"; }
@@ -91,9 +94,22 @@
   function pythonSupported(pipeline = $("solver-pipeline").value) { return state.canPythonSolver && (pipeline !== "deepseek_python" || state.canDeepSeekPython) && !!state.exam && !state.exam.structured_questions && state.exam.source_mode !== "pdf_pages"; }
   function selectionSelected() { return $("answer-strategy").value === "three-solver-judge-v1"; }
   function selectionSupported() { return state.canAnswerSelection && !!state.exam && !state.exam.structured_questions && state.exam.source_mode !== "pdf_pages"; }
-  function selectionLabel(run) { return run?.answer_selection?.policy === "three-solver-judge-v1" ? "Three solvers + judge · same solver model · selected answer kept verbatim" : null; }
+  function planVerifySelected() { return $("answer-strategy").value === PLAN_VERIFY; }
+  function planVerifySupported() {
+    if (!state.canPlanVerify || !state.exam || state.exam.structured_questions || state.exam.source_mode === "pdf_pages") return false;
+    return !$("solver-pipeline").value || (state.canPlanVerifyPython && pythonSelected() && pythonSupported());
+  }
+  function pythonLimitUnit() { return planVerifySelected() ? "stage" : selectionSelected() ? "candidate" : "subquestion"; }
+  function selectionLabel(run) {
+    if (run?.plan_verify === PLAN_VERIFY) return "Plan + verify (PLE)";
+    return run?.answer_selection?.policy === "three-solver-judge-v1" ? "Three solvers + judge · same solver model · selected answer kept verbatim" : null;
+  }
   function selectionOptions() {
     if (!$("answer-strategy").value) return {};
+    if (planVerifySelected()) {
+      if (!planVerifySupported()) throw new Error(PLAN_REQUIREMENTS);
+      return {plan_verify: PLAN_VERIFY};
+    }
     if (!selectionSelected() || !selectionSupported()) throw new Error("Three solvers + judge requires a Markdown exam and the updated local server.");
     return {answer_selection: {policy: "three-solver-judge-v1", candidate_count: 3, judge_policy: "same_as_solver", candidate_temperature: 0.7}};
   }
@@ -104,15 +120,21 @@
   function syncSolverModeControls() {
     const python = pythonSelected();
     $("three-solver-option").disabled = !selectionSupported();
+    $("plan-verify-option").disabled = !planVerifySupported();
     $("answer-strategy").disabled = state.loading || state.submitting || state.saving;
     $("answer-selection-settings").hidden = !selectionSelected();
-    $("answer-strategy-note").textContent = !state.canAnswerSelection ? "Three solvers + judge requires the updated local server."
+    $("answer-strategy-note").textContent = planVerifySelected() ? (planVerifySupported()
+      ? window.QuestionControls.planVerifyDescription($("solver-pipeline").value) : PLAN_REQUIREMENTS)
+      : !selectionSelected() ? "One solver answers directly. Plan + verify is available for Markdown runs on an updated server."
+      : !state.canAnswerSelection ? "Three solvers + judge requires the updated local server."
       : !selectionSupported() ? "Choose a Markdown exam for three solvers + judge."
       : "Three independent attempts per numbered subquestion. The judge selects one unchanged; failed candidates remain incomplete until retried.";
     $("qwen-python-option").disabled = !pythonSupported("qwen_python");
     $("deepseek-python-option").disabled = !pythonSupported("deepseek_python");
     $("solver-pipeline").disabled = state.loading || state.submitting || state.saving;
     $("python-settings").hidden = !python;
+    $("python-model-limit-label").textContent = `Maximum model calls per ${pythonLimitUnit()}`;
+    $("python-call-limit-label").textContent = `Maximum Python runs per ${pythonLimitUnit()}`;
     $("solver-mode-tag").textContent = python ? pythonLabel() : "Standard";
     $("solver-model").disabled = python || state.submitting;
     for (const id of ["python-model-limit", "python-call-limit"]) $(id).disabled = !python || state.submitting || state.saving;
@@ -146,7 +168,7 @@
     const max_model_calls = Number(modelValue), max_python_calls = Number(pythonValue);
     if (!modelValue.trim() || !Number.isInteger(max_model_calls) || max_model_calls < 1 || max_model_calls > 100
       || !pythonValue.trim() || !Number.isInteger(max_python_calls) || max_python_calls < 0 || max_python_calls > 100) {
-      throw new Error("Use 1–100 model calls and 0–100 Python runs per subquestion, as whole numbers.");
+      throw new Error(`Use 1–100 model calls and 0–100 Python runs per ${pythonLimitUnit()}, as whole numbers.`);
     }
     return {...payload, model: PYTHON_MODELS[$("solver-pipeline").value], reasoning_effort: null, solver_pipeline: $("solver-pipeline").value, python_settings: {max_model_calls, max_python_calls}};
   }
@@ -161,15 +183,24 @@
     $("python-grader-note").hidden = !python;
     return python;
   }
+  function renderPlanVerifySummary(run) {
+    const container = $("run-plan-verify-summary"); container.replaceChildren();
+    container.hidden = run?.plan_verify !== PLAN_VERIFY;
+    if (container.hidden) return;
+    container.append(element("strong", "", "Plan + verify (PLE)"),
+      element("p", "python-counts", window.QuestionControls.planVerifyCounts(run.plan_verify_counts)),
+      element("p", "field-hint", window.QuestionControls.planVerifyDescription(run.solver_pipeline)));
+  }
   function renderPythonSummary(run) {
     const container = $("run-python-summary"); container.replaceChildren();
     container.hidden = !pythonPipeline(run?.solver_pipeline);
     if (container.hidden) return;
     container.append(element("strong", "", pythonLabel(run?.solver_pipeline)), element("p", "python-counts", pythonCountsLabel(run.python_counts)));
-    if (run.python_settings) container.append(element("p", "field-hint", `Per subquestion: up to ${quantity(run.python_settings.max_model_calls, 0)} model calls and ${quantity(run.python_settings.max_python_calls, 0)} Python runs.`));
+    const unit = run.plan_verify === PLAN_VERIFY ? "stage" : run.answer_selection ? "candidate" : "subquestion";
+    if (run.python_settings) container.append(element("p", "field-hint", `Up to ${quantity(run.python_settings.max_model_calls, 0)} model calls and ${quantity(run.python_settings.max_python_calls, 0)} Python runs per ${unit}.`));
     container.append(element("p", "field-hint", "Solver-only counts. Splitting, legacy formatting and grading calls are separate. HTTP attempts include solver resends."));
   }
-  function formattingRetry(run, part) { return run?.answer_formatting_policy === "verbatim-answer-format-v1" && part?.status !== "ok" && part?.solver_request?.status === "ok" && part.solver_request.finish_reason === "stop" && !!part.solver_request.raw_response?.trim() && !part.blocked_by?.length; }
+  function formattingRetry(run, part) { return run?.answer_formatting_policy === "verbatim-answer-format-v1" && part?.status !== "ok" && part?.solver_request?.status === "ok" && ["stop", "stream_interrupted"].includes(part.solver_request.finish_reason) && !!part.solver_request.raw_response?.trim() && !part.blocked_by?.length; }
   function executionLabel(run) { return run?.execution_mode === "page_batches" ? `Page groups · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_subquestions" ? `${numberedGroups(run) ? "Numbered subquestions" : "Markdown subquestions"} · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "markdown_questions" ? `Concurrent Markdown questions · ${pdfConcurrencyLabel(run)}` : run?.execution_mode === "per_question" ? "One request per question" : "Whole exam · one request"; }
   function markdownRunPreparation() {
     if (state.markdownSolverMode === "numbered_groups") return {
@@ -284,8 +315,8 @@
     syncSolverModeControls();
     $("course-chunks").disabled = $("course-context-controls").hidden || !state.exam?.course_chunk_files?.length
       || state.loading || state.submitting || state.saving;
-    $("run-button").disabled = state.loading || startingBlocked() || state.saving || state.demoOnly || !state.exam || state.exam.available === false || (pythonSelected() && !pythonSupported());
-    $("run-button").textContent = atCapacity() ? "4 runs active" : pythonSelected() ? `Run ${pythonLabel()} ↗` : "Run baseline ↗";
+    $("run-button").disabled = state.loading || startingBlocked() || state.saving || state.demoOnly || !state.exam || state.exam.available === false || (pythonSelected() && !pythonSupported()) || (planVerifySelected() && !planVerifySupported());
+    $("run-button").textContent = atCapacity() ? "4 runs active" : planVerifySelected() ? "Run plan + verify ↗" : pythonSelected() ? `Run ${pythonLabel()} ↗` : "Run baseline ↗";
     $("load-models").disabled = state.demoOnly || state.loadingModels || pythonSelected();
     $("demo-button").disabled = startingBlocked() || state.loading || state.saving;
     $("refresh-exams").disabled = state.loading;
@@ -683,7 +714,7 @@
     container.hidden = !container.children.length;
   }
   function emptyRunSolutionPages() {
-    return {runId: null, document: null, documents: [], groups: [], ranges: {}, loaded: false, libraryLoaded: false, loading: false, libraryLoading: false, documentLoading: false, saving: false, dirty: false, saved: false, images: [], previewPages: [], previewLoading: false, previewVersion: 0};
+    return {runId: null, document: null, documents: [], groups: [], ranges: {}, matchingPdf: null, useMatchingPdf: true, loaded: false, libraryLoaded: false, loading: false, libraryLoading: false, documentLoading: false, saving: false, dirty: false, saved: false, images: [], previewPages: [], previewLoading: false, previewVersion: 0};
   }
   function resetRunSolutionPages() {
     state.solutionPages.previewVersion++;
@@ -695,7 +726,7 @@
   }
   function solutionPagesPending() {
     const pages = state.solutionPages;
-    return pages.dirty || pages.saving || pages.loading || pages.documentLoading;
+    return pages.dirty || pages.saving || pages.loading || pages.libraryLoading || pages.documentLoading;
   }
   function solutionPagesLocked() {
     const pages = state.solutionPages;
@@ -765,6 +796,28 @@
     $("run-solution-preview-panel").hidden = !pages.document || !pages.groups.length;
     renderRunSolutionPreview(); syncRunSolutionControls(); syncSolutionMaterialModes();
   }
+  function setMatchingSolution(pages, selection) {
+    pages.matchingPdf = typeof selection.matching_official_pdf === "string" && !selection.assignments?.length
+      ? selection.matching_official_pdf : null;
+  }
+  function hasEnteredSolution() { return state.materials.some((item) => item.reference_solution?.trim()); }
+  function matchingSolutionEnabled() {
+    return !!state.solutionPages.matchingPdf && state.solutionPages.useMatchingPdf
+      && !pythonPipeline(state.run?.solver_pipeline) && !hasEnteredSolution();
+  }
+  async function refreshMatchingSolution() {
+    const pages = state.solutionPages, runId = state.run?.id;
+    if (!runId || pages.runId !== runId || !pages.loaded) return;
+    pages.matchingPdf = null; pages.loading = true; syncAssessmentControls();
+    try {
+      const selection = await api(`/api/run-solution-pages/${encodeURIComponent(runId)}`);
+      if (state.solutionPages === pages && state.run?.id === runId) setMatchingSolution(pages, selection);
+    } finally {
+      if (state.solutionPages === pages) {
+        pages.loading = false; syncAssessmentControls(); syncSolutionMaterialModes();
+      }
+    }
+  }
   function applyRunSolutionSelection(selection) {
     const pages = state.solutionPages;
     pages.runId = selection.run_id; pages.document = selection.document || null;
@@ -772,6 +825,7 @@
     const byAnswer = new Map((selection.assignments || []).map((item) => [item.answer_id, item.pages || []]));
     pages.ranges = Object.fromEntries(pages.groups.map((group) => [group.id, [...new Set(group.answer_ids.flatMap((id) => byAnswer.get(id) || []))].sort((a, b) => a - b).join(", ")]));
     pages.loaded = true; pages.saved = selection.saved === true; pages.dirty = false;
+    setMatchingSolution(pages, selection);
     pages.images = []; pages.previewPages = []; pages.previewLoading = false; ++pages.previewVersion;
     $("run-solution-preview-range").value = pages.document ? `1-${Math.min(8, pages.document.page_count)}` : "1";
     $("run-solution-preview-status").textContent = ""; renderRunSolutionPages();
@@ -788,10 +842,10 @@
     } catch (error) { if (state.solutionPages === pages && state.run?.id === runId) errorAt("run-solution-error", error.message); }
     finally { if (state.solutionPages === pages && state.run?.id === runId) { pages.loading = false; syncControls(); if (pages.loaded && $("run-solution-panel").open && !pages.libraryLoaded && !pages.libraryLoading) loadRunSolutionLibrary(); } }
   }
-  async function loadRunSolutionLibrary(folder = null) {
+  async function loadRunSolutionLibrary(folder = null, refreshMatch = false) {
     const pages = state.solutionPages; if (solutionPagesLocked()) return;
     if (folder !== null && !folder.trim()) { errorAt("run-solution-error", "Enter a local folder path."); return; }
-    pages.libraryLoading = true; syncRunSolutionControls(); errorAt("run-solution-error");
+    pages.libraryLoading = true; syncControls(); errorAt("run-solution-error");
     try {
       const library = await api(folder === null ? "/api/pdf-library" : "/api/pdf-folder", folder === null ? undefined : {folder: folder.trim()});
       if (state.solutionPages !== pages) return;
@@ -799,8 +853,9 @@
       $("run-solution-folder").value = library.folder || folder || "";
       if (folder !== null) state.pdf.libraryLoaded = false;
       renderRunSolutionDocuments();
+      if (folder !== null || refreshMatch) await refreshMatchingSolution();
     } catch (error) { if (state.solutionPages === pages) errorAt("run-solution-error", error.message); }
-    finally { if (state.solutionPages === pages) { pages.libraryLoading = false; syncRunSolutionControls(); } }
+    finally { if (state.solutionPages === pages) { pages.libraryLoading = false; syncControls(); } }
   }
   async function selectRunSolutionDocument(id) {
     const pages = state.solutionPages;
@@ -964,38 +1019,103 @@
       syncControls();
     }
   }
+  // A separate comparison using unchanged binary verdicts, never a substitute
+  // for a numeric rubric or a way to invent marks for partial/missing grades.
+  function weightedOriginalVerdicts(assessment) {
+    const groups = assessment?.grouped_scoring?.groups;
+    if (!groups?.length || !estimatedScore(assessment.exam_score)) return null;
+    const history = new Map(state.assessments.map((a) => [a.id, a]));
+    let original = assessment;
+    while (original?.grouped_scoring) {
+      history.delete(original.id);
+      original = history.get(original.parent_id);
+    }
+    if (!original || original.status !== "complete" || original.run_id !== state.run.id ||
+        isTestAssessment(original)) return null;
+    const inventory = original.grading_context?.inventory || [];
+    const grades = new Map(original.results.map((r) => [r.question_id, r]));
+    const weights = new Map();
+    let points = 0, total = 0;
+    for (const group of groups) {
+      if (group.total_basis !== "printed" || !Number.isFinite(group.total)) return null;
+      let sum = 0;
+      for (const part of group.allocations) {
+        if (!Number.isFinite(part.max_points) || part.max_points < 0 || weights.has(part.question_id)) return null;
+        weights.set(part.question_id, part.max_points);
+        sum += part.max_points;
+      }
+      if (Math.abs(sum - group.total) > 1e-8) return null;
+      total += group.total;
+    }
+    if (!total || weights.size !== inventory.length || grades.size !== inventory.length ||
+        Math.abs(total - assessment.exam_score.max_points) > 1e-8) return null;
+    for (const part of inventory) {
+      const grade = grades.get(part.answer_id);
+      if (!weights.has(part.question_id) || !grade || grade.points != null ||
+          !["graded", "needs_review"].includes(grade.status) ||
+          !["correct", "incorrect"].includes(grade.verdict)) return null;
+      if (grade.verdict === "correct") points += weights.get(part.question_id);
+      weights.delete(part.question_id);
+      grades.delete(part.answer_id);
+    }
+    return {points, total, count: inventory.length};
+  }
   function renderModelScore() {
     const container = $("model-score-summary"); container.replaceChildren();
     if (!state.run) return;
     const structured = hasStructuredRun(); const assessment = latestGrading();
-    const score = latestExamScore();
+    const score = assessment?.report_score || latestExamScore();
     const complete = score?.status === "complete" && Number.isFinite(score.percent);
+    const weightsMissing = score?.status === "incomplete" && score.items?.some((item) => item.status === "points_unknown");
+    const estimating = assessment?.status === "running" && assessment.grouped_scoring;
     const primary = element("div", "model-score-primary");
     primary.append(element("span", "eyebrow", estimatedScore(score) ? "Provisional score · estimated point allocation" : structured ? "PROVISIONAL EXAM SCORE" : "ANSWER ASSESSMENT"));
-    const value = complete ? `${quantity(score.percent)}%`
+    const value = complete ? `${quantity(score.percent, assessment?.report_score ? 2 : 1)}%`
+      : estimating ? "Estimating points"
       : score?.status === "incomplete" ? "Incomplete"
       : score?.status === "unavailable" ? "Unavailable"
       : state.assessmentLoading && !assessment ? "Loading…"
       : assessment && !structured ? "Answers assessed" : "Not graded yet";
     primary.append(element("strong", `model-score-value${complete ? " complete" : ""}`, value));
-    if (complete) primary.append(element("small", "", `${quantity(score.points)} / ${quantity(score.max_points)} points · ${score.total} ${gradingUnitLabel(score)}`));
-    else if (score) primary.append(element("small", "", `${score.graded_count || 0} / ${score.total || 0} ${gradingUnitLabel(score)} assessed`));
+    if (assessment?.report_score) primary.append(element("small", "", `${quantity(score.points, 2)} / ${quantity(score.max_points, 2)} points · ${score.graded_count} / ${score.total} parts graded`));
+    else if (complete) primary.append(element("small", "", `${quantity(score.points)} / ${quantity(score.max_points)} points · ${score.total} ${gradingUnitLabel(score)}`));
+    else if (score) primary.append(element("small", "", `${score.graded_count || 0} / ${score.total || 0} ${gradingUnitLabel(score)} scored`));
     else if (structured) primary.append(element("small", "", `${state.structured?.question_count ?? solverQuestions(state.run)?.questions?.length ?? 0} questions in the exam`));
     else primary.append(element("small", "", "No full exam inventory available"));
     const explanation = element("div", "model-score-explanation");
+    const previous = weightedOriginalVerdicts(assessment);
+    if (previous) {
+      // A running older coordinator may lack the batch aggregate. Transfer
+      // only the derived numbers, in this tab, on an explicit Results link.
+      const params = new URLSearchParams(window.location?.hash?.slice(1) || "");
+      const batch = params.get("returnBatch");
+      if (/^batch_[0-9a-f]{32}$/.test(batch) && params.get("run") === state.run.id &&
+          assessment.run_id === state.run.id && !state.assessmentLoading) {
+        try {
+          window.sessionStorage.setItem(`original-score:${state.run.id}:${assessment.id}`, JSON.stringify(previous));
+          window.location.replace(`/batch-results#batch=${batch}`);
+        } catch { /* If tab storage is disabled, keep the score visible here. */ }
+      }
+      explanation.append(element("strong", "", `Original grades · ${quantity(previous.points)} / ${quantity(previous.total)} (${quantity(100 * previous.points / previous.total)}%) · provisional`),
+        element("p", "", `Applies the estimated subpart weights to all ${previous.count} original verdicts. Correct earns full credit and incorrect earns zero. The separate numeric regrade appears alongside.`));
+    }
     if (!structured) {
       explanation.append(element("strong", "", "Review individual answers"), element("p", "", "This Markdown run has no structured question inventory. Model assessments stay at answer level; they do not produce a full exam percentage."));
     } else if (!score) {
       explanation.append(element("strong", "", "Ready to grade the exam"), element("p", "", "Questions and any available solutions or rubrics are loaded automatically. Grade the run to see a provisional score across the full exam, including unanswered questions."));
     } else {
-      explanation.append(element("strong", "", graderPolicyLabel(score)));
-      explanation.append(element("p", "", complete ? "A model estimate across the full question inventory. Human review is optional." : "No exam percentage yet. Failed, unassessable, or ungraded questions remain unresolved."));
+      explanation.append(element("strong", "", weightsMissing ? "Point weights missing" : graderPolicyLabel(score)));
+      explanation.append(element("p", "", complete ? "A model estimate across the full question inventory. Human review is optional."
+        : estimating ? "The grader is estimating missing weights and preserving known marks."
+        : weightsMissing ? "Some graded answers still need point weights before an exam percentage can be calculated."
+        : score.status === "unavailable" ? "Conflicting point allocations prevent an exam percentage."
+        : "No exam percentage yet. Failed, unassessable, or ungraded questions remain unresolved."));
       if (groupedScore(score)) explanation.append(element("p", "", groupedScoreNote(score)));
       if (estimatedScore(score)) explanation.append(element("p", "model-score-warning", estimatedScoreNote(score)));
       if ((score.items || []).some((item) => item.basis === "estimated_verdict")) explanation.append(element("p", "", "Without rubric marks, correct earns full credit, partly correct earns half, and incorrect earns zero."));
       const counts = [];
       if (score.missing_count) counts.push(`${score.missing_count} unanswered · counted as zero`);
-      if (score.failed_count) counts.push(`${score.failed_count} failed`);
+      if (score.failed_count) counts.push(assessment?.report_score ? `${score.failed_count} unanswered · counted as zero` : `${score.failed_count} failed`);
       if (score.unassessable_count) counts.push(`${score.unassessable_count} unassessable`);
       if (counts.length) explanation.append(element("p", "model-score-progress", counts.join(" · ")));
     }
@@ -1050,6 +1170,14 @@
     $("grade-exam").disabled = disabled || !state.materials.length;
     $("grade-exam").textContent = currentAssessmentActive() ? "Grading this run…" : hasStructuredRun() ? "Grade exam" : "Assess answers";
     $("grader-model").disabled = syncGraderChoice() || disabled;
+    const pages = state.solutionPages;
+    const hasTextReference = hasEnteredSolution();
+    const matching = !!pages.matchingPdf && !pythonPipeline(state.run?.solver_pipeline);
+    $("matching-solution-choice").hidden = !matching;
+    $("matching-solution-name").textContent = matching
+      ? pages.matchingPdf + (hasTextReference ? " · Using entered reference text" : "") : "";
+    $("use-matching-solution").disabled = disabled || !matching || hasTextReference;
+    $("use-matching-solution").checked = matchingSolutionEnabled();
     $("human-review").hidden = !latestExamScore();
     $("human-review").disabled = state.saving || state.submitting || currentAssessmentActive();
     $("refresh-assessments").disabled = !state.run || state.assessmentLoading;
@@ -1070,6 +1198,7 @@
     syncAcceptedGraderScore();
   }
   function assessmentMode(item) {
+    if (matchingSolutionEnabled()) return item.rubric.length ? "Rubric + matching official solution PDF" : "Matching official solution PDF";
     const pdfSolution = solutionPagesForAnswer(item.answer_id);
     return item.rubric.length ? (pdfSolution ? "Rubric + PDF solution · proposed marks" : "Rubric · proposed marks")
       : pdfSolution ? "PDF solution · qualitative review" : item.reference_solution.trim() ? "Solution · qualitative review" : "No reference · provisional assessment";
@@ -1156,7 +1285,7 @@
       const body = element("div", "assessment-material-body");
       body.append(materialText("Question and relevant context (optional)", item.question, "Leave blank to use the original exam text and this answer’s problem label.", (value) => { item.question = value; }));
       body.append(element("p", "field-hint", "Include any shared instructions or data this answer needs. Available saved diagrams and PDF pages are sent with the question."));
-      body.append(materialText("Reference solution (optional)", item.reference_solution, "An existing solution for this problem or subpart", (value) => { item.reference_solution = value; summary.textContent = assessmentMode(item); }));
+      body.append(materialText("Reference solution (optional)", item.reference_solution, "An existing solution for this problem or subpart", (value) => { item.reference_solution = value; syncSolutionMaterialModes(); }));
       const rubricHeading = element("div", "assessment-material-heading"); rubricHeading.append(element("h4", "", "Rubric (optional)"));
       const add = element("button", "text-button", "＋ Add criterion"); add.type = "button"; rubricHeading.append(add); body.append(rubricHeading);
       const criteria = element("div", "assessment-criteria"); body.append(criteria);
@@ -1275,6 +1404,8 @@
   function renderPrintedMarking(assessment) {
     const marking = assessment.printed_marking; if (!marking || !Array.isArray(marking.batches)) return null;
     const section = element("section", "printed-marking");
+    const reusedGroups = marking.batches.filter((batch) => batch.reused === true).length;
+    if (reusedGroups) section.append(element("p", "field-hint", `Reused printed marking information for ${reusedGroups} of ${marking.batches.length} problem groups.`));
     section.append(element("p", "field-hint", marking.policy === "joint-solution-points-v1"
       ? "The solution splitter located the official solution regions and read printed points in one shared request. Supplied rubrics are preserved."
       : marking.policy === "pdf-printed-points-v1"
@@ -1297,7 +1428,7 @@
     const sourceLabels = {question_text: "Question text", question_images: "Question pages / diagrams", solution_text: "Official solution text", solution_images: "Official solution pages"};
     marking.batches.forEach((batch) => {
       const block = element("section", "assessment-ballot printed-marking-batch");
-      const status = {read: "Read", needs_review: "Check extracted points", failed: "Reading failed"}[batch.status] || "Saved";
+      const status = {read: batch.reused ? "Reused" : "Read", needs_review: "Check extracted points", failed: "Reading failed"}[batch.status] || "Saved";
       block.append(element("strong", "", `${batches.get(batch.batch_id)?.label || batch.batch_id} · ${status}`));
       if (Array.isArray(batch.source_kinds)) {
         const sources = [...new Set(batch.source_kinds)].filter((kind) => Object.hasOwn(sourceLabels, kind)).map((kind) => sourceLabels[kind]);
@@ -1340,10 +1471,11 @@
       const body = element("div", "assessment-record-body");
       const cases = new Map((assessment.cases || []).map((item) => [item.question_id, item]));
       if (!isTest && assessment.exam_score) {
-        const examScore = assessment.exam_score;
+        const examScore = assessment.report_score || assessment.exam_score;
         body.append(element("p", "assessment-score", examScore.status === "complete" && Number.isFinite(examScore.percent)
-          ? `${estimatedScore(examScore) ? "Provisional score · estimated point allocation" : "Provisional exam score"}: ${quantity(examScore.percent)}% · ${quantity(examScore.points)} / ${quantity(examScore.max_points)} points`
-          : `Exam score ${examScore.status === "unavailable" ? "unavailable" : "incomplete"} · ${examScore.graded_count || 0} / ${examScore.total || 0} ${gradingUnitLabel(examScore)} assessed`));
+          ? `${estimatedScore(examScore) ? "Provisional score · estimated point allocation" : "Provisional exam score"}: ${quantity(examScore.percent, assessment.report_score ? 2 : 1)}% · ${quantity(examScore.points)} / ${quantity(examScore.max_points)} points`
+          : `Exam score ${examScore.status === "unavailable" ? "unavailable" : "incomplete"} · ${examScore.graded_count || 0} / ${examScore.total || 0} ${gradingUnitLabel(examScore)} scored`));
+        if (assessment.report_score) body.append(element("p", "field-hint", `${examScore.graded_count} / ${examScore.total} parts graded · ${examScore.failed_count} unanswered counted as zero.`));
         if (groupedScore(examScore)) body.append(element("p", "field-hint", groupedScoreNote(examScore)));
         if (estimatedScore(examScore)) body.append(element("p", "field-hint", estimatedScoreNote(examScore)));
       }
@@ -1793,7 +1925,7 @@
     const unfinished = results.length - complete - blocked - failed;
     const label = (id) => byQuestion.has(id) ? partLabel(byQuestion.get(id)) : id;
     $("question-results-summary").textContent = questions.length
-      ? `${complete} / ${questions.length} ${grouped ? "numbered subquestions" : "subquestions"} answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${blocked ? ` · ${blocked} blocked by earlier failures` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. ${grouped ? "Each request keeps its nested parts together. Grades remain separate by part. " : ""}Independent questions run together; dependent questions wait and receive only the required earlier solver answers. ${run.subquestion_preparation?.source === "cached" ? "Reused saved question plan; no planning request was made for this run." : "Questions, givens and dependencies are saved before solving."}`
+      ? `${complete} / ${questions.length} ${grouped ? "numbered subquestions" : "subquestions"} answered${failed ? ` · ${failed} request ${failed === 1 ? "error" : "errors"}` : ""}${blocked ? ` · ${blocked} blocked by earlier failures` : ""}${unfinished ? ` · ${unfinished} unfinished` : ""}. ${pdfConcurrencyLabel(run)}. ${grouped ? "Each request keeps its nested parts together. Grades remain separate by part. " : ""}Independent questions run together; dependent questions wait and receive only the required earlier solver answers. ${run.subquestion_preparation?.source === "cached" ? "Reused the saved question boundaries and dependencies." : "Questions, givens and dependencies are saved before solving."}`
       : "No saved subquestion plan is available yet. Subquestions are planned before solving; check the preparation responses below.";
     if (run.structuring_model) container.append(element("p", "field-hint", `Boundary model: ${run.structuring_model}`));
     const fullResponse = run.answer_formatting_policy === "full-response-v1";
@@ -1811,8 +1943,11 @@
     [markdownPreparationRecord(run.question_preparation, "Whole-problem boundary response"), markdownPreparationRecord(run.subquestion_preparation, "Subquestion planning response")].filter(Boolean).forEach((record) => container.append(record));
     results.forEach(({question, result: item}) => {
       const record = element("details", "question-response markdown-question-response"); const summary = element("summary");
+      const lastStage = run.plan_verify === PLAN_VERIFY && item.status === "ok"
+        ? run.plan_verify_results?.[question.id]?.attempts?.at(-1)?.stage : null;
+      const check = lastStage === "verifier" ? "Solver check passed" : lastStage === "fix" ? "Final fix unverified" : null;
       const status = item.blocked_by?.length ? "Blocked by earlier failure" : formattingRetry(run, item) ? (item.formatting ? "Formatting failed" : "Awaiting formatting") : {ok: "Answered", truncated: "Incomplete", failed: "Failed", invalid_output: "Review response", running: "Running", pending: "Waiting"}[item.status] || "Unfinished";
-      summary.append(element("span", "question-response-title", partLabel(question)), element("span", `tag${!(formattingRetry(run, item) && !item.formatting) && ["failed", "invalid_output", "truncated"].includes(item.status) ? " failed" : ""}`, status)); record.append(summary);
+      summary.append(element("span", "question-response-title", partLabel(question)), element("span", `tag${!(formattingRetry(run, item) && !item.formatting) && ["failed", "invalid_output", "truncated"].includes(item.status) ? " failed" : ""}`, check || status)); record.append(summary);
       const body = element("div", "question-response-body"); const usage = item.usage || {};
       const metadata = [Number.isInteger(question.start_line) && Number.isInteger(question.end_line) ? `Source lines ${question.start_line}–${question.end_line}` : null,
         question.source_pages?.length ? `Source pages ${question.source_pages.join(", ")}` : null,
@@ -1937,6 +2072,7 @@
       diagnostics.final_answer_present === false ? "No final answer returned" : null,
     ].filter(Boolean).join(" · ");
     renderPythonSummary(run);
+    renderPlanVerifySummary(run);
     $("run-status").textContent = runStatus(run);
     $("run-status").classList.toggle("failed", run.status !== "ok");
     errorAt("run-failure", run.status !== "ok" ? (run.error || "The baseline did not complete. Review any saved output before manually grading this run.") : "");
@@ -1981,6 +2117,8 @@
     state.canAcceptGraderScore = data.can_accept_grader_score === true;
     state.canPythonSolver = data.python_solver_available === true;
     state.canAnswerSelection = data.answer_selection_available === true;
+    state.canPlanVerify = data.plan_verify === PLAN_VERIFY;
+    state.canPlanVerifyPython = data.plan_verify_python === true;
     state.canDeepSeekPython = data.python_solver_pipelines?.deepseek_python === PYTHON_MODELS.deepseek_python;
     state.markdownSolverMode = ["whole_problems", "numbered_groups"].includes(data.markdown_solver_mode) ? data.markdown_solver_mode : "subquestions";
     state.fullResponse = data.markdown_answer_formatting === "full-response-v1";
@@ -2087,7 +2225,7 @@
     if ($("run-solution-panel").open && !state.solutionPages.libraryLoaded && !state.solutionPages.libraryLoading) loadRunSolutionLibrary();
   });
   $("run-solution-folder-form").addEventListener("submit", (event) => { event.preventDefault(); loadRunSolutionLibrary($("run-solution-folder").value); });
-  $("run-solution-refresh-library").addEventListener("click", async () => { if (!state.solutionPages.loaded) await loadRunSolutionPages(); await loadRunSolutionLibrary(); });
+  $("run-solution-refresh-library").addEventListener("click", async () => { if (!state.solutionPages.loaded) await loadRunSolutionPages(); await loadRunSolutionLibrary(null, true); });
   $("run-solution-document").addEventListener("change", () => selectRunSolutionDocument($("run-solution-document").value));
   $("run-solution-preview-button").addEventListener("click", previewRunSolutions);
   $("run-solution-preview-group").addEventListener("change", renderRunSolutionPreview);
@@ -2107,6 +2245,7 @@
       const result = await api("/api/pdf-folder", {folder});
       pdf.documents = result.documents || []; pdf.document = null; pdf.solution = null; pdf.batches = []; pdf.images = []; pdf.previewPages = []; pdf.dirty = false; ++pdf.previewVersion;
       $("pdf-folder").value = result.folder || folder; renderPDFDocuments(); renderPDFBatches();
+      await refreshMatchingSolution();
       if (!pdf.documents.length) errorAt("pdf-error", "No PDF files were found in that folder.");
     } catch (error) { errorAt("pdf-error", error.message); }
     finally { pdf.loading = false; syncPDFControls(); }
@@ -2195,6 +2334,7 @@
     state.submitting = true; syncControls();
     try {
       const payload = {run_id: runId, model, materials}; if (customTest) payload.test_answers = testAnswers;
+      if (!customTest && matchingSolutionEnabled()) payload.solution_pdf = true;
       const result = await api("/api/exam-assess", payload);
       // Acceptance does not guarantee persistence. Clear the warning only after
       // history confirms the submitted materials; unselected edits stay protected.
@@ -2218,6 +2358,10 @@
   });
   $("refresh-tests").addEventListener("click", () => { errorAt("custom-test-error"); loadAssessments(false, true); });
   $("grade-exam").addEventListener("click", () => startAssessment(true));
+  $("use-matching-solution").addEventListener("change", () => {
+    state.solutionPages.useMatchingPdf = $("use-matching-solution").checked;
+    syncAssessmentControls(); syncSolutionMaterialModes();
+  });
   $("human-review").addEventListener("click", () => openHumanReview());
   $("accept-grader-score").addEventListener("click", requestAcceptGraderScore);
   $("confirm-accept-grader-score").addEventListener("click", acceptGraderScore);

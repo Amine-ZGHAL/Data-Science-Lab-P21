@@ -206,15 +206,22 @@ class _Question:
                     "active_calls": len(self.attempts),
                     "network_requests": [request.snapshot() for request in self.network_requests.values()]}
 
-    def action(self, action, revision):
+    def action(self, action, revision, request_id=None):
         with self.condition:
             self._open()
             if type(revision) is not int or revision != self.revision:
                 raise HarnessError("This question changed. Refresh before trying again.")
-            if action not in {"stop", "restart"}:
-                raise HarnessError("Choose stop or restart for this question.")
+            if action not in {"stop", "restart", "accept_received"}:
+                raise HarnessError("Choose a supported question action.")
             callbacks = []
-            if action == "stop":
+            if action == "accept_received":
+                request = self.network_requests.get(request_id)
+                if (request is None or self.paused or self._old_attempts() or request.abort_read is None
+                        or request.offer is None or not request.offer(choose=True)):
+                    raise HarnessError("This solver request has no available answer text to accept. Refresh its status.")
+                callbacks.append(request.abort_read)
+                request.offer = None
+            elif action == "stop":
                 if self.paused:
                     raise HarnessError("This question is already stopped or stopping.")
                 self.paused = True
@@ -258,16 +265,22 @@ class _NetworkRequest:
         self.started_at = self.last_activity_at = datetime.now(timezone.utc).isoformat()
         self.transport_phase = "tls_setup"
         self.received_bytes = 0
+        self.abort_read = None
+        self.offer = None
 
     def snapshot(self):
         now = time.monotonic()
-        return {"request_id": self.request_id,
+        result = {"request_id": self.request_id,
                 "started_at": self.started_at,
                 "last_activity_at": self.last_activity_at,
                 "elapsed_seconds": round(max(0.0, now - self.started), 3),
                 "idle_seconds": round(max(0.0, now - self.last_activity), 3),
                 "transport_phase": self.transport_phase,
                 "received_bytes": self.received_bytes}
+        if (self.offer is not None and not self.question.paused and not self.question._old_attempts()
+                and self.offer(choose=False)):
+            result["can_accept_received_answer"] = True
+        return result
 
 
 @contextmanager
@@ -286,11 +299,20 @@ def network_request_scope():
         question.network_requests[request.request_id] = request
     token = _NETWORK_REQUEST.set(request)
     try:
-        yield
+        yield request
     finally:
         _NETWORK_REQUEST.reset(token)
         with question.condition:
             question.network_requests.pop(request.request_id, None)
+            request.offer = request.abort_read = None
+
+
+def offer_received_solver_answer(callback):
+    """Expose an eligibility check and explicit acceptance only on this solver transport."""
+    request = _NETWORK_REQUEST.get()
+    if request is not None and request.abort_read is not None and request.question.phase == "solving":
+        with request.question.condition:
+            request.offer = callback
 
 
 def record_network_activity(phase, *, received_bytes=0):
@@ -335,14 +357,16 @@ class QuestionControls:
         return [snapshot for question in questions
                 if (snapshot := question.snapshot())["state"] != "finished"]
 
-    def action(self, job_id, control_id, action, revision):
-        if not isinstance(control_id, str) or not isinstance(action, str):
+    def action(self, job_id, control_id, action, revision, *, request_id=None):
+        if (not isinstance(control_id, str) or not isinstance(action, str)
+                or (action == "accept_received") != (request_id is not None)
+                or (request_id is not None and not isinstance(request_id, str))):
             raise HarnessError("Invalid question control action.")
         with self._lock:
             question = self._questions.get((job_id, control_id))
         if question is None:
             raise HarnessError("This question has finished or changed. Refresh the active questions.")
-        return question.action(action, revision)
+        return question.action(action, revision, request_id)
 
     def close_job(self, job_id):
         with self._lock:

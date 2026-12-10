@@ -21,7 +21,7 @@ from .python_exam import (COUNTERS, DEFAULT_SETTINGS, ERROR_CODES, expected_mode
 from .python_pipeline import _atomic_json, validate_limits
 from .python_solver import (CLIENT_ERROR_CODES, PYTHON_SOLVER_POLICIES, PYTHON_SOLVER_POLICY, QWEN_SOLVER_MODEL,
                             PYTHON_PROBE_MODELS, PERSISTENT_PYTHON_SOLVER_POLICY, solve_python_probe,
-                            python_solver_instructions, _failure_diagnostics, validate_failure_diagnostics)
+                            python_solver_instructions, _failure_diagnostics, validate_failure_diagnostics, usable_solver_finish)
 from .python_tool import PythonTool
 from .storage import HarnessError, digest, local_area, read_record, valid_id, write_new
 from .solver_inputs import validate_solver_input_policy
@@ -196,7 +196,8 @@ class _ObservedClient:
             complete = self._client.complete_stream if stream else self._client.complete
             result = complete(messages, max_tokens=max_tokens)
             text = getattr(result, "content", None)
-            if getattr(result, "finish_reason", None) != "stop" or not isinstance(text, str) or not text.strip():
+            finish = getattr(result, "finish_reason", None)
+            if (finish != "stop" and not (stream and finish == "stream_interrupted")) or not isinstance(text, str) or not text.strip():
                 self.row["failure_diagnostics"] = _failure_diagnostics(
                     completion=result, empty=getattr(result, "finish_reason", None) == "stop" and
                     not (isinstance(text, str) and text.strip()))
@@ -226,12 +227,12 @@ def _probe_solve(client, record, question, context, tool, model):
                                 solver_input_policy=record.get("solver_input_policy"),
                                 preserve_whitespace=record.get("answer_formatting_policy") == FULL_RESPONSE_POLICY,
                                 **record["python_settings"])
-    metrics = {"counts": {key: result[key] for key in ("model_calls", "python_calls", "python_failures")},
+    metrics = {"policy": result["policy"], "counts": {key: result[key] for key in ("model_calls", "python_calls", "python_failures")},
                "error_code": result.get("error_code"), "failure_diagnostics": result.get("failure_diagnostics")}
     request = {"status": result["status"], "error": result.get("error"),
                "raw_response": result["prediction"]["answer"] if result["prediction"] is not None else "",
                "usage": result["usage"], "latency_seconds": result["latency_seconds"],
-               "api_calls": result["model_calls"], "finish_reason": "stop" if result["status"] == "ok" else None,
+               "api_calls": result["model_calls"], "finish_reason": result.get("finish_reason"),
                "response_diagnostics": None, "python_metrics": metrics}
     return _group_result(record, question, request, context)
 
@@ -355,7 +356,7 @@ def _run_comparison(root, run_id, question_id, request_id, client_factory, *, st
             write_new(directory / (mode + "-output.json"), result)
             request = result["solver_request"]
             row["answer_present"] = bool(request.get("raw_response", "").strip())
-            row["status"] = "ok" if request["status"] == "ok" and request["finish_reason"] == "stop" and row["answer_present"] else "failed"
+            row["status"] = "ok" if request["status"] == "ok" and usable_solver_finish(request) and row["answer_present"] else "failed"
             metrics = request.get("python_metrics", {})
             for key in ("python_calls", "python_failures"):
                 row[key] = metrics.get("counts", {}).get(key, 0)

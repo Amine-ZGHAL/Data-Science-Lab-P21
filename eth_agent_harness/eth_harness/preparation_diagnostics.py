@@ -63,7 +63,7 @@ def preparation_status(record):
     if has_plan:
         return {**result, "code": "prepared"}
     if (record.get("answers") or record.get("markdown_results")
-            or record.get("answer_selection_results")):
+            or record.get("answer_selection_results") or record.get("plan_verify_results")):
         return {**result, "code": "saved_solver_work"}
     stage = "subquestion_plan" if record.get("markdown_split") is not None else "question_split"
     request = record.get("subquestion_preparation" if stage == "subquestion_plan" else "question_preparation")
