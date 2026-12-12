@@ -399,6 +399,41 @@ class AssessmentStore:
         return {"assessments": [record for record in history if record["run_id"] == run["id"]],
                 "materials": list(materials.values()), "warnings": list(self.history_warnings)}
 
+    def grading_setups(self, run, assessment_id=None):
+        """Copy editable materials from a single compatible, completed assessment."""
+        answer_labels = {answer["id"]: {key: answer[key] for key in ("problem", "subproblem")}
+                         for answer in run["answers"]}
+
+        def compatible_materials(record):
+            if record["status"] != "complete" or "grouped_scoring" in record:
+                return []
+            materials = {}
+            self._reuse_materials(record, run, answer_labels, materials)
+            if not any(item["rubric"] or item["reference_solution"].strip() for item in materials.values()):
+                return []
+            return list(materials.values())
+
+        if assessment_id is not None:
+            materials = compatible_materials(self.get(assessment_id))
+            if not materials:
+                raise HarnessError("This assessment has no reusable grading setup for the selected run.")
+            return {"materials": materials}
+
+        setups = []
+        for identifier in self._history_ids():
+            try:
+                header = self._history_header(identifier)
+                if header is not None and not self._same_exam(header, run):
+                    continue
+                record = self.get(identifier)
+            except HarnessError:
+                continue
+            materials = compatible_materials(record)
+            if materials:
+                setups.append({**{key: record[key] for key in ("id", "run_id", "model", "created_at")},
+                               "answer_count": len(materials)})
+        return {"setups": sorted(setups, key=lambda setup: setup["created_at"], reverse=True)}
+
     def assess(self, run, materials, pipeline, progress=None, *, cases=None, inventory=None, kind="grading",
                printed_marking=None, concurrency=MAX_ANSWER_CONCURRENCY):
         self._validate_concurrency(concurrency)

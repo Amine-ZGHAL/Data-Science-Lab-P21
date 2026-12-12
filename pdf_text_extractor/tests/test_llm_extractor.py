@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+import course_summary_extractor as course_extractor
 import llm_extractor as extractor
 
 
@@ -45,6 +46,28 @@ class LLMExtractorTests(unittest.TestCase):
     def run_extract(self, pages=None):
         return extractor.run_extraction(pages if pages is not None else [self.first],
                                         self.output, client_factory=self.factory, workers=1)
+
+    def test_course_extractor_uses_document_guidance_with_shared_page_extraction(self):
+        for stem, flags, kind in (
+            ("Demo Summary", [], "summary"),
+            ("Demo Cheat Sheet", [], "cheatsheet"),
+            ("Demo Formulas", [], "formulas"),
+            ("Demo Reference", ["--material-type", "formulas"], "formulas"),
+        ):
+            with (
+                self.subTest(stem=stem),
+                patch.object(course_extractor, "COURSE_MATERIALS_DIR", self.root),
+                patch.object(course_extractor, "_default_client", return_value=self.client) as factory,
+                patch.object(course_extractor, "render_pdf", return_value=[self.first]) as render,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(course_extractor.main([stem, *flags]), 0)
+                factory.assert_called_once_with(role="course_extractor")
+                self.assertEqual(render.call_args.args[0], self.root / f"{stem}.pdf")
+                prompt = self.client.complete.call_args.args[0][0]["content"]
+                self.assertTrue(prompt.endswith(course_extractor.MATERIAL_GUIDANCE[kind]))
+                self.assertEqual((self.root / f"{stem}.llm.md").read_text(), completion().content + "\n")
 
     def test_one_request_per_page_and_each_page_saved_before_the_next_request(self):
         texts = ["<!-- PDF page 1 -->\nInvented question with $x=2$.\n> **Figure description:** A labelled triangle.",

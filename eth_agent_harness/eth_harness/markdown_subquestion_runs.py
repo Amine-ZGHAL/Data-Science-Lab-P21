@@ -19,7 +19,7 @@ from threading import Event
 
 from .answer_formatter import FULL_RESPONSE_POLICY, POLICY as FORMAT_POLICY
 from .grading_contracts import bounded_text
-from .course_retrieval import (COURSE_INSTRUCTIONS, retrieve_course_passages,
+from .course_retrieval import (COURSE_INSTRUCTIONS, CourseQuery, retrieve_course_passages,
                                validate_saved_course_retrieval)
 from .image_assets import multimodal_content, validate_image_snapshots
 from .markdown_runs import MAX_SOLVER_CONCURRENCY, _label, _linked_images, _scoped_input_split, _validated_images
@@ -874,12 +874,14 @@ def run_subquestions(store, record, solver_client, splitter_client=None, *, prep
         if progress:
             progress("Retrieving course passages for prepared questions")
         queries = {}
+        shared_context = _shared_context(record)
         for question in _questions(record):
             clean, diagrams = _diagram_inputs(record, question)
-            queries[question["id"]] = "\n".join([
-                clean(question["markdown"]), clean(question["context"]),
-                clean(split["context"]), *(item["text"] for item in diagrams),
-            ])
+            queries[question["id"]] = CourseQuery(
+                question=clean(question["markdown"]),
+                givens="\n".join((clean(question["context"]), clean(shared_context))),
+                diagrams="\n".join(item["text"] for item in diagrams),
+            )
         record["course_passages"] = retrieve_course_passages(course_rows, queries)
     elapsed = time.monotonic() - started
     _execute(store, record, solver_client, {question["id"] for question in _questions(record)},

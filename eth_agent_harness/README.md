@@ -469,6 +469,10 @@ and keep it under `eth_agent_harness/results/course_chunks/`. Use course
 materials approved for the evaluation and exclude held-out exam questions,
 official answers, rubrics, and grading feedback.
 
+The chunker can build one JSONL from a course summary, cheatsheet, and formula
+collection. Select that combined file to search all its passages in the same
+run. Each attached passage identifies its original document and page range.
+
 In the browser, select an extracted Markdown exam. Under **Test a model**,
 choose a file in **Course context (RAG)** and run the solver. Refresh the exam
 list after adding a new JSONL file. The picker works with Standard, Qwen or
@@ -488,10 +492,14 @@ Python, or `--three-solvers` to use three candidates and a selection judge.
 This command runs live Swiss AI solving and saves a run for grading in the UI.
 
 The solver reuses compatible cached Markdown splits and subquestion plans.
-After preparation, local SQLite FTS5 ranks course passages with weighted BM25
-for each question group, using its text, shared context, and mapped diagram
-descriptions. Up to three distinct excerpts accompany the question. A question
-with no match uses its usual solver input. Retrieval makes no additional API
+After preparation, local SQLite FTS5 shortlists course passages with weighted
+BM25 using the question and the same filtered givens and shared context that
+the solver receives. The final ranking favors matching terms from the question.
+Mapped diagram descriptions are a secondary signal. Standalone figure passages
+are eligible only for explicit diagram tasks, with at most one per question.
+Up to three distinct excerpts with sufficient keyword evidence accompany the
+question. A question with no useful match uses its usual solver input. Existing
+course JSONL files still work. Retrieval makes no additional API
 requests. Only the selected excerpts are sent with the solver question. The run
 saves those excerpts so targeted retries can reuse them even if the JSONL file
 changes. Grading follows the usual workflow.

@@ -14,7 +14,7 @@
     busy: false, demoOnly: true, loading: true, viewVersion: 0, markdownSolverMode: "subquestions", markdownAnswerFormatting: false, fullResponse: false,
     jobs: new Map(), jobTimers: new Map(), finishedJobs: [], submitting: false, maxActiveJobs: 4, rateLimit: 10, partSequence: 0, loadingModels: false, leaveResolve: null,
     assessments: [], materials: [], materialsDirty: false, assessmentLoading: false, fullAssessmentHistory: false,
-    assessmentVersion: 0, pendingMaterials: null, structured: null,
+    assessmentVersion: 0, gradingSetupVersion: 0, pendingMaterials: null, structured: null,
     customAnswers: [], customDirty: false, pendingTest: null,
     pdfMode: false, canAttachSolutionPages: false, solutionPages: emptyRunSolutionPages(),
     selectedRuns: new Set(), deletingRuns: false, pendingDeleteRuns: [], canDeleteRuns: false,
@@ -1210,6 +1210,8 @@
     state.assessmentVersion++; state.assessments = []; state.materials = []; state.materialsDirty = false; state.assessmentLoading = false; state.pendingMaterials = null; state.structured = null;
     state.fullAssessmentHistory = false;
     state.customAnswers = []; state.customDirty = false; state.pendingTest = null;
+    closeGradingSetups();
+    $("grading-setup-note").hidden = true;
     errorAt("custom-test-error"); $("custom-test-panel").open = false;
     assessmentError(); $("assessment-panel").open = false; $("human-review-panel").open = false;
     $("assessment-warnings").textContent = ""; $("assessment-warnings").hidden = true;
@@ -1225,6 +1227,69 @@
       };
     });
     renderMaterials();
+  }
+  function closeGradingSetups() {
+    state.gradingSetupVersion++;
+    const dialog = $("grading-setup-dialog");
+    if (dialog.open) dialog.close();
+  }
+  async function openGradingSetups() {
+    if (!assessmentAllowed() || $("reuse-grading-setup").disabled) return;
+    const version = ++state.gradingSetupVersion;
+    const runId = state.run.id;
+    const select = $("grading-setup-select");
+    select.replaceChildren();
+    select.disabled = $("apply-grading-setup").disabled = true;
+    $("grading-setup-status").textContent = "Looking for saved setups for this exam…";
+    errorAt("grading-setup-error");
+    $("grading-setup-dialog").showModal();
+    try {
+      const {setups} = await api(`/api/exam-grading-setups/${encodeURIComponent(runId)}`);
+      if (version !== state.gradingSetupVersion) return;
+      for (const setup of setups) {
+        const label = `${datetime(setup.created_at)} · ${setup.model} · Run ${setup.run_id.slice(-8)} · ${setup.answer_count}/${state.materials.length} answers`;
+        const option = element("option", "", label);
+        option.value = setup.id; select.append(option);
+      }
+      select.disabled = $("apply-grading-setup").disabled = !setups.length;
+      $("grading-setup-status").textContent = setups.length
+        ? "Load the saved solutions, rubric criteria, and maximum marks for matching answers."
+        : "No completed assessment with matching grading materials was found for this exam version.";
+    } catch (error) {
+      if (version !== state.gradingSetupVersion) return;
+      $("grading-setup-status").textContent = "";
+      errorAt("grading-setup-error", error.message);
+    }
+  }
+  async function applyGradingSetup() {
+    const select = $("grading-setup-select");
+    const assessmentId = select.value;
+    const apply = $("apply-grading-setup");
+    if (!assessmentId || apply.disabled || !assessmentAllowed()) return;
+    const version = ++state.gradingSetupVersion;
+    const runId = state.run.id;
+    select.disabled = apply.disabled = true;
+    errorAt("grading-setup-error");
+    try {
+      const {materials} = await api(`/api/exam-grading-setups/${encodeURIComponent(runId)}/${encodeURIComponent(assessmentId)}`);
+      if (version !== state.gradingSetupVersion) return;
+      if (state.materialsDirty && !window.confirm("Replace unsaved grading materials for the matching answers?")) return;
+      const byId = new Map(materials.map((item) => [item.answer_id, item]));
+      state.materials = state.materials.map((item) => {
+        const saved = byId.get(item.answer_id);
+        return {...item, ...saved, selected: !!saved};
+      });
+      materialChanged();
+      renderMaterials();
+      const note = $("grading-setup-note");
+      note.textContent = `Loaded materials for ${materials.length} of ${state.materials.length} answers. Review the selection, then choose Assess selected answers.`;
+      note.hidden = false;
+      closeGradingSetups();
+    } catch (error) {
+      if (version === state.gradingSetupVersion) errorAt("grading-setup-error", error.message);
+    } finally {
+      if (version === state.gradingSetupVersion) select.disabled = apply.disabled = false;
+    }
   }
   function useSolverAnswers() {
     state.customAnswers = (state.run?.answers || []).map((answer) => ({answer_id: answer.id, selected: true, text: answer.answer || "", selected_option: answer.selected_option || ""}));
@@ -2352,6 +2417,10 @@
     finally { state.submitting = false; syncControls(); }
   }
   $("assessment-form").addEventListener("submit", (event) => { event.preventDefault(); startAssessment(); });
+  $("reuse-grading-setup").addEventListener("click", openGradingSetups);
+  $("apply-grading-setup").addEventListener("click", applyGradingSetup);
+  $("cancel-grading-setup").addEventListener("click", closeGradingSetups);
+  $("grading-setup-dialog").addEventListener("cancel", (event) => { event.preventDefault(); closeGradingSetups(); });
   $("custom-test-form").addEventListener("submit", (event) => { event.preventDefault(); startAssessment(false, true); });
   $("custom-select-all").addEventListener("click", () => {
     state.customAnswers.forEach((item) => { item.selected = true; }); renderCustomAnswers();

@@ -101,12 +101,13 @@ context. Descriptions replace the matching image links in a new
 paths are relative to `pdf_text_extractor/`. No source-text, description-length,
 request-size or output-size cap is imposed, and the original export is preserved.
 
-## Extract a course summary for RAG
+## Extract course materials for RAG
 
-`course_summary_extractor.py` transcribes a selected course PDF into Markdown.
-It preserves headings, equations, and source page markers, and adds text
-descriptions where figures appear. The Markdown is ready for review before
-splitting it into searchable passages.
+`course_summary_extractor.py` transcribes a course summary, cheatsheet, or
+formula collection into Markdown. It keeps page markers and describes figures.
+It uses numbered chapters and unnumbered topic labels as Markdown headings.
+For dense layouts, it asks the model to read each column or panel in order and
+keep formulas with their symbol definitions and conditions.
 
 Set `SWISSAI_COURSE_EXTRACTOR_MODEL` to a vision-capable Swiss AI model ID in
 `eth_agent_harness/.env`, alongside the existing `SWISSAI_API_KEY`. The course
@@ -121,13 +122,19 @@ uv run --locked --no-env-file python pdf_text_extractor/course_summary_extractor
   course_summary
 ```
 
-Put quotes around the name if it contains spaces.
+Use the same command for a file such as `Mechanics_III_Cheatsheet.pdf` or
+`Mechanics_III_Formulas.pdf`. Both the extractor and the chunker detect
+cheatsheet and formula names and otherwise use the summary guidance. Use
+`--material-type summary`, `--material-type cheatsheet`, or
+`--material-type formulas` to override that choice. Quote names containing spaces.
 
 The default output is `pdf_text_extractor/course_materials/course_summary.llm.md`.
 This folder is Git-ignored and outside the exam catalog. Use
 `--output /path/to/notes.llm.md` to choose a different destination. To continue
 an interrupted extraction, rerun the command with `--resume`, the same PDF,
-and the same output path.
+and the same output path. Resume keeps saved pages. To apply the new
+transcription guidance to a completed export, move the old Markdown aside
+before extracting it again.
 
 ### Split the Markdown into searchable passages
 
@@ -139,15 +146,32 @@ filename stem:
 uv run --locked --no-env-file python -m eth_harness.course_chunker course_summary
 ```
 
-The chunker sends each top-level `#` section and its subheadings together in
-one Swiss AI request. It processes four sections at a time through the
-shared API rate limiter and writes the chunks in source order. It skips
-explicit contents sections and asks the model
-for the boundaries, topics, and keywords of substantive passages.
-The model can skip front matter, pagination, and other irrelevant lines.
-The chunker copies the original passage text, source line ranges, and page ranges into
+The chunker sends one main section and its subheadings per request. For a
+compact export with all its topics nested under one title, it uses those topics
+as sections. Unheaded text falls back to PDF page groups. Large sections can
+be divided at subheadings, page boundaries, or paragraph breaks, with
+subheadings preferred. It processes up to four parts at a time through the
+shared API rate limiter.
+
+For each part, the model returns the line boundaries, topics, keywords, and
+kinds of useful passages. A passage can be a method, a worked example, or a
+coherent group of formulas with their assumptions. The chunker skips explicit
+contents sections and the model can leave gaps for irrelevant lines, including
+unsolved exercises. The chunker copies the original text, line ranges, and page ranges into
 `eth_agent_harness/results/course_chunks/course_summary.chunks.jsonl`, one passage
-per line. It refuses to overwrite an existing export.
+per line in source order. It refuses to overwrite an existing export.
+
+To use several documents together, pass their Markdown filename stems and
+name the combined output. Each passage retains its own document and page
+references.
+
+```bash
+uv run --locked --no-env-file python -m eth_harness.course_chunker \
+  Mechanics_III_Course_Summary Mechanics_III_Cheatsheet Mechanics_III_Formulas \
+  --output Mechanics_III_Combined
+```
+
+Select `Mechanics_III_Combined.chunks.jsonl` as the course context.
 
 To use that JSONL while solving, see [Course context (RAG)](../eth_agent_harness/README.md#course-context-rag).
 

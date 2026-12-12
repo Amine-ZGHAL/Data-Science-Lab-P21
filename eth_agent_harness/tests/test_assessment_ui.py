@@ -394,6 +394,40 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
             self.assertEqual(self.finish(self.app, json.loads(body))["run_id"], run_id)
         self.assertEqual(len(self.app.exam_assessments(run_id)["assessments"]), 2)
 
+    def test_copy_completed_grading_setup_to_another_markdown_run(self):
+        source = self.run_exam()
+        saved, _ = self.assess(source)
+        answers = deepcopy(exam_fixtures.ANSWERS)
+        answers[0]["answer"] = "Invented answer from the second solver."
+        target = self.run_exam(exam_fixtures.FakeClient(content=json.dumps({"answers": answers}),
+                                                       model="synthetic-second-solver"))
+        path = f"/api/exam-grading-setups/{target}"
+
+        with patch("eth_harness.__main__.make_client", side_effect=AssertionError("Copying must be local")):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"setups": [{
+                "id": saved["id"], "run_id": source, "model": saved["model"],
+                "created_at": saved["created_at"], "answer_count": len(saved["materials"]),
+            }]})
+            status, _, body = self.request(f"{path}/{saved['id']}")
+            self.assertEqual(status, 200)
+            materials = json.loads(body)["materials"]
+            self.assertEqual(materials, self.materials())
+            self.assertEqual(self.app.exam_assessments(target)["assessments"], [])
+
+        copied, grader = self.assess(target, materials=materials)
+        self.assertEqual(copied["materials"], saved["materials"])
+        self.assertEqual(copied["run_id"], target)
+        self.assertIn(answers[0]["answer"], json.dumps(grader.calls))
+        self.assertEqual(self.app.assessment_store.get(saved["id"])["materials"], self.materials())
+
+        (self.output / "invented.paddle.md").write_text(exam_fixtures.MARKDOWN + "\nNew synthetic version.")
+        revised = self.run_exam()
+        revised_path = f"/api/exam-grading-setups/{revised}"
+        self.assertEqual(json.loads(self.request(revised_path)[2]), {"setups": []})
+        self.assertEqual(self.request(f"{revised_path}/{saved['id']}")[0], 400)
+
     def test_reference_free_retry_reuses_frozen_generated_solution_via_api(self):
         run_id = self.run_exam()
         material = self.materials(("1a",))[0]
@@ -452,6 +486,8 @@ class AssessmentHTTPTests(AssessmentFixtures, fixtures.UITestCase):
 
     def test_assessment_routes_require_token_and_local_origin_before_side_effects(self):
         paths = (("GET", "/api/exam-assessments/run_" + "0" * 32),
+                 ("GET", "/api/exam-grading-setups/run_" + "0" * 32),
+                 ("GET", "/api/exam-grading-setups/run_" + "0" * 32 + "/assessment_" + "0" * 32),
                  ("POST", "/api/exam-assess"), ("POST", "/api/exam-assess-retry"))
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("No unauthorized work")) as make:
             for method, path in paths:

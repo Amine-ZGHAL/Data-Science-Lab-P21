@@ -522,6 +522,12 @@ class UIApp:
                                      "warnings": plan["warnings"]}
         return history
 
+    def exam_grading_setups(self, identifier, assessment_id=None):
+        run = self.exam_store.run(identifier)
+        if run["status"] not in {"ok", "truncated"} or not run["answers"]:
+            raise HarnessError("Choose a completed run with answers before reusing a grading setup.")
+        return self.assessment_store.grading_setups(run, assessment_id)
+
     def _finish_official_assessment(self, job_id, run, assessment, pipeline):
         """Use the same job and grader for a scoring-only child of the saved grade."""
         if not can_auto_group(assessment):
@@ -1366,6 +1372,9 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     self._send(200, app.exam_run_detail(path.removeprefix("/api/exam-runs/")))
                 elif path.startswith("/api/run-solution-pages/"):
                     self._send(200, app.run_solution_pages(path.removeprefix("/api/run-solution-pages/")))
+                elif path.startswith("/api/exam-grading-setups/"):
+                    identifier, separator, assessment_id = path.removeprefix("/api/exam-grading-setups/").partition("/")
+                    self._send(200, app.exam_grading_setups(identifier, assessment_id if separator else None))
                 elif path.startswith("/api/exam-assessments/"):
                     identifier = path.removeprefix("/api/exam-assessments/")
                     latest_only = identifier.endswith("/latest")
