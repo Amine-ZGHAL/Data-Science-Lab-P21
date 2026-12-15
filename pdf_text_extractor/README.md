@@ -161,6 +161,18 @@ unsolved exercises. The chunker copies the original text, line ranges, and page 
 `eth_agent_harness/results/course_chunks/course_summary.chunks.jsonl`, one passage
 per line in source order. It refuses to overwrite an existing export.
 
+If chunking stops with an error or is interrupted, rerun the command with
+`--resume`. Keep the same Markdown inputs in the same order, and repeat any
+`--output` and `--material-type` options.
+
+```bash
+uv run --locked --no-env-file python -m eth_harness.course_chunker course_summary --resume
+```
+
+Completed parts are saved as each request succeeds, including parts that have
+no passages to export. Resume sends only unfinished parts. The final JSONL
+appears in the course context picker once all parts are complete.
+
 To use several documents together, pass their Markdown filename stems and
 name the combined output. Each passage retains its own document and page
 references.

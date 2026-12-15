@@ -1,6 +1,6 @@
 """Synthetic course retrieval through the browser and CLI run entry points."""
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -77,7 +77,7 @@ class CourseRetrievalTests(unittest.TestCase):
                 "start_line": 2, "end_line": 2, "topic": "Energy", "keywords": ["speed from a height drop"],
                 "kind": "theory",
             }]}), 0, 0, "stop")
-            self.assertEqual(course_chunker._write_chunks(output, plans, client), 1)
+            self.assertEqual(course_chunker._write_chunks(output, plans, lambda: client), 1)
             row = json.loads(output.read_text())
             self.assertEqual((row["line_start"], row["page_start"], row["kind"], row["content"]),
                              (3, 2, "theory", "Energy equation: $T+V=C$."))
@@ -140,6 +140,85 @@ class CourseRetrievalTests(unittest.TestCase):
                              [(f"{name}-0001", f"{name}.llm.md", page) for page, name in enumerate(names, 1)])
             matches = retrieve_course_passages(indexed, {"q": "Synthetic topic"})["q"]
             self.assertEqual({row["source"] for row in matches}, {f"{name}.llm.md" for name in names})
+
+    def test_chunker_resume_reuses_successful_and_empty_parts_from_failed_batch(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Demo_Summary.llm.md").write_text("# First\nFirst rule.\n# Second\nSecond rule.\n")
+            (root / "Demo_Formulas.llm.md").write_text(
+                "# Skip\nIntroductory note.\n# Third\nThird rule.\n# Fourth\nFourth rule.\n")
+            args = ["Demo_Summary", "Demo_Formulas", "--output", "Demo_All"]
+            output = root / "results" / "course_chunks" / "Demo_All.chunks.jsonl"
+            client = Mock()
+            response = Completion(json.dumps({"chunks": [{
+                "start_line": 2, "end_line": 2, "topic": "Synthetic rule", "keywords": ["rule"], "kind": "theory",
+            }]}), 0, 0, "stop")
+
+            def first_run(messages):
+                heading = messages[1]["content"].splitlines()[0]
+                if heading == "Heading path: Second":
+                    raise ClientError("Synthetic failure")
+                if heading == "Heading path: Skip":
+                    return Completion('{"chunks": []}', 0, 0, "stop")
+                return response
+
+            client.complete.side_effect = first_run
+            errors = StringIO()
+            with (patch.object(course_chunker, "COURSE_MATERIALS", root),
+                  patch.object(course_chunker, "ROOT", root),
+                  patch.object(course_chunker, "make_client", return_value=client),
+                  redirect_stdout(StringIO()), redirect_stderr(errors)):
+                self.assertEqual(course_chunker.main(args), 1)
+                self.assertFalse(output.exists())
+                self.assertEqual(client.complete.call_count, 4)
+                self.assertIn("Markdown lines 3–5", errors.getvalue())
+                self.assertIn("--resume", errors.getvalue())
+                client.reset_mock()
+                self.assertEqual(course_chunker.main(args), 1)
+                client.complete.assert_not_called()
+
+                client.complete.side_effect = None
+                client.complete.return_value = response
+                self.assertEqual(course_chunker.main([*args, "--resume"]), 0)
+                headings = [call.args[0][1]["content"].splitlines()[0]
+                            for call in client.complete.call_args_list]
+                self.assertCountEqual(headings, ["Heading path: Second", "Heading path: Fourth"])
+
+            _, indexed = load_course_chunks(root, output.name)
+            self.assertEqual([(row["id"], row["content"]) for row, _ in indexed],
+                             [("Demo_Summary-0001", "First rule."), ("Demo_Summary-0002", "Second rule."),
+                              ("Demo_Formulas-0001", "Third rule."), ("Demo_Formulas-0002", "Fourth rule.")])
+
+    def test_chunker_resume_checks_inputs_and_can_finish_publication_without_api(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Demo.llm.md"
+            markdown = "# Topic\nA synthetic rule.\n"
+            source.write_text(markdown)
+            client = Mock()
+            client.complete.return_value = Completion(json.dumps({"chunks": [{
+                "start_line": 2, "end_line": 2, "topic": "Rule", "keywords": ["rule"], "kind": "theory",
+            }]}), 0, 0, "stop")
+            errors = StringIO()
+            with (patch.object(course_chunker, "COURSE_MATERIALS", root),
+                  patch.object(course_chunker, "ROOT", root),
+                  patch.object(course_chunker, "make_client", return_value=client) as factory,
+                  redirect_stdout(StringIO()), redirect_stderr(errors)):
+                with patch.object(course_chunker, "_publish_chunks", side_effect=OSError):
+                    self.assertEqual(course_chunker.main(["Demo"]), 1)
+                client.complete.assert_called_once()
+                factory.reset_mock()
+
+                source.write_text(markdown.replace("synthetic", "different"))
+                self.assertEqual(course_chunker.main(["Demo", "--resume"]), 1)
+                factory.assert_not_called()
+                self.assertIn("differ from the saved progress", errors.getvalue())
+
+                source.write_text(markdown)
+                self.assertEqual(course_chunker.main(["Demo", "--resume"]), 0)
+                factory.assert_not_called()
+            _, indexed = load_course_chunks(root, "Demo.chunks.jsonl")
+            self.assertEqual(indexed[0][0]["content"], "A synthetic rule.")
 
     def test_ui_and_cli_reuse_splits_and_freeze_matching_passages(self):
         with TemporaryDirectory() as directory:

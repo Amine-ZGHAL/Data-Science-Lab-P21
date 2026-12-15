@@ -2,22 +2,24 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import fcntl
 from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from .__main__ import ROOT, make_client
 from .client import ClientError
 from .course_materials import MATERIAL_TYPES, material_type_for
 from .course_retrieval import CHUNK_KINDS, SUFFIX, valid_course_filename
 from .exams import _no_symlinks, _read_text
-from .storage import HarnessError, strict_json
+from .storage import HarnessError, digest, strict_json
 
 
 COURSE_MATERIALS = ROOT.parent / "pdf_text_extractor" / "course_materials"
@@ -203,6 +205,11 @@ def _plan(client, material_type, heading, lines):
     if response.finish_reason != "stop":
         raise HarnessError("The course chunker response did not finish normally.")
     result = strict_json(response.content)
+    list(_selected_chunks(result, lines))
+    return result
+
+
+def _selected_chunks(result, lines):
     if not isinstance(result, dict) or set(result) != {"chunks"} or not isinstance(result["chunks"], list):
         raise HarnessError("The course chunker returned an invalid chunk plan.")
 
@@ -217,6 +224,11 @@ def _plan(client, material_type, heading, lines):
         if (not isinstance(topic, str) or not topic.strip() or not isinstance(keywords, list)
                 or any(not isinstance(word, str) or not word.strip() for word in keywords)):
             raise HarnessError("The course chunker returned an invalid topic or keywords.")
+        try:
+            for label in (topic, *keywords):
+                label.encode("utf-8")
+        except UnicodeError:
+            raise HarnessError("The course chunker returned an invalid topic or keywords.") from None
         kind = chunk["kind"]
         if not isinstance(kind, str) or kind not in CHUNK_KINDS:
             raise HarnessError("The course chunker returned an invalid passage kind.")
@@ -229,20 +241,20 @@ def _plan(client, material_type, heading, lines):
 def _plan_section(client, source, material_type, heading, lines):
     section = f"{heading or 'Unheaded text'!r} in {source.name} (Markdown lines {lines[0].number}–{lines[-1].number})"
     try:
-        return source, heading, list(_plan(client, material_type, heading, lines))
+        return _plan(client, material_type, heading, lines)
     except HarnessError as exc:
         raise HarnessError(f"Section {section}: {exc}") from None
     except ClientError:
         raise HarnessError(f"Section {section}: Swiss AI could not prepare the course chunks.") from None
 
 
-def _write_chunks(output, sections, client):
+def _publish_chunks(output, sections, completed):
     counts = {}
     with TemporaryDirectory(dir=output.parent, prefix=".course-chunks-") as directory:
         staged = Path(directory) / "chunks.jsonl"
-        with staged.open("w", encoding="utf-8") as handle, ThreadPoolExecutor(max_workers=4) as executor:
-            for source, heading, plan in _plan_batches(executor, client, sections):
-                for topic, keywords, kind, selected in plan:
+        with staged.open("w", encoding="utf-8") as handle:
+            for key, (source, _, heading, lines) in sections.items():
+                for topic, keywords, kind, selected in _selected_chunks(completed[key], lines):
                     counts[source] = count = counts.get(source, 0) + 1
                     pages = [line.page for line in selected if line.text.strip() and line.page is not None]
                     chunk = {
@@ -259,19 +271,107 @@ def _write_chunks(output, sections, client):
                         "content": "\n".join(line.text for line in selected),
                     }
                     handle.write(json.dumps(chunk, ensure_ascii=False) + "\n")
-        if not counts:
-            raise HarnessError("No searchable passages were found in the selected course material.")
-        staged.chmod(0o600)
-        os.link(staged, output)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if counts:
+            staged.chmod(0o600)
+            os.link(staged, output)
     return sum(counts.values())
 
 
-def _plan_batches(executor, client, sections):
-    sections = iter(sections)
-    while batch := list(islice(sections, 4)):
-        pending = [executor.submit(_plan_section, client, *section) for section in batch]
-        for request in pending:
-            yield request.result()
+def _read_progress(path, fingerprint, sections):
+    state = strict_json(_read_text(path, None))
+    if not isinstance(state, dict) or set(state) != {"fingerprint", "completed"}:
+        raise HarnessError("Invalid course chunking checkpoint.")
+    if state["fingerprint"] != fingerprint:
+        raise HarnessError("The Markdown inputs or chunking settings differ from the saved progress. "
+                           "Use the original inputs and options, or choose a new --output name.")
+    completed = state["completed"]
+    if not isinstance(completed, dict) or not completed.keys() <= sections.keys():
+        raise HarnessError("Invalid course chunking checkpoint.")
+    for key, plan in completed.items():
+        list(_selected_chunks(plan, sections[key][-1]))
+    return completed
+
+
+def _save_progress(path, fingerprint, completed):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump({"fingerprint": fingerprint, "completed": completed}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _finish_plans(client, sections, completed, checkpoint, fingerprint):
+    remaining = ((key, section) for key, section in sections.items() if key not in completed)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        while batch := list(islice(remaining, 4)):
+            pending = {executor.submit(_plan_section, client, *section): key for key, section in batch}
+            errors = {}
+            for request in as_completed(pending):
+                key = pending[request]
+                try:
+                    plan = request.result()
+                except HarnessError as exc:
+                    errors[key] = exc
+                else:
+                    completed[key] = plan
+                    _save_progress(checkpoint, fingerprint, completed)
+            if errors:
+                raise errors[min(errors, key=int)]
+
+
+def _write_chunks(output, sections, client_factory, *, resume=False, progress=None):
+    sections = {str(index): part for index, part in enumerate(sections)}
+    fingerprint = digest({
+        "version": 1,
+        "system_prompt": SYSTEM_PROMPT,
+        "parts": [(source.name, material_type, MATERIAL_GUIDANCE[material_type], heading,
+                   [(line.number, line.page, line.text) for line in lines])
+                  for source, material_type, heading, lines in sections.values()],
+    })
+    work = output.parent / ".course-chunking" / output.name
+    lock = work / "lock"
+    checkpoint = work / "progress.json"
+    _no_symlinks(lock)
+    work.parent.mkdir(mode=0o700, exist_ok=True)
+    work.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise HarnessError("The course chunking lock must be a regular file.")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HarnessError("Another chunking run is using this output.") from None
+        _no_symlinks(output)
+        if output.exists():
+            raise HarnessError("The JSONL output already exists. Move it aside to make a new export.")
+        _no_symlinks(checkpoint)
+        completed = {}
+        if checkpoint.exists():
+            if not resume:
+                raise HarnessError("Saved chunking progress exists. Re-run with --resume to continue, "
+                                   "or choose a new --output name.")
+            completed = _read_progress(checkpoint, fingerprint, sections)
+            if progress:
+                progress(f"Resuming with {len(completed)} of {len(sections)} course parts already saved.")
+        try:
+            if len(completed) < len(sections):
+                _finish_plans(client_factory(), sections, completed, checkpoint, fingerprint)
+            count = _publish_chunks(output, sections, completed)
+        except (HarnessError, ClientError, OSError, KeyboardInterrupt):
+            if progress and checkpoint.exists():
+                progress("Completed course parts are saved. Re-run with --resume to continue.")
+            raise
+        checkpoint.unlink(missing_ok=True)
+        if not count:
+            raise HarnessError("No searchable passages were found in the selected course material.")
+        return count
 
 
 def _valid_stem(name):
@@ -290,6 +390,8 @@ def main(argv=None):
                         help="Use the same document type for all selected inputs instead of inferring it")
     parser.add_argument("--output", metavar="NAME",
                         help="Output name without .chunks.jsonl, required with multiple inputs")
+    parser.add_argument("--resume", action="store_true",
+                        help="Reuse completed parts for the same inputs and output")
     args = parser.parse_args(argv)
     try:
         if any(not _valid_stem(name) for name in args.names):
@@ -315,7 +417,8 @@ def main(argv=None):
             sections.extend((source, material_type, heading, lines) for heading, lines in parts)
         output.parent.parent.mkdir(mode=0o700, exist_ok=True)
         output.parent.mkdir(mode=0o700, exist_ok=True)
-        count = _write_chunks(output, sections, make_client(ROOT, "course_chunker"))
+        count = _write_chunks(output, sections, lambda: make_client(ROOT, "course_chunker"),
+                              resume=args.resume, progress=lambda message: print(message, file=sys.stderr))
     except HarnessError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -325,6 +428,9 @@ def main(argv=None):
     except OSError:
         print("Error: Cannot write the course chunks JSONL file.", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("Course chunking interrupted.", file=sys.stderr)
+        return 130
     print(f"Wrote {count} chunk(s) to {output}.")
     return 0
 
