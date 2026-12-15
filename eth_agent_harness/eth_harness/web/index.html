@@ -93,6 +93,7 @@
               <p id="run-solution-availability" class="field-hint" role="status"></p>
               <form id="run-solution-folder-form" class="pdf-folder-form"><label class="model-field">Local exams folder<input id="run-solution-folder" type="text" placeholder="Paste the folder path on this computer" autocomplete="off"></label><button id="run-solution-load-folder" type="submit" class="secondary-button">Open folder</button></form>
               <div class="run-solution-document"><label>Solutions PDF<select id="run-solution-document"></select><span id="run-solution-document-meta" class="field-hint"></span></label><button id="run-solution-refresh-library" type="button" class="text-button">Refresh PDFs</button></div>
+              <button id="run-solution-reuse" type="button" class="secondary-button">Load pages from another run</button>
               <div id="run-solution-groups" class="run-solution-groups"></div>
               <div id="run-solution-preview-panel" class="run-solution-preview" hidden>
                 <div class="pdf-preview-controls run-solution-preview-controls"><label>Pages to preview<input id="run-solution-preview-range" type="text" value="1" placeholder="1–3, 5"></label><button id="run-solution-preview-button" type="button" class="secondary-button">Preview pages</button><label>Assign selected pages to<select id="run-solution-preview-group"></select></label></div>
@@ -172,6 +173,15 @@
       <p id="grading-setup-error" class="inline-error" role="alert" hidden></p>
     </div>
     <div class="dialog-actions"><button id="cancel-grading-setup" class="secondary-button" type="button">Cancel</button><button id="apply-grading-setup" class="primary-button" type="button" disabled>Load materials</button></div>
+  </dialog>
+  <dialog id="solution-page-setup-dialog" class="settings-dialog" aria-labelledby="solution-page-setup-title">
+    <div class="dialog-heading"><h2 id="solution-page-setup-title">Load solution pages from another run</h2></div>
+    <div class="settings-body">
+      <label class="reasoning-setting">Saved run<select id="solution-page-setup-select" aria-describedby="solution-page-setup-status" disabled></select></label>
+      <p id="solution-page-setup-status" class="field-hint" role="status"></p>
+      <p id="solution-page-setup-error" class="inline-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions"><button id="cancel-solution-page-setup" class="secondary-button" type="button">Cancel</button><button id="apply-solution-page-setup" class="primary-button" type="button" disabled>Load page ranges</button></div>
   </dialog>
 </body>
 </html>

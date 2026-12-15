@@ -447,11 +447,33 @@ class UIApp:
                 selection["matching_official_pdf"] = matched["filename"]
         return selection
 
+    def run_solution_page_setups(self, identifier):
+        run = self.exam_store.run(identifier)
+        if run["status"] not in {"ok", "truncated"} or not run["answers"]:
+            raise HarnessError("Choose a completed run with answers before loading solution pages.")
+        setups = []
+        for summary in self.exam_store.exam_run_summaries(run["exam_id"]):
+            if (summary["id"] == identifier or summary["exam_sha256"] != run["exam_sha256"]
+                    or summary["status"] not in {"ok", "truncated"}):
+                continue
+            try:
+                if summary["source_mode"] != "pdf_pages" and not self.run_solution_store.has_saved_pages(summary):
+                    continue
+                source = self.exam_store.run(summary["id"])
+                selection = self.run_solution_store.reusable_selection(run, source)
+            except HarnessError:
+                continue
+            if selection is not None:
+                setups.append({**selection, "source_run_id": source["id"],
+                               "model": source["model"], "created_at": source["created_at"]})
+        return {"setups": setups}
+
     def save_run_solution_pages(self, payload):
         if self.demo_only:
             raise HarnessError("Saving solution PDF pages is disabled in synthetic demo mode.")
-        if (not isinstance(payload, dict)
-                or set(payload) != {"run_id", "document_id", "assignments"}):
+        required = {"run_id", "document_id", "assignments"}
+        if (not isinstance(payload, dict) or not required <= payload.keys()
+                or payload.keys() - required - {"document_sha256"}):
             raise HarnessError("Select a saved run, a solution PDF and pages for its answers.")
         with self._lock:
             run = self.exam_store.run(payload["run_id"])
@@ -462,7 +484,7 @@ class UIApp:
                    for job in active):
                 raise HarnessError("Wait for this run's solving or grading to finish before changing its solution pages.")
             return self.run_solution_store.save(run, self.pdf_library,
-                                                {key: payload[key] for key in ("document_id", "assignments")})
+                                                {key: value for key, value in payload.items() if key != "run_id"})
 
     def delete_exam_runs(self, payload):
         if not isinstance(payload, dict) or set(payload) != {"run_ids"}:
@@ -1372,6 +1394,9 @@ def make_server(root: Path, port=8765, demo_only=False, exam_output=None, pdf_fo
                     self._send(200, app.exam_run_detail(path.removeprefix("/api/exam-runs/")))
                 elif path.startswith("/api/run-solution-pages/"):
                     self._send(200, app.run_solution_pages(path.removeprefix("/api/run-solution-pages/")))
+                elif path.startswith("/api/run-solution-page-setups/"):
+                    identifier = path.removeprefix("/api/run-solution-page-setups/")
+                    self._send(200, app.run_solution_page_setups(identifier))
                 elif path.startswith("/api/exam-grading-setups/"):
                     identifier, separator, assessment_id = path.removeprefix("/api/exam-grading-setups/").partition("/")
                     self._send(200, app.exam_grading_setups(identifier, assessment_id if separator else None))

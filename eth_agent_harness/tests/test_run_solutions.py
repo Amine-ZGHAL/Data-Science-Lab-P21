@@ -125,6 +125,21 @@ class RunSolutionTests(PdfFixtures, unittest.TestCase):
         self.assertEqual({group["label"]: group["id"] for group in groups},
                          {group["label"]: group["id"] for group in self.attachments.selection(reordered)["groups"]})
 
+    def test_reuses_complete_text_problem_ranges_for_the_target_answer_ids(self):
+        source = deepcopy(self.run)
+        source.pop("source_mode")
+        self.attachments.save(source, self.library, self.payload)
+        target = deepcopy(source)
+        target["id"] = "run_" + "f" * 32
+        target["answers"] = [dict(answer, id="target_" + answer["id"]) for answer in target["answers"]]
+        selection = self.attachments.reusable_selection(target, source)
+        self.assertEqual(selection["assignments"], [
+            {"answer_id": answer["id"], "pages": [4, 2]} for answer in target["answers"][:2]
+        ])
+        partial = {**self.payload, "assignments": self.payload["assignments"][:1]}
+        self.attachments.save(source, self.library, partial)
+        self.assertIsNone(self.attachments.reusable_selection(target, source))
+
     def test_rejects_running_empty_invalid_or_unknown_run_before_source_access(self):
         for change in ({"status": "running"}, {"status": "failed"}, {"answers": []},
                        {"id": "../../bad"}, {"exam_sha256": "bad"}):

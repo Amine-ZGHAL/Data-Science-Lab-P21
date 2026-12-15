@@ -714,9 +714,10 @@
     container.hidden = !container.children.length;
   }
   function emptyRunSolutionPages() {
-    return {runId: null, document: null, documents: [], groups: [], ranges: {}, matchingPdf: null, useMatchingPdf: true, loaded: false, libraryLoaded: false, loading: false, libraryLoading: false, documentLoading: false, saving: false, dirty: false, saved: false, images: [], previewPages: [], previewLoading: false, previewVersion: 0};
+    return {runId: null, document: null, documents: [], groups: [], ranges: {}, matchingPdf: null, useMatchingPdf: true, loaded: false, libraryLoaded: false, loading: false, libraryLoading: false, documentLoading: false, saving: false, dirty: false, saved: false, images: [], previewPages: [], previewLoading: false, previewVersion: 0, setupVersion: 0, setups: []};
   }
   function resetRunSolutionPages() {
+    closeSolutionPageSetups();
     state.solutionPages.previewVersion++;
     state.solutionPages = emptyRunSolutionPages();
     $("run-solution-panel").open = false;
@@ -754,6 +755,7 @@
     $("run-solution-panel").querySelectorAll("input, select, button").forEach((node) => { node.disabled = locked; });
     $("run-solution-groups").querySelectorAll("input, button").forEach((node) => { node.disabled = locked || !pages.document; });
     $("run-solution-save").disabled = locked || !pages.document || !pages.dirty || !Object.values(pages.ranges).some((value) => value.trim());
+    $("run-solution-reuse").disabled = locked || !pages.loaded;
     $("run-solution-discard").hidden = !pages.dirty;
     $("run-solution-preview-button").disabled = locked || pages.previewLoading || !pages.document;
     $("run-solution-preview-prev").disabled = locked || pages.previewLoading || !pages.document || !pages.previewPages.length || Math.min(...pages.previewPages) <= 1;
@@ -818,17 +820,63 @@
       }
     }
   }
-  function applyRunSolutionSelection(selection) {
+  function applyRunSolutionSelection(selection, {draft = false} = {}) {
     const pages = state.solutionPages;
     pages.runId = selection.run_id; pages.document = selection.document || null;
     pages.groups = (selection.groups || []).map((group) => ({id: group.id, label: group.label || group.id, answer_ids: group.answer_ids || []}));
     const byAnswer = new Map((selection.assignments || []).map((item) => [item.answer_id, item.pages || []]));
     pages.ranges = Object.fromEntries(pages.groups.map((group) => [group.id, [...new Set(group.answer_ids.flatMap((id) => byAnswer.get(id) || []))].sort((a, b) => a - b).join(", ")]));
-    pages.loaded = true; pages.saved = selection.saved === true; pages.dirty = false;
+    pages.loaded = true; pages.saved = selection.saved === true; pages.dirty = draft;
     setMatchingSolution(pages, selection);
     pages.images = []; pages.previewPages = []; pages.previewLoading = false; ++pages.previewVersion;
     $("run-solution-preview-range").value = pages.document ? `1-${Math.min(8, pages.document.page_count)}` : "1";
     $("run-solution-preview-status").textContent = ""; renderRunSolutionPages();
+  }
+  function closeSolutionPageSetups() {
+    const pages = state.solutionPages;
+    pages.setupVersion++; pages.setups = [];
+    const dialog = $("solution-page-setup-dialog");
+    if (dialog.open) dialog.close();
+  }
+  async function openSolutionPageSetups() {
+    const pages = state.solutionPages;
+    if (solutionPagesLocked() || !pages.loaded) return;
+    const version = ++pages.setupVersion;
+    const select = $("solution-page-setup-select");
+    select.replaceChildren(); select.disabled = $("apply-solution-page-setup").disabled = true;
+    $("solution-page-setup-status").textContent = "Looking for saved page assignments for this exam…";
+    errorAt("solution-page-setup-error");
+    $("solution-page-setup-dialog").showModal();
+    try {
+      const {setups} = await api(`/api/run-solution-page-setups/${encodeURIComponent(pages.runId)}`);
+      if (state.solutionPages !== pages || version !== pages.setupVersion) return;
+      pages.setups = setups;
+      for (const setup of setups) {
+        const label = `${datetime(setup.created_at)} · ${setup.model} · ${setup.document.filename} · ${setup.group_count}/${pages.groups.length} groups`;
+        const option = element("option", "", label);
+        option.value = setup.source_run_id; select.append(option);
+      }
+      select.disabled = $("apply-solution-page-setup").disabled = !setups.length;
+      $("solution-page-setup-status").textContent = setups.length
+        ? "Review and save the loaded page ranges for this run."
+        : "No other run of this exam version has matching saved page assignments.";
+    } catch (error) {
+      if (state.solutionPages !== pages || version !== pages.setupVersion) return;
+      $("solution-page-setup-status").textContent = "";
+      errorAt("solution-page-setup-error", error.message);
+    }
+  }
+  function loadSolutionPageSetup() {
+    const pages = state.solutionPages;
+    if (solutionPagesLocked()) return;
+    const chosen = pages.setups.find((item) => item.source_run_id === $("solution-page-setup-select").value);
+    if (!chosen || (pages.dirty && !window.confirm("Replace the unsaved solution page selections?"))) return;
+    errorAt("run-solution-error");
+    applyRunSolutionSelection({run_id: pages.runId, groups: pages.groups,
+      document: chosen.document, assignments: chosen.assignments}, {draft: true});
+    $("run-solution-status").textContent = `Loaded ${chosen.group_count} of ${pages.groups.length} groups. Review the ranges and click Save solution pages.`;
+    closeSolutionPageSetups();
+    syncControls();
   }
   async function loadRunSolutionPages(force = false) {
     if (!state.canAttachSolutionPages || !assessmentAllowed()) return;
@@ -925,7 +973,8 @@
     } catch (error) { errorAt("run-solution-error", error.message); return; }
     const runId = state.run.id; const documentId = pages.document.id; pages.saving = true; syncControls();
     try {
-      const selection = await api("/api/run-solution-pages", {run_id: runId, document_id: documentId, assignments});
+      const selection = await api("/api/run-solution-pages", {run_id: runId, document_id: documentId,
+        document_sha256: pages.document.sha256, assignments});
       if (state.solutionPages !== pages || state.run?.id !== runId || pages.document?.id !== documentId) return;
       applyRunSolutionSelection(selection);
       $("run-solution-status").textContent = "Saved. Start a new assessment to use these pages. Retrying an existing assessment keeps its original materials.";
@@ -2296,6 +2345,10 @@
   $("run-solution-preview-group").addEventListener("change", renderRunSolutionPreview);
   $("run-solution-preview-prev").addEventListener("click", () => moveRunSolutionPreview(-1));
   $("run-solution-preview-next").addEventListener("click", () => moveRunSolutionPreview(1));
+  $("run-solution-reuse").addEventListener("click", openSolutionPageSetups);
+  $("apply-solution-page-setup").addEventListener("click", loadSolutionPageSetup);
+  $("cancel-solution-page-setup").addEventListener("click", closeSolutionPageSetups);
+  $("solution-page-setup-dialog").addEventListener("cancel", (event) => { event.preventDefault(); closeSolutionPageSetups(); });
   $("run-solution-save").addEventListener("click", saveRunSolutionPages);
   $("run-solution-discard").addEventListener("click", () => loadRunSolutionPages(true));
   $("pdf-mode-button").addEventListener("click", openPDF);

@@ -305,6 +305,48 @@ class RunSolutionsHTTPTests(RunSolutionsFixtures):
             self.assertEqual(headers["cross-origin-resource-policy"], "same-origin")
             self.assertEqual(json.loads(self.request("/api/run-solution-pages/" + self.run_id)[2]), saved)
 
+    def test_loads_compatible_page_ranges_to_save_on_another_run(self):
+        source = self.app.save_run_solution_pages(self.payload(assignments=[
+            {"answer_id": answer["id"], "pages": [2, 4]} for answer in self.run["answers"][:2]
+        ]))
+        plan = deepcopy(self.plan)
+        plan["batches"][0]["id"] = "another_batch"
+        client = FakeClient(completed(response()), completed(response("2", ("",))))
+        target = run_pages(self.app.exam_store, prepare_pages(self.app.pdf_library, plan),
+                           client, concurrency=1)
+        target_run = self.app.exam_store.run(target)
+        route = "/api/run-solution-page-setups/" + target
+        with patch.object(PdfLibrary, "_read", side_effect=AssertionError("Load only saved page numbers")), \
+                patch("eth_harness.__main__.make_client", side_effect=AssertionError("Reuse is offline")):
+            self.assertEqual(self.request(route, authenticated=False)[0], 400)
+            status, _, raw = self.request(route)
+            self.assertEqual(status, 200)
+            setup, = json.loads(raw)["setups"]
+            self.assertEqual(setup["source_run_id"], self.run_id)
+            self.assertEqual(setup["document"], source["document"])
+            self.assertEqual(setup["assignments"], [
+                {"answer_id": answer["id"], "pages": [2, 4]} for answer in target_run["answers"][:2]
+            ])
+            self.assertEqual(setup["group_count"], 1)
+            self.assertFalse(self.app.run_solution_pages(target)["saved"])
+
+        payload = {"run_id": target, "document_id": setup["document"]["id"],
+                   "document_sha256": setup["document"]["sha256"], "assignments": setup["assignments"]}
+        pdf = self.solution.read_bytes()
+        invented_pdf(self.solution, count=5)
+        self.assertEqual(self.request("/api/run-solution-pages", "POST", payload)[0], 400)
+        self.assertFalse(self.app.run_solution_pages(target)["saved"])
+        self.solution.write_bytes(pdf)
+        status, _, raw = self.request("/api/run-solution-pages", "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["assignments"], setup["assignments"])
+        self.assertEqual(self.app.run_solution_pages(self.run_id), source)
+
+        plan["batches"][0]["pages"] = [1]
+        changed = run_pages(self.app.exam_store, prepare_pages(self.app.pdf_library, plan),
+                            FakeClient(completed(response()), completed(response("2", ("",)))), concurrency=1)
+        self.assertEqual(json.loads(self.request("/api/run-solution-page-setups/" + changed)[2]), {"setups": []})
+
     def test_invalid_route_ids_query_strings_and_payloads_return_safe_errors(self):
         with patch("eth_harness.__main__.make_client", side_effect=AssertionError("No model calls")):
             for route in ("/api/run-solution-pages/../outside", "/api/run-solution-pages/run_invalid",

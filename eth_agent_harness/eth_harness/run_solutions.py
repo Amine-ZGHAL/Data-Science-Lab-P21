@@ -105,6 +105,9 @@ class RunSolutionStore:
         _no_symlinks(path)
         return path
 
+    def has_saved_pages(self, run):
+        return self._path(run).is_file()
+
     def _read(self, run):
         path = self._path(run)
         if not path.exists():
@@ -147,13 +150,51 @@ class RunSolutionStore:
         return {"run_id": identifier, "document": deepcopy(document), "assignments": deepcopy(assignments),
                 "groups": _groups(run, answers), "saved": record is not None}
 
+    def reusable_selection(self, run, source):
+        """Project whole-group page selections onto the target run's answer IDs."""
+        if (run["id"] == source["id"] or run["exam_id"] != source["exam_id"]
+                or run["exam_sha256"] != source["exam_sha256"]
+                or run.get("source_mode", "extracted") != source.get("source_mode", "extracted")):
+            return None
+        def keyed_groups(record, groups):
+            # PDF run snapshots identify the ordered page groups, even when
+            # individual plans assign different internal batch IDs.
+            batches = {batch["id"]: (index, tuple(batch["pages"]))
+                       for index, batch in enumerate(record.get("pdf_batches", []))}
+            for group in groups:
+                yield (batches.get(group["id"], group["id"]), group["label"]), group
+
+        original = self.selection(source)
+        by_answer = {item["answer_id"]: tuple(item["pages"]) for item in original["assignments"]}
+        by_group = {}
+        for key, group in keyed_groups(source, original["groups"]):
+            pages = {by_answer.get(identifier) for identifier in group["answer_ids"]}
+            # The editor applies one range to the whole group. A partial or
+            # divergent source assignment cannot be copied as a group range.
+            if len(pages) == 1 and None not in pages:
+                by_group[key] = list(pages.pop())
+        assignments, group_count = [], 0
+        for key, group in keyed_groups(run, _groups(run, _answers(run))):
+            pages = by_group.get(key)
+            if pages:
+                assignments.extend({"answer_id": identifier, "pages": pages} for identifier in group["answer_ids"])
+                group_count += 1
+        if not assignments:
+            return None
+        document = original["document"]
+        return {"document": document, "assignments": _assignments(assignments, run["answers"], document),
+                "group_count": group_count}
+
     def save(self, run, library, payload):
         identifier, exam_sha256 = _identity(run)
         answers = _answers(run)
-        if not isinstance(payload, dict) or set(payload) != {"document_id", "assignments"}:
+        required = {"document_id", "assignments"}
+        if (not isinstance(payload, dict) or not required <= payload.keys()
+                or payload.keys() - required - {"document_sha256"}):
             raise HarnessError("Select a solution PDF and assign its pages to saved answers.")
         document = validate_document(library.document(payload["document_id"]))
-        if document["id"] != payload["document_id"]:
+        if (document["id"] != payload["document_id"]
+                or payload.get("document_sha256", document["sha256"]) != document["sha256"]):
             raise HarnessError("The selected solution PDF changed. Select it again.")
         assignments = _assignments(payload["assignments"], answers, document)
         pages = list(dict.fromkeys(page for item in assignments for page in item["pages"]))

@@ -671,11 +671,14 @@ class ExamStore:
             item["warnings"] = list(self.history_warnings)
         return sorted(catalog.values(), key=lambda item: (item["title"].casefold(), item["id"]))
 
+    def exam_run_summaries(self, exam_id: str) -> list[dict]:
+        return [record for record in self._history(summaries=True) if record["exam_id"] == exam_id]
+
     def exam(self, exam_id: str, *, include_markdown_images: bool = True) -> dict:
         if not isinstance(exam_id, str) or EXAM_ID.fullmatch(exam_id) is None:
             raise HarnessError("Invalid exam identifier.")
         sources = self._sources()
-        history = [record for record in self._history(summaries=True) if record["exam_id"] == exam_id]
+        history = self.exam_run_summaries(exam_id)
         path = sources.get(exam_id)
         available = path is not None
         structured_questions = structured_bundle = None
